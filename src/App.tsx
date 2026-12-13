@@ -184,6 +184,7 @@ export default function App() {
     'ALL' | 'SIP' | 'NAT' | 'RTP' | 'GEMINI' | 'SYSTEM'
   >('ALL');
   const [wsConnected, setWsConnected] = useState(false);
+  const [httpFallbackActive, setHttpFallbackActive] = useState(false);
   const [sipActionBusy, setSipActionBusy] = useState(false);
   const [receiveIncomingCalls, setReceiveIncomingCalls] = useState(true);
   const [incomingToggleBusy, setIncomingToggleBusy] = useState(false);
@@ -228,6 +229,8 @@ export default function App() {
 
   const resetTenantUiState = useCallback(() => {
     setConfig(null);
+    setWsConnected(false);
+    setHttpFallbackActive(false);
     setSipState('unconfigured');
     setSipStatusMessage('Connecting to voice gateway...');
     setNatExternalAddress(null);
@@ -434,13 +437,75 @@ export default function App() {
   interruptedRef.current = handleInterrupted;
   stopTestRef.current = stopTestCall;
 
-  // Live WebSocket connection (authenticated per user UID)
+  const applySnapshot = useCallback((snap: AgentStatusSnapshot) => {
+    setSipState(snap.sipState);
+    setSipStatusMessage(snap.sipStatusMessage);
+    setNatExternalAddress(snap.natExternalAddress);
+    setLocalBindAddress(snap.localBindAddress);
+    setLastKeepAliveAt(snap.lastKeepAliveAt);
+    setActiveCall(snap.activeCall);
+    setTranscript(snap.transcript);
+    setLogs(snap.recentLogs);
+    setHistory(snap.callHistory);
+    if (snap.campaign) setCampaign(snap.campaign);
+    if (snap.tickets) setTickets(snap.tickets);
+    if (snap.messages) setMessages(snap.messages);
+    if (snap.whatsappSession) setWaSession(snap.whatsappSession);
+    if (snap.whatsappInbox) setWhatsappInbox(snap.whatsappInbox);
+    if (snap.payments) setPayments(snap.payments);
+    if (snap.paymentSmsInbox) setPaymentSmsInbox(snap.paymentSmsInbox);
+    if (snap.dndNumbers) setDndNumbers(snap.dndNumbers);
+    if (snap.smartIspSync) setSmartIspSync(snap.smartIspSync);
+    if (snap.outageNotice) {
+      setOutageNotice(snap.outageNotice);
+      setOutageArea(snap.outageNotice.area || '');
+      setOutageMessage(snap.outageNotice.message || '');
+      setOutageEta(snap.outageNotice.eta || '');
+    }
+    setAvailableVoices(snap.availableVoices);
+    setReceiveIncomingCalls(snap.receiveIncomingCalls !== false);
+  }, []);
+
+  const applySnapshotRef = useRef(applySnapshot);
+  applySnapshotRef.current = applySnapshot;
+
+  // Live WebSocket connection (authenticated per user UID) with automatic HTTP /api/status fallback
   const currentUid = account?.uid ?? null;
   useEffect(() => {
     if (publicBookingUid || !authReady || !currentUid) return;
 
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let httpPollTimer: ReturnType<typeof setInterval> | null = null;
+    let wsHasConnected = false;
+
+    const pollHttpSnapshot = async () => {
+      if (cancelled || wsHasConnected) return;
+      const token = authTokenRef.current;
+      if (!token || activeUidRef.current !== currentUid) return;
+      try {
+        const res = await fetch('/api/status', {
+          credentials: 'include',
+          cache: 'no-store',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+        });
+        if (!res.ok || cancelled || wsHasConnected) return;
+        const snap = (await res.json()) as AgentStatusSnapshot;
+        if (cancelled || wsHasConnected) return;
+        setHttpFallbackActive(true);
+        applySnapshotRef.current(snap);
+      } catch {
+        // ignore transient network errors
+      }
+    };
+
+    void pollHttpSnapshot();
+    httpPollTimer = setInterval(() => {
+      void pollHttpSnapshot();
+    }, 3000);
 
     const connect = () => {
       if (cancelled) return;
@@ -470,6 +535,7 @@ export default function App() {
 
       ws.onclose = () => {
         if (!cancelled) {
+          wsHasConnected = false;
           setWsConnected(false);
           reconnectTimer = setTimeout(connect, 2000);
         }
@@ -479,34 +545,10 @@ export default function App() {
         try {
           const msg = JSON.parse(event.data) as ServerWsEvent;
           if (msg.type === 'snapshot') {
+            wsHasConnected = true;
             setWsConnected(true);
-            const snap: AgentStatusSnapshot = msg.payload;
-            setSipState(snap.sipState);
-            setSipStatusMessage(snap.sipStatusMessage);
-            setNatExternalAddress(snap.natExternalAddress);
-            setLocalBindAddress(snap.localBindAddress);
-            setLastKeepAliveAt(snap.lastKeepAliveAt);
-            setActiveCall(snap.activeCall);
-            setTranscript(snap.transcript);
-            setLogs(snap.recentLogs);
-            setHistory(snap.callHistory);
-            if (snap.campaign) setCampaign(snap.campaign);
-            if (snap.tickets) setTickets(snap.tickets);
-            if (snap.messages) setMessages(snap.messages);
-            if (snap.whatsappSession) setWaSession(snap.whatsappSession);
-            if (snap.whatsappInbox) setWhatsappInbox(snap.whatsappInbox);
-            if (snap.payments) setPayments(snap.payments);
-            if (snap.paymentSmsInbox) setPaymentSmsInbox(snap.paymentSmsInbox);
-            if (snap.dndNumbers) setDndNumbers(snap.dndNumbers);
-            if (snap.smartIspSync) setSmartIspSync(snap.smartIspSync);
-            if (snap.outageNotice) {
-              setOutageNotice(snap.outageNotice);
-              setOutageArea(snap.outageNotice.area || '');
-              setOutageMessage(snap.outageNotice.message || '');
-              setOutageEta(snap.outageNotice.eta || '');
-            }
-            setAvailableVoices(snap.availableVoices);
-            setReceiveIncomingCalls(snap.receiveIncomingCalls !== false);
+            setHttpFallbackActive(false);
+            applySnapshotRef.current(msg.payload);
           } else if (msg.type === 'sip:status') {
             setSipState(msg.payload.sipState);
             setSipStatusMessage(msg.payload.sipStatusMessage);
@@ -619,6 +661,7 @@ export default function App() {
       if (heartbeatWorkerUrl) URL.revokeObjectURL(heartbeatWorkerUrl);
       document.removeEventListener('visibilitychange', handleResumeConnection);
       window.removeEventListener('online', handleResumeConnection);
+      if (httpPollTimer) clearInterval(httpPollTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
@@ -1144,10 +1187,21 @@ export default function App() {
                 className={
                   wsConnected
                     ? 'font-medium text-emerald-700'
-                    : 'font-medium text-amber-700'
+                    : httpFallbackActive
+                      ? 'font-medium text-amber-700'
+                      : 'font-medium text-amber-700'
+                }
+                title={
+                  !wsConnected && httpFallbackActive
+                    ? 'WebSocket /ws is blocked by reverse proxy; syncing dashboard via HTTP polling.'
+                    : undefined
                 }
               >
-                {wsConnected ? 'Connected' : 'Reconnecting'}
+                {wsConnected
+                  ? 'Connected'
+                  : httpFallbackActive
+                    ? 'HTTP Sync (WS Blocked)'
+                    : 'Reconnecting'}
               </span>
             </div>
           </div>

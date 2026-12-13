@@ -807,6 +807,7 @@ export class SipClient {
         port: this.config.sipPort,
       });
       this.tcpSocket = sock;
+      sock.setTimeout(8000);
 
       const onError = (err: Error) => {
         if (!this.localPort) {
@@ -818,9 +819,19 @@ export class SipClient {
         }
       };
 
+      sock.on('timeout', () => {
+        if (!this.localPort) {
+          const timeoutErr = new Error(
+            `SIP TCP connection timeout (${this.config.sipDomain}:${this.config.sipPort})`
+          );
+          sock.destroy(timeoutErr);
+        }
+      });
+
       sock.on('error', onError);
 
       sock.on('connect', () => {
+        sock.setTimeout(0);
         sock.setKeepAlive(true, 15_000);
         sock.setNoDelay(true);
         this.localPort = sock.localPort || 5060;
