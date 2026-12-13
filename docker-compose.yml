@@ -1,0 +1,21 @@
+services:
+  ai-sip-voice-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai-sip-voice-agent
+    restart: unless-stopped
+    # Host networking gives direct access to SIP UDP/TCP & dynamic RTP ports (10000-10100/udp)
+    # on Linux / Ubuntu VPS with zero NAT overhead.
+    # On Windows/macOS Docker Desktop, comment out `network_mode: host` and uncomment `ports:` below,
+    # or run directly via `npm run dev` for local PC testing.
+    network_mode: host
+    # ports:
+    #   - "3000:3000"
+    #   - "5060:5060/udp"
+    #   - "5060:5060/tcp"
+    #   - "10000-10100:10000-10100/udp"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data

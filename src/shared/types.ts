@@ -1,0 +1,703 @@
+export type SipTransport = 'UDP' | 'TCP';
+export type SipTransferMode = 'bridge' | 'refer';
+export type LanguageMode = 'bilingual' | 'bn' | 'en';
+export type BargeInSensitivity = 'low' | 'medium' | 'high';
+export type SipRegistrationState =
+  | 'unconfigured'
+  | 'registering'
+  | 'registered'
+  | 'failed'
+  | 'stopped';
+
+export type TrainerCategory =
+  | 'general'
+  | 'billing'
+  | 'support'
+  | 'sales'
+  | 'policy';
+
+export type TrainerSpeakingStyle =
+  | 'polite_short'
+  | 'warm_detailed'
+  | 'direct_formal';
+
+export interface AiTrainingItem {
+  id: string;
+  question: string;
+  answer: string;
+  category: TrainerCategory;
+  enabled: boolean;
+  updatedAt: string;
+}
+
+export interface AiTrainerProfile {
+  businessName: string;
+  agentPersona: string;
+  speakingStyle: TrainerSpeakingStyle;
+  fallbackInstruction: string;
+  generalRules: string;
+}
+
+export interface OutageNoticeConfig {
+  enabled: boolean;
+  area: string;
+  message: string;
+  eta: string;
+  updatedAt: string;
+}
+
+export interface DepartmentExtensionsConfig {
+  sales: string;
+  technical: string;
+  billing: string;
+}
+
+export type IspSoftwareType =
+  | 'smartisp'
+  | 'radiusmanager'
+  | 'isp_digital'
+  | 'custom';
+
+export type IspPanelAuthMode = 'web_login' | 'api_key';
+
+export interface SmartIspConfig {
+  enabled: boolean;
+  softwareType: IspSoftwareType;
+  authMode: IspPanelAuthMode;
+  panelUrl: string;
+  username: string;
+  password: string;
+  apiKeyHeader: string;
+  loginPath: string;
+  clientListPath: string;
+  liveSearchPath: string;
+  autoSyncIntervalHours: number;
+  autoSyncIntervalMinutes?: number;
+  liveLookupOnCall: boolean;
+  autoRemindEnabled: boolean;
+  autoRemindDaysBefore: number;
+  autoRemindIncludeExpired: boolean;
+  autoRemindAutoStart: boolean;
+  lastSyncAt: string | null;
+  lastSyncError: string | null;
+  lastCustomerCount: number;
+  lastExpiredCount: number;
+  lastSourcePath: string | null;
+}
+
+export type PublicSmartIspConfig = Omit<SmartIspConfig, 'password'> & {
+  passwordSet: boolean;
+};
+
+export interface SmartIspCustomerRecord {
+  id: string;
+  name: string;
+  username: string;
+  phoneNumber: string;
+  packageName?: string;
+  billAmount?: string;
+  dueAmount?: string;
+  expiredDate: string;
+  remainingDays?: number | null;
+  status: 'active' | 'expired' | 'disabled' | 'unknown';
+  onlineStatus?: 'online' | 'offline' | 'unknown';
+  onuStatus?: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
+  onuPower?: string;
+  uptime?: string;
+  lastLogout?: string;
+  ipAddress?: string;
+  zone?: string;
+  syncedAt: string;
+}
+
+export interface SmartIspSyncSummary {
+  enabled: boolean;
+  panelUrl: string;
+  customerCount: number;
+  expiredCount: number;
+  lastSyncAt: string | null;
+  lastSyncError: string | null;
+  lastSourcePath: string | null;
+}
+
+export interface MessagingConfig {
+  whatsappAutoAfterCall: boolean;
+  smsAutoAfterCall: boolean;
+  whatsappAiBotEnabled: boolean;
+  reminderFunnelEnabled: boolean;
+  reminderWaDaysBefore: number;
+  reminderSmsDaysBefore: number;
+  whatsappWebhookUrl: string;
+  whatsappWebhookSecret: string;
+  smsGatewayUrl: string;
+  smsGatewaySecret: string;
+  smsGatewayMethod: 'POST' | 'GET';
+  bkashMerchantNumber: string;
+  nagadNumber: string;
+  paymentMessageTemplate: string;
+  ticketMessageTemplate: string;
+  csatFollowUpEnabled?: boolean;
+  csatDelayMinutes?: number;
+}
+
+export type PublicMessagingConfig = Omit<
+  MessagingConfig,
+  'whatsappWebhookSecret' | 'smsGatewaySecret'
+> & {
+  whatsappWebhookSecretSet: boolean;
+  smsGatewaySecretSet: boolean;
+};
+
+export interface MikrotikConfig {
+  enabled: boolean;
+  host: string;
+  username: string;
+  password: string;
+  verifyTls: boolean;
+  allowAiControl?: boolean;
+  autoReconnectOnPayment?: boolean;
+}
+
+export type PublicMikrotikConfig = Omit<MikrotikConfig, 'password'> & {
+  passwordSet: boolean;
+};
+
+export interface OutageDetectorConfig {
+  enabled: boolean;
+  minOfflineCount: number;
+  minOfflinePercent: number;
+  autoEnableOutageNotice: boolean;
+  autoBroadcastWhatsApp: boolean;
+  cooldownMinutes: number;
+  lastScanAt?: string | null;
+  lastDetectedZone?: string | null;
+  lastDetectedAt?: string | null;
+}
+
+export type PaymentProvider = 'bkash' | 'nagad' | 'rocket' | 'manual';
+export type PaymentVerifyStatus =
+  | 'pending'
+  | 'verified'
+  | 'reconnected'
+  | 'rejected';
+
+export interface PaymentTransactionRecord {
+  id: string;
+  provider: PaymentProvider;
+  trxId: string;
+  amount: number | null;
+  senderPhone?: string;
+  rawSms?: string;
+  rawText?: string;
+  source: 'sms_webhook' | 'whatsapp' | 'voice' | 'manual';
+  customerName?: string;
+  username?: string;
+  customerPhone?: string;
+  status: PaymentVerifyStatus;
+  matchedSmsId?: string;
+  matchedSmsAt?: string;
+  matchedCustomerAt?: string;
+  verifiedAt?: string;
+  reconnectedAt?: string;
+  reconnectMethod?: 'mikrotik' | 'smartisp' | 'manual';
+  mikrotikMessage?: string;
+  note?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface PaymentSmsInboxRecord {
+  id: string;
+  provider: PaymentProvider;
+  trxId: string;
+  amount: number;
+  senderPhone?: string;
+  rawText: string;
+  receivedAt: string;
+  matchedPaymentId?: string;
+}
+
+export interface WhatsAppInboxMessage {
+  id: string;
+  direction: 'in' | 'out';
+  sender: 'customer' | 'ai' | 'staff';
+  text: string;
+  mediaDataUrl?: string;
+  mediaType?: 'image' | 'document';
+  trxIdDetected?: string;
+  timestamp: string;
+}
+
+export interface WhatsAppChatThread {
+  threadId: string;
+  customerName: string;
+  phoneNumber: string;
+  username?: string;
+  aiPaused: boolean;
+  aiPausedAt?: string;
+  unreadCount: number;
+  lastMessageAt: string;
+  lastMessagePreview: string;
+  messages: WhatsAppInboxMessage[];
+}
+
+export interface PublicBookingPageData {
+  uid: string;
+  businessName: string;
+  coverageAreas: string[];
+  ispPackages: IspPackageItem[];
+  bkashMerchantNumber?: string;
+  nagadNumber?: string;
+}
+
+export interface ZoneRouteRule {
+  id: string;
+  zone: string;
+  technicianName: string;
+  phoneNumber: string;
+  transferExtension: string;
+  telegramChatId: string;
+}
+
+export interface IspPackageItem {
+  id: string;
+  name: string;
+  speedMbps: string;
+  monthlyPrice: string;
+  setupFee?: string;
+  features?: string;
+  active: boolean;
+}
+
+export type CustomerMessageChannel = 'whatsapp' | 'sms';
+
+export type WhatsAppConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'qr'
+  | 'connected'
+  | 'error';
+
+export interface WhatsAppSessionSnapshot {
+  state: WhatsAppConnectionState;
+  qrDataUrl: string | null;
+  phoneNumber: string | null;
+  pushName: string | null;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+export interface CustomerMessageLog {
+  id: string;
+  callId?: string;
+  channel: CustomerMessageChannel;
+  customerName: string;
+  phoneNumber: string;
+  username?: string;
+  text: string;
+  status: 'sent' | 'queued' | 'failed';
+  gatewayUsed?: 'whatsapp_qr' | 'webhook' | 'sms_gateway' | 'manual_link';
+  error?: string;
+  waUrl: string;
+  smsUrl: string;
+  createdAt: string;
+  sentAt?: string;
+}
+
+export interface AgentConfig {
+  sipDomain: string;
+  sipPort: number;
+  sipUsername: string;
+  sipAuthUser: string;
+  sipPassword: string;
+  sipTransport: SipTransport;
+  publicIp: string;
+  rtpPortRangeStart: number;
+  rtpPortRangeEnd: number;
+  keepAliveIntervalSec: number;
+  registerExpiresSec: number;
+  voiceName: string;
+  languageMode: LanguageMode;
+  transferExtension: string;
+  transferMode: SipTransferMode;
+  departmentExtensions: DepartmentExtensionsConfig;
+  systemPrompt: string;
+  trainerProfile: AiTrainerProfile;
+  trainingItems: AiTrainingItem[];
+  bargeInSensitivity: BargeInSensitivity;
+  tokenSaverEnabled: boolean;
+  silenceHangupSec: number;
+  voicemailAutoCut: boolean;
+  recordingRetentionDays: number;
+  autoRegister: boolean;
+  receiveIncomingCalls: boolean;
+  autoCallbackEnabled: boolean;
+  telegramEnabled: boolean;
+  telegramBotToken: string;
+  telegramChatId: string;
+  dailySummaryTelegramEnabled: boolean;
+  outageNotice: OutageNoticeConfig;
+  outageDetector: OutageDetectorConfig;
+  dndNumbers: string[];
+  billingWebhookSecret: string;
+  smartIsp: SmartIspConfig;
+  messaging: MessagingConfig;
+  mikrotik: MikrotikConfig;
+  zoneRoutes: ZoneRouteRule[];
+  ispPackages: IspPackageItem[];
+  coverageAreas: string[];
+}
+
+export type PublicAgentConfig = Omit<
+  AgentConfig,
+  'sipPassword' | 'telegramBotToken' | 'smartIsp' | 'messaging' | 'mikrotik'
+> & {
+  sipPasswordSet: boolean;
+  telegramBotTokenSet: boolean;
+  geminiApiKeyConfigured: boolean;
+  smartIsp: PublicSmartIspConfig;
+  messaging: PublicMessagingConfig;
+  mikrotik: PublicMikrotikConfig;
+};
+
+export type TicketStatus = 'open' | 'in_progress' | 'resolved';
+
+export interface ComplaintRecord {
+  id: string;
+  callId: string;
+  callerNumber: string;
+  customerName?: string;
+  phoneNumber?: string;
+  address?: string;
+  category: string;
+  severity: 'low' | 'medium' | 'high' | 'urgent';
+  summary: string;
+  status?: TicketStatus;
+  resolvedAt?: string;
+  followUpCalledAt?: string;
+  assignedTechnician?: string;
+  assignedTechnicianPhone?: string;
+  csatPromptSentAt?: string;
+  csatScore?: number;
+  csatComment?: string;
+  csatRespondedAt?: string;
+  reopenedAt?: string;
+  reopenedCount?: number;
+  telegramSent: boolean;
+  telegramError?: string;
+  createdAt: string;
+}
+
+export type CallOutcomeTag =
+  | 'will_pay'
+  | 'already_paid'
+  | 'dnd'
+  | 'callback_requested'
+  | 'billing_dispute'
+  | 'wrong_number'
+  | 'voicemail_cut'
+  | 'new_lead'
+  | 'complaint'
+  | 'resolved'
+  | 'other';
+
+export type CallSentiment = 'positive' | 'neutral' | 'angry';
+
+export interface ActiveCallState {
+  callId: string;
+  mode: 'sip' | 'browser-test';
+  callerUri: string;
+  callerNumber: string;
+  matchedCustomerName?: string;
+  matchedCustomerUsername?: string;
+  matchedCustomerDue?: string;
+  matchedCustomerOnlineStatus?: 'online' | 'offline' | 'unknown';
+  matchedCustomerOnuStatus?: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
+  matchedCustomerOnuPower?: string;
+  codec: 'PCMU' | 'PCMA' | 'PCM16';
+  startedAt: string;
+  status: 'ringing' | 'active' | 'transferring' | 'bridged' | 'ended';
+  remoteRtpEndpoint: string;
+  natMappedAddress: string;
+  bargeInCount: number;
+  aiSpeaking: boolean;
+  callerSpeaking: boolean;
+  transferredTo?: string;
+}
+
+export interface TranscriptEntry {
+  id: string;
+  callId: string;
+  speaker: 'caller' | 'agent' | 'system';
+  text: string;
+  timestamp: string;
+}
+
+export interface CallHistoryRecord {
+  id: string;
+  callId: string;
+  mode: 'sip' | 'browser-test';
+  direction?: 'inbound' | 'outbound';
+  callerNumber: string;
+  startedAt: string;
+  endedAt: string;
+  durationSec: number;
+  codec: string;
+  status: 'completed' | 'transferred' | 'failed' | 'missed';
+  transferredTo?: string;
+  bargeInCount: number;
+  outcomeTag?: CallOutcomeTag;
+  sentiment?: CallSentiment;
+  silenceSavedPct?: number;
+  hasRecording?: boolean;
+  recordingId?: string;
+  complaints?: ComplaintRecord[];
+  transcript: TranscriptEntry[];
+}
+
+export interface LogEntry {
+  id: string;
+  timestamp: string;
+  level: 'info' | 'warn' | 'error';
+  source: 'SIP' | 'RTP' | 'NAT' | 'GEMINI' | 'SYSTEM';
+  message: string;
+}
+
+export interface AgentStatusSnapshot {
+  sipState: SipRegistrationState;
+  sipStatusMessage: string;
+  natExternalAddress: string | null;
+  localBindAddress: string | null;
+  lastRegisterAt: string | null;
+  lastKeepAliveAt: string | null;
+  activeCall: ActiveCallState | null;
+  transcript: TranscriptEntry[];
+  recentLogs: LogEntry[];
+  callHistory: CallHistoryRecord[];
+  campaign: CampaignState;
+  tickets: ComplaintRecord[];
+  outageNotice: OutageNoticeConfig;
+  dndNumbers: string[];
+  receiveIncomingCalls: boolean;
+  smartIspSync?: SmartIspSyncSummary;
+  messages?: CustomerMessageLog[];
+  whatsappSession?: WhatsAppSessionSnapshot;
+  whatsappInbox?: WhatsAppChatThread[];
+  payments?: PaymentTransactionRecord[];
+  paymentSmsInbox?: PaymentSmsInboxRecord[];
+  availableVoices: Array<{
+    id: string;
+    name: string;
+    tone: string;
+  }>;
+}
+
+export type CampaignContactStatus =
+  | 'pending'
+  | 'dialing'
+  | 'ringing'
+  | 'answered'
+  | 'completed'
+  | 'no_answer'
+  | 'busy'
+  | 'failed'
+  | 'skipped';
+
+export type CampaignMode =
+  | 'billing_reminder'
+  | 'package_upgrade'
+  | 'winback'
+  | 'feedback_survey';
+
+export interface CampaignContact {
+  id: string;
+  name: string;
+  username: string;
+  phoneNumber: string;
+  expiredDate: string;
+  remainingDays?: number | null;
+  source?: 'smartisp' | 'manual' | 'sheet';
+  billAmount?: string;
+  notes?: string;
+  status: CampaignContactStatus;
+  attempts: number;
+  lastResult?: string;
+  outcomeTag?: CallOutcomeTag;
+  promiseDate?: string;
+  nextRetryAt?: string | null;
+  lastCalledAt?: string;
+  durationSec?: number;
+  lastCallId?: string;
+  hasRecording?: boolean;
+}
+
+export interface CampaignSchedule {
+  enabled: boolean;
+  startTime: string;
+  endTime: string;
+  timezone: string;
+  daysOfWeek: number[];
+  holidays: string[];
+  autoStartOnUpload: boolean;
+}
+
+export interface CampaignState {
+  id: string;
+  name: string;
+  campaignMode: CampaignMode;
+  status: 'idle' | 'running' | 'scheduled_hold' | 'paused' | 'completed';
+  delayBetweenCallsSec: number;
+  ringTimeoutSec: number;
+  maxRetries: number;
+  retryDelayMin: number;
+  reminderTemplate: string;
+  schedule: CampaignSchedule;
+  googleSheetUrl?: string | null;
+  lastSheetSyncAt?: string | null;
+  uploadedSheetName?: string | null;
+  uploadedAt?: string | null;
+  holdReason?: string | null;
+  currentContactId: string | null;
+  contacts: CampaignContact[];
+  updatedAt: string;
+}
+
+export interface OutboundCallContext {
+  campaignId: string;
+  contactId: string;
+  campaignMode?: CampaignMode;
+  isFollowUp?: boolean;
+  followUpContext?: string;
+  manualTopic?: string;
+  name: string;
+  username: string;
+  phoneNumber: string;
+  expiredDate: string;
+  remainingDays?: number | null;
+  billAmount?: string;
+  zone?: string;
+  reminderTemplate: string;
+}
+
+export interface InboundCallerProfile {
+  name: string;
+  username: string;
+  phoneNumber: string;
+  expiredDate: string;
+  billAmount?: string;
+  dueAmount?: string;
+  packageName?: string;
+  remainingDays?: number | null;
+  status: string;
+  onlineStatus?: 'online' | 'offline' | 'unknown';
+  onuStatus?: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
+  onuPower?: string;
+  uptime?: string;
+  lastLogout?: string;
+  ipAddress?: string;
+  zone?: string;
+  lastResult?: string;
+  source?: 'campaign' | 'smartisp';
+}
+
+export interface RecordingStorageStats {
+  count: number;
+  totalBytes: number;
+  retentionDays: number;
+  oldestAt: string | null;
+  newestAt: string | null;
+}
+
+export type ServerWsEvent =
+  | { type: 'snapshot'; payload: AgentStatusSnapshot }
+  | {
+      type: 'sip:status';
+      payload: {
+        sipState: SipRegistrationState;
+        sipStatusMessage: string;
+        natExternalAddress: string | null;
+        localBindAddress: string | null;
+        lastRegisterAt: string | null;
+        lastKeepAliveAt: string | null;
+      };
+    }
+  | { type: 'call:update'; payload: ActiveCallState | null }
+  | { type: 'transcript:append'; payload: TranscriptEntry }
+  | { type: 'log:append'; payload: LogEntry }
+  | { type: 'history:append'; payload: CallHistoryRecord }
+  | { type: 'complaint:logged'; payload: ComplaintRecord }
+  | { type: 'tickets:update'; payload: ComplaintRecord[] }
+  | { type: 'outage:update'; payload: OutageNoticeConfig }
+  | { type: 'dnd:update'; payload: string[] }
+  | { type: 'smartisp:update'; payload: SmartIspSyncSummary }
+  | { type: 'messages:update'; payload: CustomerMessageLog[] }
+  | { type: 'whatsapp:update'; payload: WhatsAppSessionSnapshot }
+  | { type: 'whatsapp_inbox:update'; payload: WhatsAppChatThread[] }
+  | { type: 'payments:update'; payload: PaymentTransactionRecord[] }
+  | { type: 'payment_sms:update'; payload: PaymentSmsInboxRecord[] }
+  | { type: 'incomingCalls:update'; payload: boolean }
+  | { type: 'campaign:update'; payload: CampaignState }
+  | { type: 'test:audio'; payload: { audio: string } }
+  | { type: 'test:interrupted' }
+  | { type: 'test:error'; payload: { message: string } };
+
+export type AccountPlan = 'trial' | 'licensed' | 'expired';
+export type AccountRole = 'user' | 'admin';
+
+export interface UserAccount {
+  uid: string;
+  username: string;
+  email: string;
+  displayName: string;
+  phoneNumber: string;
+  photoURL: string;
+  role: AccountRole;
+  plan: AccountPlan;
+  trialStartedAt: string;
+  trialEndsAt: string;
+  licenseExpiresAt: string;
+  activeLicenseKey: string;
+  allowPersonalApi: boolean;
+  personalApiEnabled: boolean;
+  personalApiLabel: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LicenseKeyRecord {
+  code: string;
+  planName: string;
+  durationDays: number;
+  grantsPersonalApi: boolean;
+  status: 'active' | 'redeemed' | 'revoked';
+  createdBy: string;
+  redeemedByUid: string;
+  redeemedByEmail: string;
+  redeemedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ApiKeyPoolItemStatus {
+  id: string;
+  label: string;
+  maskedPreview: string;
+  enabled: boolean;
+  status: 'healthy' | 'cooldown' | 'disabled';
+  cooldownUntil: string | null;
+  lastError: string | null;
+  successCount: number;
+  failureCount: number;
+  lastUsedAt: string | null;
+  addedAt: string;
+}
+
+export interface PersonalApiServerStatus {
+  hasPersonalSecret: boolean;
+  webhookUrl: string;
+  usePersonalApi: boolean;
+  keys?: ApiKeyPoolItemStatus[];
+  activeKeyCount?: number;
+  healthyKeyCount?: number;
+  envKeyCount?: number;
+}

@@ -1,0 +1,2103 @@
+import { useEffect, useState } from 'react';
+import {
+  Check,
+  Loader2,
+  MessageSquare,
+  PlugZap,
+  Plus,
+  QrCode,
+  Radar,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Send,
+  Trash2,
+  Unplug,
+} from 'lucide-react';
+import type {
+  BargeInSensitivity,
+  LanguageMode,
+  PublicAgentConfig,
+  SipTransferMode,
+  SipTransport,
+  WhatsAppSessionSnapshot,
+  ZoneRouteRule,
+} from '../../shared/types.ts';
+import {
+  getDefaultPaymentTemplate,
+  getDefaultTicketTemplate,
+} from '../../shared/messagingLinks.ts';
+
+export type ConfigSavePayload = Omit<
+  Partial<PublicAgentConfig>,
+  'messaging' | 'mikrotik'
+> & {
+  sipPassword?: string;
+  telegramBotToken?: string;
+  messaging?: Partial<PublicAgentConfig['messaging']> & {
+    whatsappWebhookSecret?: string;
+    smsGatewaySecret?: string;
+  };
+  mikrotik?: Partial<PublicAgentConfig['mikrotik']> & {
+    password?: string;
+  };
+};
+
+interface ConfigFormProps {
+  config: PublicAgentConfig;
+  availableVoices: Array<{ id: string; name: string; tone: string }>;
+  authFetch?: (url: string, init?: RequestInit) => Promise<Response>;
+  waSession?: WhatsAppSessionSnapshot;
+  onWaSessionChange?: (next: WhatsAppSessionSnapshot) => void;
+  onSave: (payload: ConfigSavePayload) => Promise<void>;
+  onTestTelegram: (payload: {
+    telegramBotToken?: string;
+    telegramChatId: string;
+  }) => Promise<void>;
+}
+
+const DEFAULT_PROMPT_TEMPLATE = `You are a polite, helpful customer support voice assistant answering live phone calls.
+- Speak naturally in Bengali (বাংলা) or English, matching whichever language the caller uses (and handle Banglish smoothly).
+- Keep your spoken responses concise, clear, and conversational (1 to 3 short sentences at a time), because this is a real-time phone call.
+- Never read out markdown symbols, asterisks, bullet points, or URLs.
+- If the caller asks to speak with a human agent, supervisor, or technical specialist, immediately call the transfer_to_human tool and tell the caller you are transferring them now.`;
+
+export function ConfigForm({
+  config,
+  availableVoices,
+  authFetch,
+  waSession,
+  onWaSessionChange,
+  onSave,
+  onTestTelegram,
+}: ConfigFormProps) {
+  const [sipDomain, setSipDomain] = useState(config.sipDomain);
+  const [sipPort, setSipPort] = useState(String(config.sipPort));
+  const [sipUsername, setSipUsername] = useState(config.sipUsername);
+  const [sipAuthUser, setSipAuthUser] = useState(config.sipAuthUser);
+  const [sipPassword, setSipPassword] = useState('');
+  const [sipTransport, setSipTransport] = useState<SipTransport>(
+    config.sipTransport
+  );
+  const [publicIp, setPublicIp] = useState(config.publicIp);
+  const [keepAliveIntervalSec, setKeepAliveIntervalSec] = useState(
+    String(config.keepAliveIntervalSec)
+  );
+  const [registerExpiresSec, setRegisterExpiresSec] = useState(
+    String(config.registerExpiresSec)
+  );
+  const [rtpPortRangeStart, setRtpPortRangeStart] = useState(
+    String(config.rtpPortRangeStart)
+  );
+  const [rtpPortRangeEnd, setRtpPortRangeEnd] = useState(
+    String(config.rtpPortRangeEnd)
+  );
+
+  const [voiceName, setVoiceName] = useState(config.voiceName);
+  const [languageMode, setLanguageMode] = useState<LanguageMode>(
+    config.languageMode
+  );
+  const [transferExtension, setTransferExtension] = useState(
+    config.transferExtension
+  );
+  const [salesExtension, setSalesExtension] = useState(
+    config.departmentExtensions?.sales || ''
+  );
+  const [technicalExtension, setTechnicalExtension] = useState(
+    config.departmentExtensions?.technical || ''
+  );
+  const [billingExtension, setBillingExtension] = useState(
+    config.departmentExtensions?.billing || ''
+  );
+  const [transferMode, setTransferMode] = useState<SipTransferMode>(
+    config.transferMode || 'bridge'
+  );
+  const [bargeInSensitivity, setBargeInSensitivity] =
+    useState<BargeInSensitivity>(config.bargeInSensitivity);
+  const [tokenSaverEnabled, setTokenSaverEnabled] = useState(
+    config.tokenSaverEnabled !== false
+  );
+  const [voicemailAutoCut, setVoicemailAutoCut] = useState(
+    config.voicemailAutoCut !== false
+  );
+  const [silenceHangupSec, setSilenceHangupSec] = useState(
+    String(config.silenceHangupSec ?? 30)
+  );
+  const [recordingRetentionDays, setRecordingRetentionDays] = useState(
+    String(config.recordingRetentionDays ?? 30)
+  );
+  const [systemPrompt, setSystemPrompt] = useState(config.systemPrompt);
+  const [autoRegister, setAutoRegister] = useState(config.autoRegister);
+  const [autoCallbackEnabled, setAutoCallbackEnabled] = useState(
+    config.autoCallbackEnabled !== false
+  );
+  const [telegramEnabled, setTelegramEnabled] = useState(config.telegramEnabled);
+  const [dailySummaryTelegramEnabled, setDailySummaryTelegramEnabled] =
+    useState(config.dailySummaryTelegramEnabled !== false);
+  const [telegramBotToken, setTelegramBotToken] = useState('');
+  const [telegramChatId, setTelegramChatId] = useState(config.telegramChatId);
+
+  // Zero-API WhatsApp & SMS Messaging
+  const [bkashMerchantNumber, setBkashMerchantNumber] = useState(
+    config.messaging?.bkashMerchantNumber || ''
+  );
+  const [nagadNumber, setNagadNumber] = useState(
+    config.messaging?.nagadNumber || ''
+  );
+  const [whatsappAutoAfterCall, setWhatsappAutoAfterCall] = useState(
+    Boolean(config.messaging?.whatsappAutoAfterCall)
+  );
+  const [smsAutoAfterCall, setSmsAutoAfterCall] = useState(
+    Boolean(config.messaging?.smsAutoAfterCall)
+  );
+  const [whatsappAiBotEnabled, setWhatsappAiBotEnabled] = useState(
+    Boolean(config.messaging?.whatsappAiBotEnabled)
+  );
+  const [reminderFunnelEnabled, setReminderFunnelEnabled] = useState(
+    Boolean(config.messaging?.reminderFunnelEnabled)
+  );
+  const [reminderWaDaysBefore, setReminderWaDaysBefore] = useState(
+    String(config.messaging?.reminderWaDaysBefore ?? 3)
+  );
+  const [reminderSmsDaysBefore, setReminderSmsDaysBefore] = useState(
+    String(config.messaging?.reminderSmsDaysBefore ?? 1)
+  );
+  const [csatFollowUpEnabled, setCsatFollowUpEnabled] = useState(
+    config.messaging?.csatFollowUpEnabled !== false
+  );
+  const [csatDelayMinutes, setCsatDelayMinutes] = useState(
+    String(config.messaging?.csatDelayMinutes ?? 2)
+  );
+  const [whatsappWebhookUrl, setWhatsappWebhookUrl] = useState(
+    config.messaging?.whatsappWebhookUrl || ''
+  );
+  const [whatsappWebhookSecret, setWhatsappWebhookSecret] = useState('');
+  const [smsGatewayUrl, setSmsGatewayUrl] = useState(
+    config.messaging?.smsGatewayUrl || ''
+  );
+  const [smsGatewayMethod, setSmsGatewayMethod] = useState<'POST' | 'GET'>(
+    config.messaging?.smsGatewayMethod || 'POST'
+  );
+  const [smsGatewaySecret, setSmsGatewaySecret] = useState('');
+  const [paymentMessageTemplate, setPaymentMessageTemplate] = useState(
+    config.messaging?.paymentMessageTemplate || getDefaultPaymentTemplate()
+  );
+  const [ticketMessageTemplate, setTicketMessageTemplate] = useState(
+    config.messaging?.ticketMessageTemplate || getDefaultTicketTemplate()
+  );
+  const [testMsgPhone, setTestMsgPhone] = useState('');
+  const [testingMessaging, setTestingMessaging] = useState<
+    'whatsapp' | 'sms' | null
+  >(null);
+  const [messagingNotice, setMessagingNotice] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const [runningFunnel, setRunningFunnel] = useState(false);
+  const [funnelNotice, setFunnelNotice] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const [waBusy, setWaBusy] = useState(false);
+  const [waLocalError, setWaLocalError] = useState<string | null>(null);
+
+  // MikroTik RouterOS Live Check & Active Control
+  const [mikrotikEnabled, setMikrotikEnabled] = useState(
+    Boolean(config.mikrotik?.enabled)
+  );
+  const [mikrotikHost, setMikrotikHost] = useState(config.mikrotik?.host || '');
+  const [mikrotikUsername, setMikrotikUsername] = useState(
+    config.mikrotik?.username || ''
+  );
+  const [mikrotikPassword, setMikrotikPassword] = useState('');
+  const [mikrotikVerifyTls, setMikrotikVerifyTls] = useState(
+    Boolean(config.mikrotik?.verifyTls)
+  );
+  const [mikrotikAllowAiControl, setMikrotikAllowAiControl] = useState(
+    Boolean(config.mikrotik?.allowAiControl)
+  );
+  const [mikrotikAutoReconnect, setMikrotikAutoReconnect] = useState(
+    Boolean(config.mikrotik?.autoReconnectOnPayment)
+  );
+  const [testingMikrotik, setTestingMikrotik] = useState(false);
+  const [mikrotikNotice, setMikrotikNotice] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+
+  // Auto POP / OLT Outage Detector
+  const [outageDetEnabled, setOutageDetEnabled] = useState(
+    config.outageDetector?.enabled !== false
+  );
+  const [outageDetMinCount, setOutageDetMinCount] = useState(
+    String(config.outageDetector?.minOfflineCount ?? 4)
+  );
+  const [outageDetMinPct, setOutageDetMinPct] = useState(
+    String(config.outageDetector?.minOfflinePercent ?? 45)
+  );
+  const [outageDetCooldownMin, setOutageDetCooldownMin] = useState(
+    String(config.outageDetector?.cooldownMinutes ?? 30)
+  );
+  const [outageDetAutoNotice, setOutageDetAutoNotice] = useState(
+    Boolean(config.outageDetector?.autoEnableOutageNotice)
+  );
+  const [outageDetAutoWa, setOutageDetAutoWa] = useState(
+    Boolean(config.outageDetector?.autoBroadcastWhatsApp)
+  );
+
+  // Zone-Based Technician Routing
+  const [zoneRoutes, setZoneRoutes] = useState<ZoneRouteRule[]>(
+    config.zoneRoutes || []
+  );
+
+  const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [testingTelegram, setTestingTelegram] = useState(false);
+  const [telegramNotice, setTelegramNotice] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setSipDomain(config.sipDomain);
+    setSipPort(String(config.sipPort));
+    setSipUsername(config.sipUsername);
+    setSipAuthUser(config.sipAuthUser);
+    setSipTransport(config.sipTransport);
+    setPublicIp(config.publicIp);
+    setKeepAliveIntervalSec(String(config.keepAliveIntervalSec));
+    setRegisterExpiresSec(String(config.registerExpiresSec));
+    setRtpPortRangeStart(String(config.rtpPortRangeStart));
+    setRtpPortRangeEnd(String(config.rtpPortRangeEnd));
+    setVoiceName(config.voiceName);
+    setLanguageMode(config.languageMode);
+    setTransferExtension(config.transferExtension);
+    setSalesExtension(config.departmentExtensions?.sales || '');
+    setTechnicalExtension(config.departmentExtensions?.technical || '');
+    setBillingExtension(config.departmentExtensions?.billing || '');
+    setTransferMode(config.transferMode || 'bridge');
+    setBargeInSensitivity(config.bargeInSensitivity);
+    setTokenSaverEnabled(config.tokenSaverEnabled !== false);
+    setVoicemailAutoCut(config.voicemailAutoCut !== false);
+    setSilenceHangupSec(String(config.silenceHangupSec ?? 30));
+    setRecordingRetentionDays(String(config.recordingRetentionDays ?? 30));
+    setSystemPrompt(config.systemPrompt);
+    setAutoRegister(config.autoRegister);
+    setAutoCallbackEnabled(config.autoCallbackEnabled !== false);
+    setTelegramEnabled(config.telegramEnabled);
+    setDailySummaryTelegramEnabled(
+      config.dailySummaryTelegramEnabled !== false
+    );
+    setTelegramChatId(config.telegramChatId);
+
+    setBkashMerchantNumber(config.messaging?.bkashMerchantNumber || '');
+    setNagadNumber(config.messaging?.nagadNumber || '');
+    setWhatsappAutoAfterCall(Boolean(config.messaging?.whatsappAutoAfterCall));
+    setSmsAutoAfterCall(Boolean(config.messaging?.smsAutoAfterCall));
+    setWhatsappAiBotEnabled(Boolean(config.messaging?.whatsappAiBotEnabled));
+    setReminderFunnelEnabled(Boolean(config.messaging?.reminderFunnelEnabled));
+    setReminderWaDaysBefore(
+      String(config.messaging?.reminderWaDaysBefore ?? 3)
+    );
+    setReminderSmsDaysBefore(
+      String(config.messaging?.reminderSmsDaysBefore ?? 1)
+    );
+    setCsatFollowUpEnabled(config.messaging?.csatFollowUpEnabled !== false);
+    setCsatDelayMinutes(String(config.messaging?.csatDelayMinutes ?? 2));
+    setWhatsappWebhookUrl(config.messaging?.whatsappWebhookUrl || '');
+    setSmsGatewayUrl(config.messaging?.smsGatewayUrl || '');
+    setSmsGatewayMethod(config.messaging?.smsGatewayMethod || 'POST');
+    setPaymentMessageTemplate(
+      config.messaging?.paymentMessageTemplate || getDefaultPaymentTemplate()
+    );
+    setTicketMessageTemplate(
+      config.messaging?.ticketMessageTemplate || getDefaultTicketTemplate()
+    );
+
+    setMikrotikEnabled(Boolean(config.mikrotik?.enabled));
+    setMikrotikHost(config.mikrotik?.host || '');
+    setMikrotikUsername(config.mikrotik?.username || '');
+    setMikrotikVerifyTls(Boolean(config.mikrotik?.verifyTls));
+    setMikrotikAllowAiControl(Boolean(config.mikrotik?.allowAiControl));
+    setMikrotikAutoReconnect(Boolean(config.mikrotik?.autoReconnectOnPayment));
+
+    setOutageDetEnabled(config.outageDetector?.enabled !== false);
+    setOutageDetMinCount(String(config.outageDetector?.minOfflineCount ?? 4));
+    setOutageDetMinPct(String(config.outageDetector?.minOfflinePercent ?? 45));
+    setOutageDetCooldownMin(
+      String(config.outageDetector?.cooldownMinutes ?? 30)
+    );
+    setOutageDetAutoNotice(
+      Boolean(config.outageDetector?.autoEnableOutageNotice)
+    );
+    setOutageDetAutoWa(Boolean(config.outageDetector?.autoBroadcastWhatsApp));
+
+    setZoneRoutes(config.zoneRoutes || []);
+  }, [config]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setSavedNotice(false);
+    setErrorMsg(null);
+
+    try {
+      await onSave({
+        sipDomain: sipDomain.trim(),
+        sipPort: Number(sipPort) || 5060,
+        sipUsername: sipUsername.trim(),
+        sipAuthUser: sipAuthUser.trim(),
+        ...(sipPassword ? { sipPassword } : {}),
+        sipTransport,
+        publicIp: publicIp.trim(),
+        keepAliveIntervalSec: Number(keepAliveIntervalSec) || 25,
+        registerExpiresSec: Number(registerExpiresSec) || 120,
+        rtpPortRangeStart: Number(rtpPortRangeStart) || 10000,
+        rtpPortRangeEnd: Number(rtpPortRangeEnd) || 10100,
+        voiceName,
+        languageMode,
+        transferExtension: transferExtension.trim() || '101',
+        departmentExtensions: {
+          sales: salesExtension.trim(),
+          technical: technicalExtension.trim(),
+          billing: billingExtension.trim(),
+        },
+        transferMode,
+        bargeInSensitivity,
+        tokenSaverEnabled,
+        voicemailAutoCut,
+        silenceHangupSec: Number(silenceHangupSec) || 0,
+        recordingRetentionDays: Math.max(
+          0,
+          Math.min(365, Number(recordingRetentionDays) || 0)
+        ),
+        systemPrompt,
+        autoRegister,
+        autoCallbackEnabled,
+        telegramEnabled,
+        dailySummaryTelegramEnabled,
+        telegramChatId: telegramChatId.trim(),
+        ...(telegramBotToken.trim()
+          ? { telegramBotToken: telegramBotToken.trim() }
+          : {}),
+        messaging: {
+          whatsappAutoAfterCall,
+          smsAutoAfterCall,
+          whatsappAiBotEnabled,
+          reminderFunnelEnabled,
+          reminderWaDaysBefore: Math.max(
+            1,
+            Math.min(15, Number(reminderWaDaysBefore) || 3)
+          ),
+          reminderSmsDaysBefore: Math.max(
+            0,
+            Math.min(10, Number(reminderSmsDaysBefore) || 1)
+          ),
+          csatFollowUpEnabled,
+          csatDelayMinutes: Math.max(
+            0,
+            Math.min(1440, Number(csatDelayMinutes) || 0)
+          ),
+          whatsappWebhookUrl: whatsappWebhookUrl.trim(),
+          ...(whatsappWebhookSecret.trim()
+            ? { whatsappWebhookSecret: whatsappWebhookSecret.trim() }
+            : {}),
+          smsGatewayUrl: smsGatewayUrl.trim(),
+          smsGatewayMethod,
+          ...(smsGatewaySecret.trim()
+            ? { smsGatewaySecret: smsGatewaySecret.trim() }
+            : {}),
+          bkashMerchantNumber: bkashMerchantNumber.trim(),
+          nagadNumber: nagadNumber.trim(),
+          paymentMessageTemplate:
+            paymentMessageTemplate.trim() || getDefaultPaymentTemplate(),
+          ticketMessageTemplate:
+            ticketMessageTemplate.trim() || getDefaultTicketTemplate(),
+        },
+        mikrotik: {
+          enabled: mikrotikEnabled,
+          host: mikrotikHost.trim(),
+          username: mikrotikUsername.trim(),
+          ...(mikrotikPassword ? { password: mikrotikPassword } : {}),
+          verifyTls: mikrotikVerifyTls,
+          allowAiControl: mikrotikAllowAiControl,
+          autoReconnectOnPayment: mikrotikAutoReconnect,
+        },
+        outageDetector: {
+          enabled: outageDetEnabled,
+          minOfflineCount: Math.max(
+            2,
+            Math.min(100, Number(outageDetMinCount) || 4)
+          ),
+          minOfflinePercent: Math.max(
+            10,
+            Math.min(100, Number(outageDetMinPct) || 45)
+          ),
+          cooldownMinutes: Math.max(
+            5,
+            Math.min(1440, Number(outageDetCooldownMin) || 30)
+          ),
+          autoEnableOutageNotice: outageDetAutoNotice,
+          autoBroadcastWhatsApp: outageDetAutoWa,
+        },
+        zoneRoutes: zoneRoutes
+          .filter((r) => r.zone.trim() || r.technicianName.trim())
+          .map((r) => ({
+            ...r,
+            zone: r.zone.trim(),
+            technicianName: r.technicianName.trim(),
+            phoneNumber: r.phoneNumber.trim(),
+            transferExtension: r.transferExtension.trim(),
+            telegramChatId: r.telegramChatId.trim(),
+          })),
+      });
+      setSipPassword('');
+      setTelegramBotToken('');
+      setWhatsappWebhookSecret('');
+      setSmsGatewaySecret('');
+      setMikrotikPassword('');
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 3000);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Failed to save configuration'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTestTelegram = async () => {
+    setTestingTelegram(true);
+    setTelegramNotice(null);
+    try {
+      await onTestTelegram({
+        ...(telegramBotToken.trim()
+          ? { telegramBotToken: telegramBotToken.trim() }
+          : {}),
+        telegramChatId: telegramChatId.trim(),
+      });
+      setTelegramNotice({
+        ok: true,
+        text: 'Test alert delivered to Telegram.',
+      });
+    } catch (err) {
+      setTelegramNotice({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Failed sending Telegram test alert.',
+      });
+    } finally {
+      setTestingTelegram(false);
+    }
+  };
+
+  const handleTestMessaging = async (channel: 'whatsapp' | 'sms') => {
+    if (!authFetch) return;
+    if (!testMsgPhone.trim()) {
+      setMessagingNotice({
+        ok: false,
+        text: 'Enter a test phone number first (e.g. 01711000000).',
+      });
+      return;
+    }
+    setTestingMessaging(channel);
+    setMessagingNotice(null);
+    try {
+      const res = await authFetch('/api/messages/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel,
+          phoneNumber: testMsgPhone.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Gateway test failed.');
+      }
+      if (data.status === 'failed') {
+        setMessagingNotice({
+          ok: false,
+          text: `${channel.toUpperCase()} gateway error: ${data.error || 'Failed'}`,
+        });
+      } else if (data.status === 'queued') {
+        setMessagingNotice({
+          ok: true,
+          text: `No webhook URL saved yet — logged with 1-click ${channel.toUpperCase()} link! Save settings first if you entered a new webhook URL.`,
+        });
+      } else {
+        setMessagingNotice({
+          ok: true,
+          text: `Test ${channel.toUpperCase()} dispatched via ${data.gatewayUsed || 'gateway'}!`,
+        });
+      }
+    } catch (err) {
+      setMessagingNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Messaging test failed.',
+      });
+    } finally {
+      setTestingMessaging(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!authFetch) return;
+    if (waSession?.state !== 'connecting' && waSession?.state !== 'qr') return;
+    const timer = setInterval(() => {
+      authFetch('/api/whatsapp/status')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data && onWaSessionChange) {
+            onWaSessionChange(data as WhatsAppSessionSnapshot);
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [authFetch, waSession?.state, onWaSessionChange]);
+
+  const handleConnectWhatsAppQr = async (fresh = false) => {
+    if (!authFetch) return;
+    setWaBusy(true);
+    setWaLocalError(null);
+    try {
+      const res = await authFetch('/api/whatsapp/connect', {
+        method: 'POST',
+        body: JSON.stringify({ fresh }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed starting WhatsApp QR session.');
+      }
+      if (onWaSessionChange) {
+        onWaSessionChange(data as WhatsAppSessionSnapshot);
+      }
+    } catch (err) {
+      setWaLocalError(
+        err instanceof Error ? err.message : 'Failed starting WhatsApp QR session.'
+      );
+    } finally {
+      setWaBusy(false);
+    }
+  };
+
+  const handleDisconnectWhatsAppQr = async () => {
+    if (!authFetch) return;
+    setWaBusy(true);
+    setWaLocalError(null);
+    try {
+      const res = await authFetch('/api/whatsapp/disconnect', {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed disconnecting WhatsApp.');
+      }
+      if (onWaSessionChange) {
+        onWaSessionChange(data as WhatsAppSessionSnapshot);
+      }
+    } catch (err) {
+      setWaLocalError(
+        err instanceof Error ? err.message : 'Failed disconnecting WhatsApp.'
+      );
+    } finally {
+      setWaBusy(false);
+    }
+  };
+
+  const handleRunFunnelNow = async () => {
+    if (!authFetch) return;
+    setRunningFunnel(true);
+    setFunnelNotice(null);
+    try {
+      const res = await authFetch('/api/messaging/run-funnel', {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed running smart reminder funnel.');
+      }
+      setFunnelNotice({
+        ok: true,
+        text: `Funnel completed: Scanned ${data.scanned ?? 0} · WA sent ${data.waSent ?? 0} · SMS sent ${data.smsSent ?? 0} · Voice-due ${data.voiceDueCount ?? 0}.`,
+      });
+    } catch (err) {
+      setFunnelNotice({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Failed running smart reminder funnel.',
+      });
+    } finally {
+      setRunningFunnel(false);
+    }
+  };
+
+  const handleTestMikrotik = async () => {
+    if (!authFetch) return;
+    setTestingMikrotik(true);
+    setMikrotikNotice(null);
+    try {
+      const res = await authFetch('/api/mikrotik/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: true,
+          host: mikrotikHost.trim(),
+          username: mikrotikUsername.trim(),
+          ...(mikrotikPassword ? { password: mikrotikPassword } : {}),
+          verifyTls: mikrotikVerifyTls,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        throw new Error(
+          data.message || data.error || 'MikroTik connection failed.'
+        );
+      }
+      setMikrotikNotice({
+        ok: true,
+        text: data.message || 'Connected to MikroTik RouterOS!',
+      });
+    } catch (err) {
+      setMikrotikNotice({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Failed connecting to MikroTik RouterOS.',
+      });
+    } finally {
+      setTestingMikrotik(false);
+    }
+  };
+
+  const addZoneRoute = () => {
+    setZoneRoutes((prev) => [
+      ...prev,
+      {
+        id: `zone_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        zone: '',
+        technicianName: '',
+        phoneNumber: '',
+        transferExtension: '',
+        telegramChatId: '',
+      },
+    ]);
+  };
+
+  const updateZoneRoute = (
+    id: string,
+    field: keyof ZoneRouteRule,
+    value: string
+  ) => {
+    setZoneRoutes((prev) =>
+      prev.map((row) => (row.id === id ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const removeZoneRoute = (id: string) => {
+    setZoneRoutes((prev) => prev.filter((row) => row.id !== id));
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-8">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-5">
+        <div>
+          <h2 className="text-xl font-semibold text-slate-900">
+            SIP Trunk &amp; Voice Agent Settings
+          </h2>
+          <p className="mt-1 text-sm text-slate-500">
+            Persisted to <span className="font-mono text-xs text-slate-700">data/config.json</span> on the server for portable local and VPS deployments.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-3">
+          {savedNotice && (
+            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-emerald-700">
+              <Check className="h-4 w-4" />
+              Settings saved
+            </span>
+          )}
+          <button
+            type="submit"
+            disabled={saving}
+            className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {saving ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Save className="h-4 w-4" />
+            )}
+            Save &amp; Apply
+          </button>
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          {errorMsg}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 gap-8 lg:grid-cols-2">
+        {/* Section 1: SIP Registration & NAT Traversal */}
+        <section className="rounded-xl border border-slate-200 bg-white p-6">
+          <div className="border-b border-slate-100 pb-4">
+            <h3 className="text-base font-semibold text-slate-900">
+              SIP Extension &amp; NAT Traversal
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Connects with RFC 3581 rport, Symmetric RTP, and periodic OPTIONS keep-alive.
+            </p>
+          </div>
+
+          <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700">
+                SIP Server IP or Domain
+              </label>
+              <input
+                type="text"
+                value={sipDomain}
+                onChange={(e) => setSipDomain(e.target.value)}
+                placeholder="pbx.example.com or 192.168.1.50"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                SIP Port
+              </label>
+              <input
+                type="number"
+                value={sipPort}
+                onChange={(e) => setSipPort(e.target.value)}
+                min={1}
+                max={65535}
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                Transport Protocol
+              </label>
+              <div className="mt-1.5 grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1">
+                {(['UDP', 'TCP'] as const).map((proto) => (
+                  <button
+                    key={proto}
+                    type="button"
+                    onClick={() => setSipTransport(proto)}
+                    className={`rounded-md py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      sipTransport === proto
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {proto}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                Extension Username
+              </label>
+              <input
+                type="text"
+                value={sipUsername}
+                onChange={(e) => setSipUsername(e.target.value)}
+                placeholder="100"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                Auth User (Optional)
+              </label>
+              <input
+                type="text"
+                value={sipAuthUser}
+                onChange={(e) => setSipAuthUser(e.target.value)}
+                placeholder="Defaults to username"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700">
+                SIP Password
+              </label>
+              <input
+                type="password"
+                value={sipPassword}
+                onChange={(e) => setSipPassword(e.target.value)}
+                placeholder={
+                  config.sipPasswordSet
+                    ? 'Stored securely on server (leave blank to keep existing)'
+                    : 'Enter SIP extension secret'
+                }
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                Public IP Override (VPS)
+              </label>
+              <input
+                type="text"
+                value={publicIp}
+                onChange={(e) => setPublicIp(e.target.value)}
+                placeholder="Auto via STUN / rport"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                Human Transfer Extension
+              </label>
+              <input
+                type="text"
+                value={transferExtension}
+                onChange={(e) => setTransferExtension(e.target.value)}
+                placeholder="101"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                NAT Keep-Alive (sec)
+              </label>
+              <input
+                type="number"
+                value={keepAliveIntervalSec}
+                onChange={(e) => setKeepAliveIntervalSec(e.target.value)}
+                min={10}
+                max={120}
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                REGISTER Expiry (sec)
+              </label>
+              <input
+                type="number"
+                value={registerExpiresSec}
+                onChange={(e) => setRegisterExpiresSec(e.target.value)}
+                min={30}
+                max={3600}
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                RTP Port Range Start
+              </label>
+              <input
+                type="number"
+                value={rtpPortRangeStart}
+                onChange={(e) => setRtpPortRangeStart(e.target.value)}
+                min={1024}
+                max={65530}
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                RTP Port Range End
+              </label>
+              <input
+                type="number"
+                value={rtpPortRangeEnd}
+                onChange={(e) => setRtpPortRangeEnd(e.target.value)}
+                min={1026}
+                max={65535}
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700">
+                Multi-Department Transfer Extensions (Optional)
+              </label>
+              <div className="mt-1.5 grid grid-cols-3 gap-3">
+                <input
+                  type="text"
+                  value={salesExtension}
+                  onChange={(e) => setSalesExtension(e.target.value)}
+                  placeholder="Sales Ext (e.g. 102)"
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={technicalExtension}
+                  onChange={(e) => setTechnicalExtension(e.target.value)}
+                  placeholder="Tech / NOC (e.g. 103)"
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={billingExtension}
+                  onChange={(e) => setBillingExtension(e.target.value)}
+                  placeholder="Billing Ext (e.g. 104)"
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+              <p className="mt-1 text-[11px] text-slate-500">
+                AI routes sales, technical support, or billing transfers directly to the matching extension.
+              </p>
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700">
+                Human Transfer Mode
+              </label>
+              <select
+                value={transferMode}
+                onChange={(e) =>
+                  setTransferMode(e.target.value as SipTransferMode)
+                }
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+              >
+                <option value="bridge">
+                  Smart Audio Bridge (Recommended — keeps customer call open, falls back to REFER)
+                </option>
+                <option value="refer">
+                  SIP REFER (Blind PBX transfer with Digest Auth)
+                </option>
+              </select>
+            </div>
+
+            <div className="sm:col-span-2 pt-1 space-y-2">
+              <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoRegister}
+                  onChange={(e) => setAutoRegister(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                />
+                Always keep SIP extension online (auto-register on startup, renew before expiry &amp; auto-reconnect)
+              </label>
+              <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoCallbackEnabled}
+                  onChange={(e) => setAutoCallbackEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                />
+                Auto-dial scheduled callbacks automatically when due time arrives
+              </label>
+            </div>
+          </div>
+        </section>
+
+        {/* Section 2: Gemini Live Voice & Business Prompt */}
+        <section className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col">
+          <div className="border-b border-slate-100 pb-4">
+            <h3 className="text-base font-semibold text-slate-900">
+              Gemini Live Voice &amp; Knowledge
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Low-latency 16kHz/24kHz native audio conversation with automatic barge-in.
+            </p>
+          </div>
+
+          <div className="mt-5 space-y-4 flex-1 flex flex-col">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Agent Voice
+                </label>
+                <select
+                  value={voiceName}
+                  onChange={(e) => setVoiceName(e.target.value)}
+                  className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+                >
+                  {availableVoices.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name} — {v.tone}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Barge-In Sensitivity
+                </label>
+                <select
+                  value={bargeInSensitivity}
+                  onChange={(e) =>
+                    setBargeInSensitivity(e.target.value as BargeInSensitivity)
+                  }
+                  className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+                >
+                  <option value="low">Low (Noise-resistant)</option>
+                  <option value="medium">Medium (Balanced)</option>
+                  <option value="high">High (Instant interruption)</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                Language Preference
+              </label>
+              <div className="mt-1.5 grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1">
+                {[
+                  { id: 'bilingual', label: 'Bengali & English' },
+                  { id: 'bn', label: 'Bengali (বাংলা)' },
+                  { id: 'en', label: 'English Only' },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setLanguageMode(opt.id as LanguageMode)}
+                    className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap truncate ${
+                      languageMode === opt.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+              <label className="flex items-start gap-2.5 text-sm text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={tokenSaverEnabled}
+                  onChange={(e) => setTokenSaverEnabled(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                />
+                <span>
+                  <span className="font-medium text-slate-900">
+                    Token Saver Mode (Recommended)
+                  </span>
+                  <span className="mt-0.5 block text-xs text-slate-500">
+                    Pauses idle silence audio streaming (VAD gating + echo suppression), trims outbound billing prompts, and load-balances calls evenly across all API keys.
+                  </span>
+                </span>
+              </label>
+
+              {tokenSaverEnabled && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 pt-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700">
+                      Dead-Line Silence Auto-Hangup (sec)
+                    </label>
+                    <p className="text-[11px] text-slate-500">
+                      Auto-disconnects silent/voicemail SIP lines (0 = disabled).
+                    </p>
+                  </div>
+                  <input
+                    type="number"
+                    value={silenceHangupSec}
+                    onChange={(e) => setSilenceHangupSec(e.target.value)}
+                    min={0}
+                    max={120}
+                    className="w-24 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-sm tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                  />
+                </div>
+              )}
+
+              <div className="border-t border-slate-200/80 pt-3 space-y-3">
+                <label className="flex items-start gap-2.5 text-sm text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={voicemailAutoCut}
+                    onChange={(e) => setVoicemailAutoCut(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                  />
+                  <span>
+                    <span className="font-medium text-slate-900">
+                      Operator / Voicemail Auto-Cut (AMD)
+                    </span>
+                    <span className="mt-0.5 block text-xs text-slate-500">
+                      Detects switched-off, unreachable, or voicemail operator prompts in outbound calls and cuts immediately to save tokens.
+                    </span>
+                  </span>
+                </label>
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700">
+                      Auto-Delete Call Recordings After (days)
+                    </label>
+                    <p className="text-[11px] text-slate-500">
+                      Keeps disk clean automatically (0 = keep forever).
+                    </p>
+                  </div>
+                  <input
+                    type="number"
+                    value={recordingRetentionDays}
+                    onChange={(e) => setRecordingRetentionDays(e.target.value)}
+                    min={0}
+                    max={365}
+                    className="w-24 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-sm tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex-1 flex flex-col">
+              <div className="flex items-center justify-between">
+                <label className="block text-xs font-medium text-slate-700">
+                  System Prompt &amp; Business Knowledge
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setSystemPrompt(DEFAULT_PROMPT_TEMPLATE)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Reset default
+                </button>
+              </div>
+              <textarea
+                value={systemPrompt}
+                onChange={(e) => setSystemPrompt(e.target.value)}
+                rows={8}
+                placeholder="Describe your company, hours, pricing, FAQs, and call handling rules..."
+                className="mt-1.5 w-full flex-1 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Section 3: Telegram Complaint Alerts */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900">
+              Telegram Team &amp; Complaint Alerts
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Automatically sends an instant Telegram alert for customer complaints, new connection sales leads, and team callback requests (with post-call safety net).
+            </p>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <span
+              className={`text-xs font-medium ${
+                telegramEnabled &&
+                (config.telegramBotTokenSet || telegramBotToken.trim()) &&
+                telegramChatId.trim()
+                  ? 'text-emerald-700'
+                  : 'text-slate-500'
+              }`}
+            >
+              {telegramEnabled &&
+              (config.telegramBotTokenSet || telegramBotToken.trim()) &&
+              telegramChatId.trim()
+                ? 'Active on complaints'
+                : 'Inactive'}
+            </span>
+            <button
+              type="button"
+              onClick={handleTestTelegram}
+              disabled={testingTelegram}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {testingTelegram ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              Send Test Alert
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="sm:col-span-2 space-y-2">
+            <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={telegramEnabled}
+                onChange={(e) => setTelegramEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+              />
+              Enable real-time Telegram notifications for customer complaints &amp; leads
+            </label>
+            <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={dailySummaryTelegramEnabled}
+                onChange={(e) => setDailySummaryTelegramEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+              />
+              Auto-send Daily Campaign &amp; Call Summary to Telegram when schedule ends
+            </label>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Telegram Bot Token
+            </label>
+            <input
+              type="password"
+              value={telegramBotToken}
+              onChange={(e) => setTelegramBotToken(e.target.value)}
+              placeholder={
+                config.telegramBotTokenSet
+                  ? 'Stored securely on server (leave blank to keep)'
+                  : '123456789:ABCdef... from @BotFather'
+              }
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Telegram Chat ID or Group ID
+            </label>
+            <input
+              type="text"
+              value={telegramChatId}
+              onChange={(e) => setTelegramChatId(e.target.value)}
+              placeholder="e.g. 123456789 or -1001234567890"
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        {telegramNotice && (
+          <div
+            className={`mt-4 rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
+              telegramNotice.ok
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : 'border-red-200 bg-red-50 text-red-700'
+            }`}
+          >
+            {telegramNotice.text}
+          </div>
+        )}
+
+        <p className="mt-3 text-xs text-slate-500">
+          Create a bot via <span className="font-mono text-slate-700">@BotFather</span> on Telegram, send <span className="font-mono text-slate-700">/start</span> to your bot, and paste your Chat ID from <span className="font-mono text-slate-700">@userinfobot</span> (or group ID). Click Save &amp; Apply after updating.
+        </p>
+      </section>
+
+      {/* Section 4: Zero-API WhatsApp QR & SMS Auto-Messaging */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <MessageSquare className="h-4 w-4 text-emerald-700" />
+              <h3 className="text-base font-semibold text-slate-900">
+                WhatsApp &amp; SMS Messaging (QR Login + Optional Gateway)
+              </h3>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Scan the WhatsApp QR code below to send real messages directly from your phone without any API, or use 1-click <span className="font-mono text-slate-700">wa.me</span> &amp; <span className="font-mono text-slate-700">sms:</span> links / Android SMS Gateway.
+            </p>
+          </div>
+        </div>
+
+        {/* Built-in WhatsApp Web QR Login */}
+        {authFetch && (
+          <div className="border-b border-slate-100 pb-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <QrCode className="h-4 w-4 text-slate-700" />
+                  <h4 className="text-sm font-semibold text-slate-900">
+                    WhatsApp Web QR Login
+                  </h4>
+                  <span
+                    className={`text-xs font-medium ${
+                      waSession?.state === 'connected'
+                        ? 'text-emerald-700'
+                        : waSession?.state === 'qr' ||
+                            waSession?.state === 'connecting'
+                          ? 'text-amber-700'
+                          : waSession?.state === 'error'
+                            ? 'text-red-700'
+                            : 'text-slate-500'
+                    }`}
+                  >
+                    ·{' '}
+                    {waSession?.state === 'connected'
+                      ? `Connected${waSession.phoneNumber ? ` (${waSession.phoneNumber})` : ''}${waSession.pushName ? ` · ${waSession.pushName}` : ''}`
+                      : waSession?.state === 'qr'
+                        ? 'Waiting for QR Scan'
+                        : waSession?.state === 'connecting'
+                          ? 'Connecting...'
+                          : waSession?.state === 'error'
+                            ? 'Connection Error'
+                            : 'Not Linked'}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Scan once from WhatsApp → Linked Devices on your phone to automate bill reminders and support confirmations directly.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {waSession?.state === 'connected' ? (
+                  <button
+                    type="button"
+                    disabled={waBusy}
+                    onClick={() => void handleDisconnectWhatsAppQr()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    {waBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Unplug className="h-3.5 w-3.5" />
+                    )}
+                    Disconnect WhatsApp
+                  </button>
+                ) : (
+                  <>
+                    {(waSession?.state === 'qr' ||
+                      waSession?.state === 'connecting') && (
+                      <button
+                        type="button"
+                        disabled={waBusy}
+                        onClick={() => void handleDisconnectWhatsAppQr()}
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={waBusy}
+                      onClick={() =>
+                        void handleConnectWhatsAppQr(waSession?.state === 'qr')
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      {waBusy || waSession?.state === 'connecting' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : waSession?.state === 'qr' ? (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      ) : (
+                        <QrCode className="h-3.5 w-3.5" />
+                      )}
+                      {waSession?.state === 'qr'
+                        ? 'Refresh QR Code'
+                        : waSession?.state === 'connecting'
+                          ? 'Generating QR...'
+                          : 'Connect WhatsApp (Show QR)'}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {waSession?.state === 'qr' && waSession.qrDataUrl && (
+              <div className="flex flex-wrap items-center gap-6 rounded-lg border border-slate-200 bg-slate-50/70 p-4">
+                <img
+                  src={waSession.qrDataUrl}
+                  alt="Scan WhatsApp QR Code to Link Device"
+                  className="h-44 w-44 rounded-lg border border-slate-200 bg-white p-2 shrink-0"
+                />
+                <div className="space-y-2 text-xs text-slate-700 max-w-md">
+                  <div className="font-semibold text-slate-900">
+                    Scan this QR code from your phone:
+                  </div>
+                  <ol className="list-decimal list-inside space-y-1 text-slate-600">
+                    <li>Open WhatsApp on your ISP support phone.</li>
+                    <li>
+                      Tap <span className="font-medium text-slate-800">Settings / Menu → Linked Devices → Link a Device</span>.
+                    </li>
+                    <li>Point your camera at this QR code to link instantly.</li>
+                  </ol>
+                </div>
+              </div>
+            )}
+
+            {(waLocalError || waSession?.lastError) && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-700">
+                {waLocalError || waSession?.lastError}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              bKash Payment Number (Shared via Template / AI)
+            </label>
+            <input
+              type="text"
+              value={bkashMerchantNumber}
+              onChange={(e) => setBkashMerchantNumber(e.target.value)}
+              placeholder="e.g. 017XXXXXXXX (Merchant / Personal)"
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Nagad Payment Number
+            </label>
+            <input
+              type="text"
+              value={nagadNumber}
+              onChange={(e) => setNagadNumber(e.target.value)}
+              placeholder="e.g. 018XXXXXXXX"
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div className="sm:col-span-2 flex flex-col gap-3 pt-1">
+            <div className="flex flex-wrap gap-5">
+              <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={whatsappAutoAfterCall}
+                  onChange={(e) => setWhatsappAutoAfterCall(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                />
+                Auto-send WhatsApp payment info after outbound reminder calls
+              </label>
+              <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={smsAutoAfterCall}
+                  onChange={(e) => setSmsAutoAfterCall(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                />
+                Auto-send SMS via Android SIM Gateway after outbound calls
+              </label>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+              <label className="flex items-start gap-2.5 text-sm text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={whatsappAiBotEnabled}
+                  onChange={(e) => setWhatsappAiBotEnabled(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                />
+                <span>
+                  <span className="font-medium">
+                    Enable WhatsApp Inbound AI Auto-Reply Bot &amp; Customer Self-Service
+                  </span>
+                  <span className="block text-xs text-slate-500 mt-0.5">
+                    Auto-replies to incoming customer WhatsApp messages in Bengali/Banglish with live ONU &amp; bill status, package info, TrxID capture, and instant Telegram ticketing (uses linked WhatsApp QR).
+                  </span>
+                </span>
+              </label>
+
+              <div className="border-t border-slate-200/80 pt-3 space-y-2.5">
+                <label className="flex items-start gap-2.5 text-sm text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={reminderFunnelEnabled}
+                    onChange={(e) => setReminderFunnelEnabled(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                  />
+                  <span>
+                    <span className="font-medium">
+                      Enable Smart Multi-Channel Reminder Funnel (WA → SMS → Voice)
+                    </span>
+                    <span className="block text-xs text-slate-500 mt-0.5">
+                      Automatically reminds SmartISP customers before expiry via WhatsApp, then SMS before due date, while expired accounts queue for AI voice calls (1 alert/day deduplicated).
+                    </span>
+                  </span>
+                </label>
+
+                <div className="flex flex-wrap items-end gap-3 pl-6">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600">
+                      WhatsApp days before expiry
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={15}
+                      value={reminderWaDaysBefore}
+                      onChange={(e) => setReminderWaDaysBefore(e.target.value)}
+                      className="mt-1 w-28 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600">
+                      SMS days before expiry
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={10}
+                      value={reminderSmsDaysBefore}
+                      onChange={(e) => setReminderSmsDaysBefore(e.target.value)}
+                      className="mt-1 w-28 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                    />
+                  </div>
+                  {authFetch && (
+                    <button
+                      type="button"
+                      disabled={runningFunnel}
+                      onClick={() => void handleRunFunnelNow()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      {runningFunnel ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5 text-slate-700" />
+                      )}
+                      Run Smart Funnel Now
+                    </button>
+                  )}
+                </div>
+
+                {funnelNotice && (
+                  <p
+                    className={`pl-6 text-xs font-medium ${
+                      funnelNotice.ok ? 'text-emerald-700' : 'text-red-600'
+                    }`}
+                  >
+                    {funnelNotice.text}
+                  </p>
+                )}
+              </div>
+
+              <div className="border-t border-slate-200/80 pt-3 space-y-2.5">
+                <label className="flex items-start gap-2.5 text-sm text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={csatFollowUpEnabled}
+                    onChange={(e) => setCsatFollowUpEnabled(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                  />
+                  <span>
+                    <span className="font-medium">
+                      Post-Repair WhatsApp CSAT Feedback &amp; Auto Re-open
+                    </span>
+                    <span className="block text-xs text-slate-500 mt-0.5">
+                      Automatically messages customers (1–5 rating) after a ticket is marked Resolved. Low ratings (1–2) or &ldquo;not fixed&rdquo; replies auto re-open the ticket and alert Telegram.
+                    </span>
+                  </span>
+                </label>
+
+                {csatFollowUpEnabled && (
+                  <div className="flex items-center gap-3 pl-6">
+                    <label className="text-[11px] font-medium text-slate-600">
+                      Delay after Mark Resolved (minutes):
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1440}
+                      value={csatDelayMinutes}
+                      onChange={(e) => setCsatDelayMinutes(e.target.value)}
+                      className="w-24 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Payment / Reminder Message Template
+            </label>
+            <textarea
+              rows={3}
+              value={paymentMessageTemplate}
+              onChange={(e) => setPaymentMessageTemplate(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Support Ticket Confirmation Template
+            </label>
+            <textarea
+              rows={3}
+              value={ticketMessageTemplate}
+              onChange={(e) => setTicketMessageTemplate(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div className="sm:col-span-2 text-[11px] text-slate-500">
+            Variables: <span className="font-mono text-slate-700">{'{name}'}</span>,{' '}
+            <span className="font-mono text-slate-700">{'{username}'}</span>,{' '}
+            <span className="font-mono text-slate-700">{'{due}'}</span>,{' '}
+            <span className="font-mono text-slate-700">{'{expiredDate}'}</span>,{' '}
+            <span className="font-mono text-slate-700">{'{bkash}'}</span>,{' '}
+            <span className="font-mono text-slate-700">{'{nagad}'}</span>,{' '}
+            <span className="font-mono text-slate-700">{'{ticketId}'}</span>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Self-Hosted WhatsApp Webhook URL (WAHA / Evolution / Baileys — Optional)
+            </label>
+            <input
+              type="url"
+              value={whatsappWebhookUrl}
+              onChange={(e) => setWhatsappWebhookUrl(e.target.value)}
+              placeholder="http://your-vps:3001/api/sendText"
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              WhatsApp Webhook Secret / API Key (Optional)
+            </label>
+            <input
+              type="password"
+              value={whatsappWebhookSecret}
+              onChange={(e) => setWhatsappWebhookSecret(e.target.value)}
+              placeholder={
+                config.messaging?.whatsappWebhookSecretSet
+                  ? 'Stored securely (leave blank to keep)'
+                  : 'Optional Bearer / X-Api-Key'
+              }
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Android SIM SMS Gateway URL (Optional — e.g. Traccar / SMS Gateway Android)
+            </label>
+            <div className="mt-1.5 flex gap-2">
+              <select
+                value={smsGatewayMethod}
+                onChange={(e) =>
+                  setSmsGatewayMethod(e.target.value === 'GET' ? 'GET' : 'POST')
+                }
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs text-slate-800 focus:border-slate-900 focus:outline-none"
+              >
+                <option value="POST">POST</option>
+                <option value="GET">GET</option>
+              </select>
+              <input
+                type="url"
+                value={smsGatewayUrl}
+                onChange={(e) => setSmsGatewayUrl(e.target.value)}
+                placeholder="http://phone-ip:8082/?to={phone}&message={message}"
+                className="flex-1 rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              SMS Gateway Secret / Bearer Token (Optional)
+            </label>
+            <input
+              type="password"
+              value={smsGatewaySecret}
+              onChange={(e) => setSmsGatewaySecret(e.target.value)}
+              placeholder={
+                config.messaging?.smsGatewaySecretSet
+                  ? 'Stored securely (leave blank to keep)'
+                  : 'Optional Bearer token'
+              }
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        {authFetch && (
+          <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
+            <input
+              type="text"
+              value={testMsgPhone}
+              onChange={(e) => setTestMsgPhone(e.target.value)}
+              placeholder="Test phone (e.g. 01711000000)"
+              className="w-56 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={testingMessaging !== null}
+              onClick={() => void handleTestMessaging('whatsapp')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            >
+              {testingMessaging === 'whatsapp' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5 text-emerald-700" />
+              )}
+              Test Saved WhatsApp
+            </button>
+            <button
+              type="button"
+              disabled={testingMessaging !== null}
+              onClick={() => void handleTestMessaging('sms')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            >
+              {testingMessaging === 'sms' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5 text-slate-700" />
+              )}
+              Test Saved SMS
+            </button>
+            <span className="text-[11px] text-slate-500">
+              Click Save &amp; Apply first after editing webhook URLs.
+            </span>
+          </div>
+        )}
+
+        {messagingNotice && (
+          <div
+            className={`rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
+              messagingNotice.ok
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : 'border-red-200 bg-red-50 text-red-700'
+            }`}
+          >
+            {messagingNotice.text}
+          </div>
+        )}
+      </section>
+
+      {/* Section 5: MikroTik RouterOS Live Check + Zone-Based Technician Routing */}
+      <div className="grid grid-cols-1 gap-8 lg:grid-cols-2">
+        <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+            <div>
+              <div className="flex items-center gap-2">
+                <PlugZap className="h-4 w-4 text-slate-700" />
+                <h3 className="text-base font-semibold text-slate-900">
+                  MikroTik RouterOS Live PPPoE (Optional)
+                </h3>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Billing software already provides ONU &amp; online status; add MikroTik RouterOS v7 REST API for direct real-time PPP active/uptime verification.
+              </p>
+            </div>
+            {authFetch && (
+              <button
+                type="button"
+                disabled={testingMikrotik || !mikrotikHost.trim()}
+                onClick={() => void handleTestMikrotik()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                {testingMikrotik ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <PlugZap className="h-3.5 w-3.5" />
+                )}
+                Test MikroTik
+              </button>
+            )}
+          </div>
+
+          <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={mikrotikEnabled}
+              onChange={(e) => setMikrotikEnabled(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+            />
+            Enable MikroTik RouterOS REST API check
+          </label>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700">
+                RouterOS REST URL (https://router-ip or port)
+              </label>
+              <input
+                type="url"
+                value={mikrotikHost}
+                onChange={(e) => setMikrotikHost(e.target.value)}
+                placeholder="https://103.x.x.x"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                API Read-Only Username
+              </label>
+              <input
+                type="text"
+                value={mikrotikUsername}
+                onChange={(e) => setMikrotikUsername(e.target.value)}
+                placeholder="ai_readonly"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                API Password
+              </label>
+              <input
+                type="password"
+                value={mikrotikPassword}
+                onChange={(e) => setMikrotikPassword(e.target.value)}
+                placeholder={
+                  config.mikrotik?.passwordSet
+                    ? 'Stored securely (leave blank to keep)'
+                    : 'Enter RouterOS password'
+                }
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            <div className="sm:col-span-2 space-y-2 pt-1">
+              <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={mikrotikVerifyTls}
+                  onChange={(e) => setMikrotikVerifyTls(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                />
+                Verify SSL/TLS certificate (uncheck for self-signed RouterOS certs)
+              </label>
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={mikrotikAllowAiControl}
+                  onChange={(e) => setMikrotikAllowAiControl(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                />
+                Allow Voice &amp; WhatsApp AI to Kick PPPoE session / Clear MAC Lock
+              </label>
+              <label className="flex items-center gap-2 text-xs font-medium text-emerald-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={mikrotikAutoReconnect}
+                  onChange={(e) => setMikrotikAutoReconnect(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-700 focus:ring-emerald-700"
+                />
+                Auto-enable disabled PPPoE line when bKash/Nagad TrxID payment verifies
+              </label>
+            </div>
+          </div>
+
+          {mikrotikNotice && (
+            <div
+              className={`rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
+                mikrotikNotice.ok
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  : 'border-red-200 bg-red-50 text-red-700'
+              }`}
+            >
+              {mikrotikNotice.text}
+            </div>
+          )}
+        </section>
+
+        <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Zone-Based Technician Routing
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Route area complaints to the local technician&apos;s Telegram chat and call extension automatically.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={addZoneRoute}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Zone
+            </button>
+          </div>
+
+          {zoneRoutes.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              No zone rules configured yet. All tickets use your default Telegram Chat ID and Technical extension.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {zoneRoutes.map((rule) => (
+                <div
+                  key={rule.id}
+                  className="rounded-lg border border-slate-200 bg-slate-50/60 p-3 space-y-2"
+                >
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                    <input
+                      type="text"
+                      value={rule.zone}
+                      onChange={(e) =>
+                        updateZoneRoute(rule.id, 'zone', e.target.value)
+                      }
+                      placeholder="Zone / Area (e.g. Badda)"
+                      className="sm:col-span-4 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={rule.technicianName}
+                      onChange={(e) =>
+                        updateZoneRoute(rule.id, 'technicianName', e.target.value)
+                      }
+                      placeholder="Technician Name"
+                      className="sm:col-span-4 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={rule.phoneNumber}
+                      onChange={(e) =>
+                        updateZoneRoute(rule.id, 'phoneNumber', e.target.value)
+                      }
+                      placeholder="Phone (017...)"
+                      className="sm:col-span-3 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                    />
+                    <div className="sm:col-span-1 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => removeZoneRoute(rule.id)}
+                        title="Remove zone rule"
+                        className="rounded-md p-1.5 text-slate-400 hover:bg-white hover:text-red-600 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      value={rule.transferExtension}
+                      onChange={(e) =>
+                        updateZoneRoute(
+                          rule.id,
+                          'transferExtension',
+                          e.target.value
+                        )
+                      }
+                      placeholder="SIP Transfer Ext (optional, e.g. 105)"
+                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={rule.telegramChatId}
+                      onChange={(e) =>
+                        updateZoneRoute(
+                          rule.id,
+                          'telegramChatId',
+                          e.target.value
+                        )
+                      }
+                      placeholder="Zone Telegram Chat ID (optional)"
+                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Section 6: Auto POP / OLT Outage Detector */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+          <div className="flex items-center gap-2">
+            <Radar className="h-4 w-4 text-amber-600" />
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Auto POP / OLT Outage Detector (Fiber Cut Monitor)
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Automatically detects sudden zone-wide offline or LOS spikes after SmartISP syncs, alerts Telegram, and optionally enables Outage Notice.
+              </p>
+            </div>
+          </div>
+          <label className="flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={outageDetEnabled}
+              onChange={(e) => setOutageDetEnabled(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+            />
+            Enable Auto Detection
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Minimum Offline Users in Zone
+            </label>
+            <input
+              type="number"
+              min={2}
+              max={100}
+              value={outageDetMinCount}
+              onChange={(e) => setOutageDetMinCount(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Minimum Offline Percentage (%)
+            </label>
+            <input
+              type="number"
+              min={10}
+              max={100}
+              value={outageDetMinPct}
+              onChange={(e) => setOutageDetMinPct(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Alert Cooldown per Zone (minutes)
+            </label>
+            <input
+              type="number"
+              min={5}
+              max={1440}
+              value={outageDetCooldownMin}
+              onChange={(e) => setOutageDetCooldownMin(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-6 pt-1">
+          <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={outageDetAutoNotice}
+              onChange={(e) => setOutageDetAutoNotice(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+            />
+            Auto-enable Outage Notice for that zone when fiber cut is detected
+          </label>
+          <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={outageDetAutoWa}
+              onChange={(e) => setOutageDetAutoWa(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+            />
+            Auto-broadcast WhatsApp Outage Alert to affected zone customers
+          </label>
+        </div>
+      </section>
+    </form>
+  );
+}

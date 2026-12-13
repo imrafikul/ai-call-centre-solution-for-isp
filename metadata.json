@@ -1,0 +1,6 @@
+{
+  "name": "AI SIP Voice Agent",
+  "description": "Connects a standard SIP extension to Google Gemini Live API for natural bilingual Bengali and English voice calls with NAT traversal, G.711 transcoding, barge-in, and REFER call transfer.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
