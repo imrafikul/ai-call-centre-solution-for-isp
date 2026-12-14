@@ -410,7 +410,7 @@ export function AuthGate({ authError, onAuthenticated }: AuthGateProps) {
             </div>
             <div className="flex items-center gap-3 px-4 py-2.5">
               <KeyRound className="h-4 w-4 text-slate-700 shrink-0" />
-              <span>Activate admin-issued licenses anytime</span>
+              <span>Free for everyone — all AI voice &amp; messaging features unlocked</span>
             </div>
             <div className="flex items-center gap-3 px-4 py-2.5">
               <ShieldCheck className="h-4 w-4 text-slate-700 shrink-0" />

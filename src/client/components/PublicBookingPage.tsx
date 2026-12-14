@@ -3,11 +3,13 @@ import {
   CheckCircle2,
   Loader2,
   MapPin,
+  MessageSquare,
   Phone,
   Search,
   Send,
   ShieldCheck,
   Wifi,
+  X,
 } from 'lucide-react';
 import type { PublicBookingPageData } from '../../shared/types.ts';
 
@@ -28,6 +30,7 @@ export function PublicBookingPage({ uid }: PublicBookingPageProps) {
   const [address, setAddress] = useState('');
   const [packageName, setPackageName] = useState('');
   const [notes, setNotes] = useState('');
+  const [chatOpen, setChatOpen] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -517,6 +520,36 @@ export function PublicBookingPage({ uid }: PublicBookingPageProps) {
             )}
           </section>
         </div>
+      </div>
+
+      {/* Floating Live AI Web Chat Widget */}
+      <div className="fixed right-5 bottom-5 z-50 flex flex-col items-end gap-3">
+        {chatOpen && (
+          <div className="w-[360px] max-w-[calc(100vw-28px)] h-[500px] max-h-[calc(100vh-100px)] rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
+            <iframe
+              src={`/chat/${encodeURIComponent(uid)}?embed=1`}
+              title="Live ISP Support Chat"
+              className="h-full w-full border-0"
+            />
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={() => setChatOpen((v) => !v)}
+          className="inline-flex items-center gap-2 rounded-full bg-slate-900 px-4 py-3 text-xs font-semibold text-white shadow-lg hover:bg-slate-800 cursor-pointer"
+        >
+          {chatOpen ? (
+            <>
+              <X className="h-4 w-4" />
+              Close Chat
+            </>
+          ) : (
+            <>
+              <MessageSquare className="h-4 w-4 text-emerald-400" />
+              Live AI Support Chat
+            </>
+          )}
+        </button>
       </div>
     </div>
   );

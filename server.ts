@@ -14,12 +14,16 @@ import {
   adminRevokeLicenseRecord,
   adminUpdateUserRecord,
   createSessionToken,
+  createTeamReseller,
+  deleteTeamReseller,
   ensureAuthStoreSeeded,
   isBootstrapAdminEmail,
+  listTeamResellers,
   loginUser,
   redeemLicenseForUser,
   signupUser,
   toServerUserAccountState,
+  updateTeamReseller,
   updateUserPersonalApiPreference,
   updateUserProfileAndPassword,
   verifySessionToken,
@@ -37,7 +41,15 @@ import {
   assertValidRecordingId,
   getRecordingFilePath,
 } from './src/server/audio/callRecorder.ts';
-import type { UserAccount } from './src/shared/types.ts';
+import {
+  verifyMessengerSignature,
+  verifyMessengerVerifyToken,
+} from './src/server/messaging/messengerClient.ts';
+import type {
+  AgentStatusSnapshot,
+  TicketStatus,
+  UserAccount,
+} from './src/shared/types.ts';
 
 const SESSION_COOKIE_NAME = 'asva_session';
 const AUTH_RATE_WINDOW_MS = 10 * 60 * 1000;
@@ -224,11 +236,88 @@ function requireAdmin(
   next();
 }
 
+function requireOwnerOrAdmin(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  if (!req.authUser || req.authUser.role === 'reseller') {
+    res.status(403).json({
+      error: 'Owner or administrator privileges required for this action.',
+    });
+    return;
+  }
+  next();
+}
+
+function resolveEffectiveTenantUid(user: UserAccount): string {
+  if (user.role === 'reseller' && user.managedByUid) {
+    return user.managedByUid;
+  }
+  return user.uid;
+}
+
+function scopeSnapshotForUser(
+  snapshot: AgentStatusSnapshot,
+  user: UserAccount,
+  mgr: VoiceAgentManager
+): AgentStatusSnapshot {
+  if (user.role !== 'reseller' || !user.assignedZone?.trim()) {
+    return snapshot;
+  }
+  const zoneLower = user.assignedZone.trim().toLowerCase();
+  const zoneCustomers = mgr
+    .getSmartIspCustomersPreview('', 10000)
+    .customers.filter((c) => (c.zone || '').toLowerCase().includes(zoneLower));
+  const zoneUsernames = new Set(
+    zoneCustomers
+      .map((c) => c.username?.trim().toLowerCase())
+      .filter((u): u is string => Boolean(u && u !== '-'))
+  );
+  const zonePhones = new Set(
+    zoneCustomers
+      .map((c) => String(c.phoneNumber || '').replace(/\D/g, '').slice(-10))
+      .filter((p) => p.length >= 8)
+  );
+
+  const filteredTickets = snapshot.tickets.filter(
+    (t) =>
+      (t.address || '').toLowerCase().includes(zoneLower) ||
+      t.summary.toLowerCase().includes(zoneLower)
+  );
+
+  const filteredPayments = (snapshot.payments || []).filter((p) => {
+    const u = p.username?.trim().toLowerCase();
+    const ph = String(p.customerPhone || '').replace(/\D/g, '').slice(-10);
+    if (u && zoneUsernames.has(u)) return true;
+    if (ph && zonePhones.has(ph)) return true;
+    return false;
+  });
+
+  return {
+    ...snapshot,
+    tickets: filteredTickets,
+    payments: filteredPayments,
+  };
+}
+
 async function bootstrap(): Promise<void> {
   ensureAuthStoreSeeded();
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '16mb' }));
+  app.use(
+    express.json({
+      limit: '16mb',
+      verify: (req, _res, buf) => {
+        if (
+          typeof req.url === 'string' &&
+          req.url.startsWith('/api/webhooks/messenger')
+        ) {
+          (req as Request & { rawBody?: Buffer }).rawBody = buf;
+        }
+      },
+    })
+  );
 
   app.use('/api', (_req, res, next) => {
     res.setHeader(
@@ -243,7 +332,7 @@ async function bootstrap(): Promise<void> {
 
   const tenantPool = new TenantManagerPool();
   const getTenantManager = (req: AuthenticatedRequest): VoiceAgentManager =>
-    tenantPool.getOrCreate(req.authUser!.uid);
+    tenantPool.getOrCreate(resolveEffectiveTenantUid(req.authUser!));
 
   // Track external origin for anti-sleep self-ping keep-alive when browser tabs close
   const keepAliveUrlFile = path.resolve(process.cwd(), 'data', '.keepalive-url');
@@ -400,12 +489,15 @@ async function bootstrap(): Promise<void> {
       if (isBootstrapAdminEmail(account.email)) {
         tenantPool.claimLegacyForBootstrapAdmin(account.uid);
       }
-      tenantPool.getOrCreate(account.uid, toServerUserAccountState(account));
+      tenantPool.getOrCreate(
+        resolveEffectiveTenantUid(account),
+        account.role === 'reseller' ? undefined : toServerUserAccountState(account)
+      );
       setSessionCookie(req, res, token);
       res.json({
         account,
         token,
-        personalApi: getTenantPersonalApiStatus(account.uid),
+        personalApi: getTenantPersonalApiStatus(resolveEffectiveTenantUid(account)),
       });
     } catch (err) {
       res.status(401).json({
@@ -424,11 +516,15 @@ async function bootstrap(): Promise<void> {
     if (isBootstrapAdminEmail(account.email)) {
       tenantPool.claimLegacyForBootstrapAdmin(account.uid);
     }
-    tenantPool.getOrCreate(account.uid, toServerUserAccountState(account));
+    const effectiveUid = resolveEffectiveTenantUid(account);
+    tenantPool.getOrCreate(
+      effectiveUid,
+      account.role === 'reseller' ? undefined : toServerUserAccountState(account)
+    );
     res.json({
       account,
       token: req.sessionToken,
-      personalApi: getTenantPersonalApiStatus(account.uid),
+      personalApi: getTenantPersonalApiStatus(effectiveUid),
     });
   });
 
@@ -480,12 +576,16 @@ async function bootstrap(): Promise<void> {
       if (isBootstrapAdminEmail(account.email)) {
         tenantPool.claimLegacyForBootstrapAdmin(account.uid);
       }
+      const effectiveUid = resolveEffectiveTenantUid(account);
       const accountState = toServerUserAccountState(account);
-      tenantPool.getOrCreate(account.uid, accountState);
+      tenantPool.getOrCreate(
+        effectiveUid,
+        account.role === 'reseller' ? undefined : accountState
+      );
       res.json({
         account,
         accountState,
-        personalApi: getTenantPersonalApiStatus(account.uid),
+        personalApi: getTenantPersonalApiStatus(effectiveUid),
       });
     }
   );
@@ -516,13 +616,16 @@ async function bootstrap(): Promise<void> {
     '/api/account/personal-api',
     requireAuth,
     (req: AuthenticatedRequest, res) => {
-      res.json(getTenantPersonalApiStatus(req.authUser!.uid));
+      res.json(
+        getTenantPersonalApiStatus(resolveEffectiveTenantUid(req.authUser!))
+      );
     }
   );
 
   app.post(
     '/api/account/personal-api',
     requireAuth,
+    requireOwnerOrAdmin,
     (req: AuthenticatedRequest, res) => {
       try {
         const caller = req.authUser!;
@@ -574,6 +677,7 @@ async function bootstrap(): Promise<void> {
   app.patch(
     '/api/account/personal-api/keys/:keyId',
     requireAuth,
+    requireOwnerOrAdmin,
     (req: AuthenticatedRequest, res) => {
       try {
         const keyId = String(req.params.keyId || '').trim();
@@ -610,6 +714,7 @@ async function bootstrap(): Promise<void> {
   app.delete(
     '/api/account/personal-api/keys/:keyId',
     requireAuth,
+    requireOwnerOrAdmin,
     (req: AuthenticatedRequest, res) => {
       try {
         const keyId = String(req.params.keyId || '').trim();
@@ -630,6 +735,7 @@ async function bootstrap(): Promise<void> {
   app.post(
     '/api/account/personal-api/reset-health',
     requireAuth,
+    requireOwnerOrAdmin,
     (req: AuthenticatedRequest, res) => {
       try {
         res.json(resetTenantKeyPoolHealth(req.authUser!.uid));
@@ -647,6 +753,7 @@ async function bootstrap(): Promise<void> {
   app.delete(
     '/api/account/personal-api',
     requireAuth,
+    requireOwnerOrAdmin,
     (req: AuthenticatedRequest, res) => {
       const updatedAccount = updateUserPersonalApiPreference(
         req.authUser!.uid,
@@ -657,6 +764,97 @@ async function bootstrap(): Promise<void> {
         toServerUserAccountState(updatedAccount)
       );
       res.json(updated);
+    }
+  );
+
+  // ISP Owner Team & Area Reseller Sub-Admin Management
+  app.get(
+    '/api/team/resellers',
+    requireAuth,
+    requireOwnerOrAdmin,
+    (req: AuthenticatedRequest, res) => {
+      res.json({ resellers: listTeamResellers(req.authUser!.uid) });
+    }
+  );
+
+  app.post(
+    '/api/team/resellers',
+    requireAuth,
+    requireOwnerOrAdmin,
+    (req: AuthenticatedRequest, res) => {
+      try {
+        const reseller = createTeamReseller(req.authUser!.uid, {
+          username: String(req.body?.username || ''),
+          email: String(req.body?.email || ''),
+          password: String(req.body?.password || ''),
+          displayName: String(req.body?.displayName || ''),
+          phoneNumber:
+            typeof req.body?.phoneNumber === 'string' ? req.body.phoneNumber : '',
+          assignedZone: String(req.body?.assignedZone || ''),
+        });
+        res.json({
+          reseller,
+          resellers: listTeamResellers(req.authUser!.uid),
+        });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed creating reseller.',
+        });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/team/resellers/:resellerUid',
+    requireAuth,
+    requireOwnerOrAdmin,
+    (req: AuthenticatedRequest, res) => {
+      try {
+        const resellerUid = String(req.params.resellerUid || '').trim();
+        const reseller = updateTeamReseller(req.authUser!.uid, resellerUid, {
+          assignedZone:
+            typeof req.body?.assignedZone === 'string'
+              ? req.body.assignedZone
+              : undefined,
+          displayName:
+            typeof req.body?.displayName === 'string'
+              ? req.body.displayName
+              : undefined,
+          phoneNumber:
+            typeof req.body?.phoneNumber === 'string'
+              ? req.body.phoneNumber
+              : undefined,
+          newPassword:
+            typeof req.body?.newPassword === 'string'
+              ? req.body.newPassword
+              : undefined,
+        });
+        res.json({
+          reseller,
+          resellers: listTeamResellers(req.authUser!.uid),
+        });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed updating reseller.',
+        });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/team/resellers/:resellerUid',
+    requireAuth,
+    requireOwnerOrAdmin,
+    (req: AuthenticatedRequest, res) => {
+      try {
+        const resellerUid = String(req.params.resellerUid || '').trim();
+        const resellers = deleteTeamReseller(req.authUser!.uid, resellerUid);
+        res.json({ resellers });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed deleting reseller.',
+        });
+      }
     }
   );
 
@@ -955,14 +1153,39 @@ async function bootstrap(): Promise<void> {
 
   // Per-Tenant Gateway Status & Config REST API
   app.get('/api/status', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json(getTenantManager(req).getSnapshot());
+    const mgr = getTenantManager(req);
+    const snap = scopeSnapshotForUser(mgr.getSnapshot(), req.authUser!, mgr);
+    res.json(snap);
   });
 
   app.get('/api/config', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json(getTenantManager(req).getPublicConfig());
+    const cfg = getTenantManager(req).getPublicConfig();
+    if (req.authUser?.role === 'reseller') {
+      res.json({
+        ...cfg,
+        billingWebhookSecret: '',
+        sipUsername: '',
+      });
+      return;
+    }
+    res.json(cfg);
   });
 
-  app.post('/api/config', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.get('/api/zone-routes/tech-links', requireAuth, (req: AuthenticatedRequest, res) => {
+    const links = getTenantManager(req).getZoneTechLinks();
+    if (req.authUser?.role === 'reseller' && req.authUser.assignedZone) {
+      const z = req.authUser.assignedZone.trim().toLowerCase();
+      res.json({
+        links: links.filter(
+          (l) => l.ruleId !== '__ALL__' && l.zone.toLowerCase().includes(z)
+        ),
+      });
+      return;
+    }
+    res.json({ links });
+  });
+
+  app.post('/api/config', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
     try {
       const updated = await getTenantManager(req).updateConfig(req.body ?? {});
       res.json(updated);
@@ -977,7 +1200,7 @@ async function bootstrap(): Promise<void> {
     res.json(getTenantManager(req).getTrainerData());
   });
 
-  app.put('/api/trainer', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.put('/api/trainer', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const updated = getTenantManager(req).updateTrainer({
@@ -1101,19 +1324,19 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  app.post('/api/sip/register', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/sip/register', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
     const mgr = getTenantManager(req);
     await mgr.registerSip();
     res.json({ ok: true, status: mgr.getSnapshot() });
   });
 
-  app.post('/api/sip/stop', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/sip/stop', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
     const mgr = getTenantManager(req);
     await mgr.stopSip();
     res.json({ ok: true, status: mgr.getSnapshot() });
   });
 
-  app.post('/api/incoming-calls', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/incoming-calls', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
     try {
       if (typeof req.body?.enabled !== 'boolean') {
         res.status(400).json({ error: 'Provide boolean field "enabled".' });
@@ -1183,7 +1406,7 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  app.delete('/api/history', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/history', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
     getTenantManager(req).clearHistory();
     res.json({ ok: true });
   });
@@ -1508,7 +1731,19 @@ async function bootstrap(): Promise<void> {
 
   // Complaint & Lead Ticket Tracker + Auto Follow-Up Call
   app.get('/api/tickets', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json({ tickets: getTenantManager(req).getTickets() });
+    const all = getTenantManager(req).getTickets();
+    if (req.authUser?.role === 'reseller' && req.authUser.assignedZone) {
+      const z = req.authUser.assignedZone.trim().toLowerCase();
+      res.json({
+        tickets: all.filter(
+          (t) =>
+            (t.address || '').toLowerCase().includes(z) ||
+            t.summary.toLowerCase().includes(z)
+        ),
+      });
+      return;
+    }
+    res.json({ tickets: all });
   });
 
   app.patch('/api/tickets/:ticketId', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -1519,7 +1754,35 @@ async function bootstrap(): Promise<void> {
         res.status(400).json({ error: 'Invalid ticket status.' });
         return;
       }
-      const tickets = getTenantManager(req).updateTicketStatus(ticketId, status);
+      const mgr = getTenantManager(req);
+      if (req.authUser?.role === 'reseller' && req.authUser.assignedZone) {
+        const z = req.authUser.assignedZone.trim().toLowerCase();
+        const allowed = mgr
+          .getTickets()
+          .some(
+            (t) =>
+              t.id === ticketId &&
+              ((t.address || '').toLowerCase().includes(z) ||
+                t.summary.toLowerCase().includes(z))
+          );
+        if (!allowed) {
+          res.status(403).json({
+            error: 'Ticket is outside your assigned reseller zone.',
+          });
+          return;
+        }
+      }
+      const tickets = mgr.updateTicketStatus(ticketId, status as TicketStatus, {
+        resolutionNote:
+          typeof req.body?.resolutionNote === 'string'
+            ? req.body.resolutionNote
+            : undefined,
+        resolutionPhotoDataUrl:
+          typeof req.body?.resolutionPhotoDataUrl === 'string'
+            ? req.body.resolutionPhotoDataUrl
+            : undefined,
+        resolvedBy: req.authUser?.displayName || req.authUser?.username,
+      });
       res.json({ tickets });
     } catch (err) {
       res.status(400).json({
@@ -1697,6 +1960,19 @@ async function bootstrap(): Promise<void> {
         query,
         limit
       );
+      if (req.authUser?.role === 'reseller' && req.authUser.assignedZone) {
+        const z = req.authUser.assignedZone.trim().toLowerCase();
+        const filtered = preview.customers.filter((c) =>
+          (c.zone || '').toLowerCase().includes(z)
+        );
+        res.json({
+          ...preview,
+          totalCount: filtered.length,
+          expiredCount: filtered.filter((c) => c.status === 'expired').length,
+          customers: filtered,
+        });
+        return;
+      }
       res.json(preview);
     } catch (err) {
       res.status(400).json({
@@ -1780,8 +2056,36 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  app.delete('/api/messages', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/messages', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
     res.json({ messages: getTenantManager(req).clearMessages() });
+  });
+
+  // Targeted Broadcast Campaign (WhatsApp / Messenger / SMS with Anti-Ban Delay)
+  app.get('/api/broadcast/status', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json(getTenantManager(req).getBroadcastState());
+  });
+
+  app.post('/api/broadcast/start', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await getTenantManager(req).startBroadcastCampaign({
+        channel: req.body?.channel,
+        audience: req.body?.audience,
+        zone: typeof req.body?.zone === 'string' ? req.body.zone : undefined,
+        template: String(req.body?.template || ''),
+        delaySec:
+          req.body?.delaySec !== undefined ? Number(req.body.delaySec) : 6,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed starting broadcast campaign.',
+      });
+    }
+  });
+
+  app.post('/api/broadcast/stop', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    res.json(getTenantManager(req).stopBroadcastCampaign());
   });
 
   // Built-in WhatsApp Web QR Login Session (No external API required)
@@ -2039,8 +2343,28 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  app.get('/api/payments/:id/receipt.pdf', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const { filename, buffer } = getTenantManager(req).getPaymentReceiptPdf(id);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${filename}"`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(buffer.length));
+      res.send(buffer);
+    } catch (err) {
+      res.status(404).json({
+        error:
+          err instanceof Error ? err.message : 'Failed generating receipt PDF.',
+      });
+    }
+  });
+
   // ISP Billing Webhook Sync (MikroTik / SmartISP / Custom Billing Panel)
-  app.post('/api/billing-webhook/rotate-secret', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/billing-webhook/rotate-secret', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
     const secret = getTenantManager(req).rotateBillingWebhookSecret();
     res.json({ billingWebhookSecret: secret });
   });
@@ -2183,6 +2507,453 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  // Public Web Chat Widget & Embeddable JS (Zero External API, session-token scoped)
+  const publicWebChatHits = new Map<string, { count: number; resetAt: number }>();
+  const checkPublicWebChatRate = (ip: string): boolean => {
+    const now = Date.now();
+    const key = ip || 'unknown';
+    const cur = publicWebChatHits.get(key);
+    if (!cur || cur.resetAt <= now) {
+      publicWebChatHits.set(key, { count: 1, resetAt: now + 60_000 });
+      if (publicWebChatHits.size > 1500) {
+        const oldest = publicWebChatHits.keys().next().value;
+        if (oldest) publicWebChatHits.delete(oldest);
+      }
+      return true;
+    }
+    cur.count += 1;
+    return cur.count <= 45;
+  };
+
+  app.get('/api/public/webchat/:uid/info', (req, res) => {
+    const targetUid = String(req.params.uid || '').trim();
+    if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+      res.status(400).json({ error: 'Invalid chat identifier.' });
+      return;
+    }
+    res.json(tenantPool.getOrCreate(targetUid).getPublicWebChatInfo());
+  });
+
+  app.post('/api/public/webchat/:uid/session', (req, res) => {
+    try {
+      if (!checkPublicWebChatRate(req.ip || '')) {
+        res.status(429).json({ error: 'Too many requests. Please slow down.' });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid chat identifier.' });
+        return;
+      }
+      const session = tenantPool.getOrCreate(targetUid).createWebChatSession();
+      res.json(session);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to start web chat.',
+      });
+    }
+  });
+
+  app.get('/api/public/webchat/:uid/messages', (req, res) => {
+    const targetUid = String(req.params.uid || '').trim();
+    if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+      res.status(400).json({ error: 'Invalid chat identifier.' });
+      return;
+    }
+    const headerToken = String(req.headers['x-webchat-token'] || '').trim();
+    const authHeader = String(req.headers.authorization || '').trim();
+    const bearer = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+    const token = headerToken || bearer;
+    if (!token) {
+      res.status(401).json({ error: 'Missing web chat session token.' });
+      return;
+    }
+    const result = tenantPool
+      .getOrCreate(targetUid)
+      .getWebChatMessagesForToken(token);
+    if (!result) {
+      res.status(401).json({ error: 'Invalid or expired chat session.' });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/public/webchat/:uid/messages', async (req, res) => {
+    try {
+      if (!checkPublicWebChatRate(req.ip || '')) {
+        res.status(429).json({
+          error: 'Too many messages sent. Please wait a moment.',
+        });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid chat identifier.' });
+        return;
+      }
+      const headerToken = String(req.headers['x-webchat-token'] || '').trim();
+      const bodyToken =
+        typeof req.body?.sessionToken === 'string'
+          ? req.body.sessionToken.trim()
+          : '';
+      const sessionToken = headerToken || bodyToken;
+      if (!sessionToken) {
+        res.status(401).json({ error: 'Missing web chat session token.' });
+        return;
+      }
+      const result = await tenantPool
+        .getOrCreate(targetUid)
+        .handleIncomingWebChatMessage({
+          sessionToken,
+          text: String(req.body?.text || ''),
+          customerName:
+            typeof req.body?.customerName === 'string'
+              ? req.body.customerName
+              : undefined,
+          phoneNumber:
+            typeof req.body?.phoneNumber === 'string'
+              ? req.body.phoneNumber
+              : undefined,
+        });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed sending chat message.',
+      });
+    }
+  });
+
+  app.get('/api/public/webchat-widget.js', (req, res) => {
+    const rawUid = String(req.query?.uid || '').trim();
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(rawUid)) {
+      res.status(400).send('// Invalid widget uid\n');
+      return;
+    }
+    const rawHost = String(req.get('host') || '').trim();
+    const safeHost = /^[a-zA-Z0-9.\-:]+$/.test(rawHost) ? rawHost : '';
+    const proto = req.protocol === 'https' ? 'https' : 'http';
+    const fallbackOrigin = safeHost ? `${proto}://${safeHost}` : externalOrigin || '';
+    const originLiteral = JSON.stringify(fallbackOrigin);
+    const uidLiteral = JSON.stringify(rawUid);
+
+    const scriptBody = `(function () {
+  var uid = ${uidLiteral};
+  var hostOrigin = ${originLiteral};
+  if (!uid || document.getElementById('isp-ai-webchat-root')) return;
+  try {
+    var cs = document.currentScript;
+    if (cs && cs.src) {
+      hostOrigin = new URL(cs.src).origin;
+    }
+  } catch (e) {}
+  if (!hostOrigin) return;
+
+  var root = document.createElement('div');
+  root.id = 'isp-ai-webchat-root';
+  root.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483000;font-family:system-ui,-apple-system,sans-serif;';
+
+  var panel = document.createElement('div');
+  panel.style.cssText = 'display:none;width:360px;max-width:calc(100vw - 24px);height:520px;max-height:calc(100vh - 96px);margin-bottom:12px;border-radius:16px;overflow:hidden;box-shadow:0 20px 50px rgba(15,23,42,0.28);border:1px solid #cbd5e1;background:#ffffff;';
+
+  var iframe = document.createElement('iframe');
+  iframe.setAttribute('src', hostOrigin + '/chat/' + encodeURIComponent(uid) + '?embed=1');
+  iframe.setAttribute('title', 'Live ISP AI Support Chat');
+  iframe.style.cssText = 'width:100%;height:100%;border:0;display:block;background:#ffffff;';
+  panel.appendChild(iframe);
+
+  var btn = document.createElement('button');
+  btn.type = 'button';
+  btn.textContent = 'Live Support Chat';
+  btn.setAttribute('aria-label', 'Toggle Live Support Chat');
+  btn.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;padding:12px 18px;border-radius:9999px;border:none;background:#0f172a;color:#ffffff;font-size:13px;font-weight:600;cursor:pointer;box-shadow:0 10px 25px rgba(15,23,42,0.25);margin-left:auto;';
+
+  var opened = false;
+  btn.addEventListener('click', function () {
+    opened = !opened;
+    panel.style.display = opened ? 'block' : 'none';
+    btn.textContent = opened ? 'Close Chat' : 'Live Support Chat';
+  });
+
+  root.appendChild(panel);
+  root.appendChild(btn);
+  if (document.body) {
+    document.body.appendChild(root);
+  } else {
+    window.addEventListener('DOMContentLoaded', function () {
+      document.body.appendChild(root);
+    });
+  }
+})();
+`;
+    res.send(scriptBody);
+  });
+
+  // Facebook Messenger Page Webhook (Meta Graph API — Free Page Token)
+  app.get('/api/webhooks/messenger/:uid', (req, res) => {
+    const targetUid = String(req.params.uid || '').trim();
+    if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+      res.status(400).send('Invalid account identifier');
+      return;
+    }
+    const mode = String(req.query?.['hub.mode'] || '').trim();
+    const token = String(req.query?.['hub.verify_token'] || '').trim();
+    const challenge = String(req.query?.['hub.challenge'] || '').trim();
+    const creds = tenantPool.getOrCreate(targetUid).getMessengerWebhookCredentials();
+
+    if (
+      mode === 'subscribe' &&
+      creds.verifyToken &&
+      verifyMessengerVerifyToken(token, creds.verifyToken)
+    ) {
+      res.status(200).type('text/plain').send(challenge);
+      return;
+    }
+    res.status(403).send('Forbidden');
+  });
+
+  app.post('/api/webhooks/messenger/:uid', (req, res) => {
+    const targetUid = String(req.params.uid || '').trim();
+    if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+      res.status(400).json({ error: 'Invalid account identifier.' });
+      return;
+    }
+    const mgr = tenantPool.getOrCreate(targetUid);
+    const creds = mgr.getMessengerWebhookCredentials();
+
+    if (creds.appSecret) {
+      const sigHeader = String(req.headers['x-hub-signature-256'] || '').trim();
+      const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+      if (
+        !rawBody ||
+        !verifyMessengerSignature(rawBody, sigHeader, creds.appSecret)
+      ) {
+        res.status(403).json({ error: 'Invalid Messenger webhook signature.' });
+        return;
+      }
+    }
+
+    res.status(200).send('EVENT_RECEIVED');
+    void mgr.handleIncomingMessengerWebhook(req.body).catch((err) => {
+      console.warn(
+        `[Messenger Webhook:${targetUid}] processing failed:`,
+        err instanceof Error ? err.message : String(err)
+      );
+    });
+  });
+
+  // Customer Self-Service Portal APIs (/portal/:uid — rate-limited, exact-match + signed token)
+  const portalRateHits = new Map<string, { count: number; resetAt: number }>();
+  const checkPortalRate = (ip: string): boolean => {
+    const now = Date.now();
+    const key = ip || 'unknown';
+    const cur = portalRateHits.get(key);
+    if (!cur || cur.resetAt <= now) {
+      portalRateHits.set(key, { count: 1, resetAt: now + 5 * 60_000 });
+      if (portalRateHits.size > 1500) {
+        const oldest = portalRateHits.keys().next().value;
+        if (oldest) portalRateHits.delete(oldest);
+      }
+      return true;
+    }
+    cur.count += 1;
+    return cur.count <= 35;
+  };
+
+  app.post('/api/public/portal/:uid/lookup', (req, res) => {
+    try {
+      if (!checkPortalRate(req.ip || '')) {
+        res.status(429).json({ error: 'Too many lookup requests. Wait a few minutes.' });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid portal identifier.' });
+        return;
+      }
+      const query = String(req.body?.query || '').trim();
+      const data = tenantPool.getOrCreate(targetUid).lookupCustomerPortal(query);
+      res.json(data);
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Subscriber lookup failed.',
+      });
+    }
+  });
+
+  app.get('/api/public/portal/:uid/data', (req, res) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid portal identifier.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-portal-token'] || req.query?.token || ''
+      ).trim();
+      const data = tenantPool.getOrCreate(targetUid).getPortalDashboardData(token);
+      res.json(data);
+    } catch (err) {
+      res.status(401).json({
+        error: err instanceof Error ? err.message : 'Portal session expired.',
+      });
+    }
+  });
+
+  app.post('/api/public/portal/:uid/payment', async (req, res) => {
+    try {
+      if (!checkPortalRate(req.ip || '')) {
+        res.status(429).json({ error: 'Too many requests. Wait a moment.' });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid portal identifier.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-portal-token'] || req.body?.portalToken || ''
+      ).trim();
+      const result = await tenantPool.getOrCreate(targetUid).submitPortalPayment(
+        token,
+        {
+          trxId: String(req.body?.trxId || '').trim(),
+          provider:
+            typeof req.body?.provider === 'string' ? req.body.provider : undefined,
+          amount:
+            req.body?.amount !== undefined && Number.isFinite(Number(req.body.amount))
+              ? Number(req.body.amount)
+              : undefined,
+        }
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed submitting TrxID payment.',
+      });
+    }
+  });
+
+  app.post('/api/public/portal/:uid/ticket', async (req, res) => {
+    try {
+      if (!checkPortalRate(req.ip || '')) {
+        res.status(429).json({ error: 'Too many requests. Wait a moment.' });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid portal identifier.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-portal-token'] || req.body?.portalToken || ''
+      ).trim();
+      const result = await tenantPool.getOrCreate(targetUid).createPortalTicket(
+        token,
+        {
+          category: String(req.body?.category || 'support'),
+          summary: String(req.body?.summary || ''),
+        }
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed submitting ticket.',
+      });
+    }
+  });
+
+  app.get('/api/public/portal/:uid/payments/:paymentId/receipt.pdf', (req, res) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      const paymentId = String(req.params.paymentId || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid) || !paymentId) {
+        res.status(400).json({ error: 'Invalid receipt request.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-portal-token'] || req.query?.token || ''
+      ).trim();
+      const { filename, buffer } = tenantPool
+        .getOrCreate(targetUid)
+        .getPortalPaymentReceiptPdf(token, paymentId);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${filename}"`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(buffer.length));
+      res.send(buffer);
+    } catch (err) {
+      res.status(403).json({
+        error: err instanceof Error ? err.message : 'Unable to download receipt.',
+      });
+    }
+  });
+
+  // Field Technician Mobile Job View APIs (/tech/:uid?token=...)
+  app.get('/api/public/tech/:uid/jobs', (req, res) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid account identifier.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-tech-token'] || req.query?.token || ''
+      ).trim();
+      const data = tenantPool.getOrCreate(targetUid).getTechPortalJobs(token);
+      res.json(data);
+    } catch (err) {
+      res.status(403).json({
+        error: err instanceof Error ? err.message : 'Unauthorized technician link.',
+      });
+    }
+  });
+
+  app.post('/api/public/tech/:uid/tickets/:ticketId/update', (req, res) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      const ticketId = String(req.params.ticketId || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid) || !ticketId) {
+        res.status(400).json({ error: 'Invalid ticket request.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-tech-token'] || req.body?.token || ''
+      ).trim();
+      const status = String(req.body?.status || '').trim();
+      if (status !== 'open' && status !== 'in_progress' && status !== 'resolved') {
+        res.status(400).json({ error: 'Invalid ticket status.' });
+        return;
+      }
+      const data = tenantPool
+        .getOrCreate(targetUid)
+        .updateTechPortalTicket(token, ticketId, {
+          status: status as TicketStatus,
+          resolutionNote:
+            typeof req.body?.resolutionNote === 'string'
+              ? req.body.resolutionNote
+              : undefined,
+          resolutionPhotoDataUrl:
+            typeof req.body?.resolutionPhotoDataUrl === 'string'
+              ? req.body.resolutionPhotoDataUrl
+              : undefined,
+        });
+      res.json(data);
+    } catch (err) {
+      res.status(403).json({
+        error: err instanceof Error ? err.message : 'Failed updating ticket.',
+      });
+    }
+  });
+
   const server = http.createServer(app);
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
@@ -2288,12 +3059,16 @@ async function bootstrap(): Promise<void> {
           return;
         }
         const account = verifySessionToken(providedToken);
+        const effectiveUid = resolveEffectiveTenantUid(account);
         const accountState = toServerUserAccountState(account);
         authenticated = true;
         clearTimeout(authTimer);
         ws.off('message', onAuthMessage);
         if (ws.readyState !== 1) return;
-        const mgr = tenantPool.getOrCreate(account.uid, accountState);
+        const mgr = tenantPool.getOrCreate(
+          effectiveUid,
+          account.role === 'reseller' ? undefined : accountState
+        );
         mgr.attachDashboardClient(ws);
       } catch {
         clearTimeout(authTimer);

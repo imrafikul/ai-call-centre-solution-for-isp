@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Award,
   Ban,
   Bot,
   CalendarClock,
@@ -9,8 +10,10 @@ import {
   CreditCard,
   Download,
   ExternalLink,
+  FileText,
   HardDrive,
   Loader2,
+  Megaphone,
   MessageSquare,
   Pause,
   PhoneCall,
@@ -21,6 +24,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  Square,
   Star,
   Trash2,
   Wallet,
@@ -28,11 +32,15 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  BroadcastAudience,
+  BroadcastChannel,
+  BroadcastState,
   CallHistoryRecord,
   CampaignState,
   ComplaintRecord,
   CustomerMessageChannel,
   CustomerMessageLog,
+  InboxChannel,
   PaymentProvider,
   PaymentSmsInboxRecord,
   PaymentTransactionRecord,
@@ -57,6 +65,7 @@ import {
 
 interface InsightsTicketsViewProps {
   uid: string;
+  isReseller?: boolean;
   history: CallHistoryRecord[];
   campaign: CampaignState;
   tickets: ComplaintRecord[];
@@ -65,6 +74,7 @@ interface InsightsTicketsViewProps {
   whatsappInbox: WhatsAppChatThread[];
   payments: PaymentTransactionRecord[];
   paymentSmsInbox: PaymentSmsInboxRecord[];
+  broadcast?: BroadcastState;
   config: PublicAgentConfig | null;
   sipState: SipRegistrationState;
   authFetch: (url: string, init?: RequestInit) => Promise<Response>;
@@ -76,6 +86,7 @@ interface InsightsTicketsViewProps {
     nextPayments: PaymentTransactionRecord[],
     nextSms?: PaymentSmsInboxRecord[]
   ) => void;
+  onBroadcastUpdated?: (next: BroadcastState) => void;
   onConfigUpdated: (next: PublicAgentConfig) => void;
   onCampaignUpdated: (next: CampaignState) => void;
   onDialManual: (params: {
@@ -89,6 +100,7 @@ interface InsightsTicketsViewProps {
 
 export function InsightsTicketsView({
   uid,
+  isReseller = false,
   history,
   campaign,
   tickets,
@@ -97,6 +109,7 @@ export function InsightsTicketsView({
   whatsappInbox,
   payments,
   paymentSmsInbox,
+  broadcast,
   config,
   sipState,
   authFetch,
@@ -105,6 +118,7 @@ export function InsightsTicketsView({
   onDndUpdated,
   onWhatsappInboxUpdated,
   onPaymentsUpdated,
+  onBroadcastUpdated,
   onConfigUpdated,
   onCampaignUpdated,
   onDialManual,
@@ -122,7 +136,7 @@ export function InsightsTicketsView({
   const [busyDailySummary, setBusyDailySummary] = useState(false);
   const [rotatingWebhook, setRotatingWebhook] = useState(false);
   const [copiedKey, setCopiedKey] = useState<
-    'url' | 'token' | 'sms_url' | 'booking_url' | null
+    'url' | 'token' | 'sms_url' | 'booking_url' | 'portal_url' | null
   >(null);
 
   const [notice, setNotice] = useState<string | null>(null);
@@ -136,7 +150,10 @@ export function InsightsTicketsView({
   const [busyMsg, setBusyMsg] = useState(false);
   const [busyClearMsgs, setBusyClearMsgs] = useState(false);
 
-  // Live WhatsApp Inbox & Human Takeover
+  // Unified Multi-Channel Inbox & Human Takeover
+  const [inboxChannelFilter, setInboxChannelFilter] = useState<
+    'all' | InboxChannel
+  >('all');
   const [selectedWaThreadId, setSelectedWaThreadId] = useState<string | null>(
     null
   );
@@ -155,9 +172,21 @@ export function InsightsTicketsView({
   const [smsPasteText, setSmsPasteText] = useState('');
   const [busySmsIngest, setBusySmsIngest] = useState(false);
   const [busyPaymentId, setBusyPaymentId] = useState<string | null>(null);
+  const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
   const [pppoeOverrideByPayId, setPppoeOverrideByPayId] = useState<
     Record<string, string>
   >({});
+
+  // Targeted Broadcast Campaign (Anti-Ban Delay)
+  const [bcChannel, setBcChannel] = useState<BroadcastChannel>('whatsapp');
+  const [bcAudience, setBcAudience] =
+    useState<BroadcastAudience>('expiring_soon');
+  const [bcZone, setBcZone] = useState('');
+  const [bcDelaySec, setBcDelaySec] = useState(6);
+  const [bcTemplate, setBcTemplate] = useState(
+    'আসসালামু আলাইকুম {name}, আপনার ইন্টারনেট বিল {due} টাকা ({expiredDate} পর্যন্ত)। বিকাশ: {bkash} | নগদ: {nagad}।'
+  );
+  const [busyBroadcast, setBusyBroadcast] = useState(false);
 
   const [queueTab, setQueueTab] = useState<'callbacks' | 'missed' | 'promises'>(
     'callbacks'
@@ -406,6 +435,7 @@ export function InsightsTicketsView({
         inProgress: number;
         resolved: number;
         resolveSamples: number[];
+        csatScores: number[];
       }
     >();
     for (const t of monthTickets) {
@@ -416,8 +446,12 @@ export function InsightsTicketsView({
         inProgress: 0,
         resolved: 0,
         resolveSamples: [],
+        csatScores: [],
       };
       entry.total += 1;
+      if (typeof t.csatScore === 'number' && Number.isFinite(t.csatScore)) {
+        entry.csatScores.push(t.csatScore);
+      }
       const st = t.status || 'open';
       if (st === 'resolved') {
         entry.resolved += 1;
@@ -446,8 +480,36 @@ export function InsightsTicketsView({
                   row.resolveSamples.length
               )
             : null,
+        avgCsat:
+          row.csatScores.length > 0
+            ? Math.round(
+                (row.csatScores.reduce((a, b) => a + b, 0) /
+                  row.csatScores.length) *
+                  10
+              ) / 10
+            : null,
       }))
       .sort((a, b) => b.resolved - a.resolved || b.total - a.total);
+
+    const verifiedPayments = payments.filter(
+      (p) =>
+        (p.status === 'verified' || p.status === 'reconnected') &&
+        matchesMonth(p.verifiedAt || p.createdAt)
+    );
+    let collectedBdt = 0;
+    let bkashBdt = 0;
+    let nagadBdt = 0;
+    let rocketBdt = 0;
+    let otherBdt = 0;
+    for (const p of verifiedPayments) {
+      const amt = Number(p.amount || 0);
+      if (!Number.isFinite(amt) || amt <= 0) continue;
+      collectedBdt += amt;
+      if (p.provider === 'bkash') bkashBdt += amt;
+      else if (p.provider === 'nagad') nagadBdt += amt;
+      else if (p.provider === 'rocket') rocketBdt += amt;
+      else otherBdt += amt;
+    }
 
     return {
       month,
@@ -458,6 +520,12 @@ export function InsightsTicketsView({
       alreadyPaidCount: alreadyPaidContacts.length,
       promisedTotalBdt,
       promisedContacts,
+      collectedBdt,
+      verifiedPaymentsCount: verifiedPayments.length,
+      bkashBdt,
+      nagadBdt,
+      rocketBdt,
+      otherBdt,
       ticketsCount: monthTickets.length,
       resolvedCount: resolvedTickets.length,
       resolutionRate,
@@ -465,7 +533,7 @@ export function InsightsTicketsView({
       zoneRows,
       techRows,
     };
-  }, [reportMonth, history, campaign.contacts, campaign.updatedAt, tickets, config?.zoneRoutes]);
+  }, [reportMonth, history, campaign.contacts, campaign.updatedAt, tickets, payments, config?.zoneRoutes]);
 
   const formatDurationShort = (minutes: number | null): string => {
     if (minutes === null) return '—';
@@ -484,6 +552,10 @@ export function InsightsTicketsView({
       ['Monthly ISP Report', monthlyReport.month].map(esc).join(','),
       '',
       ['Summary Metric', 'Value'].map(esc).join(','),
+      ['Collected Revenue (BDT)', monthlyReport.collectedBdt].map(esc).join(','),
+      ['Verified Payments (Count)', monthlyReport.verifiedPaymentsCount].map(esc).join(','),
+      ['bKash Collected (BDT)', monthlyReport.bkashBdt].map(esc).join(','),
+      ['Nagad Collected (BDT)', monthlyReport.nagadBdt].map(esc).join(','),
       ['Total Calls', monthlyReport.callsCount].map(esc).join(','),
       ['Completed / Transferred Calls', monthlyReport.completedCalls].map(esc).join(','),
       ['Talk Minutes', monthlyReport.talkMin].map(esc).join(','),
@@ -500,9 +572,16 @@ export function InsightsTicketsView({
         [z.zone, z.total, z.open, z.inProgress, z.resolved].map(esc).join(',')
       ),
       '',
-      ['Technician Performance', 'Assigned Tickets', 'In Progress', 'Resolved', 'Avg Resolve Time'].map(esc).join(','),
+      ['Technician Performance', 'Assigned Tickets', 'In Progress', 'Resolved', 'Avg Resolve Time', 'Avg CSAT'].map(esc).join(','),
       ...monthlyReport.techRows.map((t) =>
-        [t.technician, t.total, t.inProgress, t.resolved, formatDurationShort(t.avgMin)]
+        [
+          t.technician,
+          t.total,
+          t.inProgress,
+          t.resolved,
+          formatDurationShort(t.avgMin),
+          t.avgCsat !== null ? `${t.avgCsat}/5` : '',
+        ]
           .map(esc)
           .join(',')
       ),
@@ -711,25 +790,136 @@ export function InsightsTicketsView({
   const webhookEndpoint = `${window.location.origin}/api/webhook/billing/${uid}`;
   const smsWebhookEndpoint = `${window.location.origin}/api/webhook/sms/${uid}`;
   const publicBookingUrl = `${window.location.origin}/book/${uid}`;
+  const publicPortalUrl = `${window.location.origin}/portal/${uid}`;
   const webhookSecret = config?.billingWebhookSecret || '';
 
   const copyText = (
     val: string,
-    key: 'url' | 'token' | 'sms_url' | 'booking_url'
+    key: 'url' | 'token' | 'sms_url' | 'booking_url' | 'portal_url'
   ) => {
     void navigator.clipboard.writeText(val);
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 2000);
   };
 
+  const handleDownloadPaymentPdf = async (paymentId: string, trxId: string) => {
+    setDownloadingPdfId(paymentId);
+    setError(null);
+    try {
+      const res = await authFetch(
+        `/api/payments/${encodeURIComponent(paymentId)}/receipt.pdf`
+      );
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || 'Failed generating PDF receipt.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `receipt-${trxId || paymentId}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed downloading PDF receipt.'
+      );
+    } finally {
+      setDownloadingPdfId(null);
+    }
+  };
+
+  const handleStartBroadcast = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bcTemplate.trim()) return;
+    setBusyBroadcast(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authFetch('/api/broadcast/start', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel: bcChannel,
+          audience: bcAudience,
+          ...(bcAudience === 'zone' && bcZone.trim()
+            ? { zone: bcZone.trim() }
+            : {}),
+          delaySec: bcDelaySec,
+          template: bcTemplate.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed starting broadcast.');
+      if (onBroadcastUpdated) onBroadcastUpdated(data as BroadcastState);
+      setNotice(
+        `Broadcast started across ${data.total ?? 0} recipient(s) with ~${bcDelaySec}s anti-ban pacing.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed starting broadcast.'
+      );
+    } finally {
+      setBusyBroadcast(false);
+    }
+  };
+
+  const handleStopBroadcast = async () => {
+    setBusyBroadcast(true);
+    setError(null);
+    try {
+      const res = await authFetch('/api/broadcast/stop', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed stopping broadcast.');
+      if (onBroadcastUpdated) onBroadcastUpdated(data as BroadcastState);
+      setNotice('Broadcast campaign stopped.');
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed stopping broadcast.'
+      );
+    } finally {
+      setBusyBroadcast(false);
+    }
+  };
+
+  const resolveThreadChannel = (t: WhatsAppChatThread): InboxChannel =>
+    t.channel ||
+    (t.threadId.startsWith('web_')
+      ? 'webchat'
+      : t.threadId.startsWith('fb_')
+        ? 'messenger'
+        : 'whatsapp');
+
+  const inboxChannelStats = useMemo(() => {
+    const counts = { all: 0, whatsapp: 0, webchat: 0, messenger: 0 };
+    const unread = { all: 0, whatsapp: 0, webchat: 0, messenger: 0 };
+    for (const t of whatsappInbox) {
+      const ch = resolveThreadChannel(t);
+      counts.all += 1;
+      counts[ch] += 1;
+      const u = t.unreadCount || 0;
+      unread.all += u;
+      unread[ch] += u;
+    }
+    return { counts, unread };
+  }, [whatsappInbox]);
+
+  const filteredInbox = useMemo(() => {
+    if (inboxChannelFilter === 'all') return whatsappInbox;
+    return whatsappInbox.filter(
+      (t) => resolveThreadChannel(t) === inboxChannelFilter
+    );
+  }, [whatsappInbox, inboxChannelFilter]);
+
   const activeWaThread = useMemo(() => {
-    if (whatsappInbox.length === 0) return null;
+    if (filteredInbox.length === 0) return null;
     if (selectedWaThreadId) {
-      const found = whatsappInbox.find((t) => t.threadId === selectedWaThreadId);
+      const found = filteredInbox.find((t) => t.threadId === selectedWaThreadId);
       if (found) return found;
     }
-    return whatsappInbox[0];
-  }, [whatsappInbox, selectedWaThreadId]);
+    return filteredInbox[0];
+  }, [filteredInbox, selectedWaThreadId]);
 
   const handleSelectWaThread = async (thread: WhatsAppChatThread) => {
     setSelectedWaThreadId(thread.threadId);
@@ -1319,10 +1509,19 @@ export function InsightsTicketsView({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 border-b border-slate-200">
+        <div className="grid grid-cols-2 sm:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 border-b border-slate-200">
+          <div className="p-4">
+            <div className="text-xs text-slate-500">Collected Revenue</div>
+            <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-emerald-700">
+              ৳{monthlyReport.collectedBdt.toLocaleString('en-US')}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+              {monthlyReport.verifiedPaymentsCount} verified · bKash ৳{monthlyReport.bkashBdt.toLocaleString('en-US')} · Nagad ৳{monthlyReport.nagadBdt.toLocaleString('en-US')}
+            </div>
+          </div>
           <div className="p-4">
             <div className="text-xs text-slate-500">Promised Recovery</div>
-            <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-emerald-700">
+            <div className="mt-1 font-mono text-xl font-semibold tabular-nums text-sky-700">
               ৳{monthlyReport.promisedTotalBdt.toLocaleString('en-US')}
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
@@ -1412,9 +1611,12 @@ export function InsightsTicketsView({
 
           <div className="p-5">
             <div className="flex items-center justify-between mb-3">
-              <h4 className="text-xs font-semibold text-slate-900">
-                Technician Performance
-              </h4>
+              <div className="flex items-center gap-1.5">
+                <Award className="h-3.5 w-3.5 text-amber-600" />
+                <h4 className="text-xs font-semibold text-slate-900">
+                  Technician Performance Leaderboard
+                </h4>
+              </div>
               <span className="text-[11px] text-slate-500 tabular-nums">
                 {monthlyReport.techRows.length} assignees
               </span>
@@ -1430,28 +1632,31 @@ export function InsightsTicketsView({
                     <tr className="border-b border-slate-200 text-[11px] font-medium text-slate-500">
                       <th className="py-2 pr-3">Technician</th>
                       <th className="py-2 px-2 text-right">Assigned</th>
-                      <th className="py-2 px-2 text-right">In Prog</th>
                       <th className="py-2 px-2 text-right">Resolved</th>
-                      <th className="py-2 pl-2 text-right">Avg Time</th>
+                      <th className="py-2 px-2 text-right">Avg Time</th>
+                      <th className="py-2 pl-2 text-right">CSAT</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {monthlyReport.techRows.slice(0, 12).map((row) => (
+                    {monthlyReport.techRows.slice(0, 12).map((row, idx) => (
                       <tr key={row.technician} className="hover:bg-slate-50/50">
                         <td className="py-2 pr-3 font-medium text-slate-800 truncate max-w-[180px]">
+                          <span className="mr-1.5 font-mono text-[10px] text-slate-400">
+                            #{idx + 1}
+                          </span>
                           {row.technician}
                         </td>
                         <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-700">
                           {row.total}
                         </td>
-                        <td className="py-2 px-2 text-right font-mono tabular-nums text-sky-700">
-                          {row.inProgress}
-                        </td>
                         <td className="py-2 px-2 text-right font-mono tabular-nums font-semibold text-emerald-700">
                           {row.resolved}
                         </td>
-                        <td className="py-2 pl-2 text-right font-mono tabular-nums text-slate-600">
+                        <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-600">
                           {formatDurationShort(row.avgMin)}
+                        </td>
+                        <td className="py-2 pl-2 text-right font-mono tabular-nums text-amber-700">
+                          {row.avgCsat !== null ? `${row.avgCsat}/5` : '—'}
                         </td>
                       </tr>
                     ))}
@@ -1947,6 +2152,24 @@ export function InsightsTicketsView({
                     <p className="text-xs text-slate-700 leading-relaxed">
                       {ticket.summary}
                     </p>
+                    {ticket.resolutionNote && (
+                      <div className="rounded-md border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] text-emerald-900">
+                        <span className="font-semibold">
+                          Resolution{ticket.resolvedBy ? ` (${ticket.resolvedBy})` : ''}:{' '}
+                        </span>
+                        {ticket.resolutionNote}
+                      </div>
+                    )}
+                    {ticket.resolutionPhotoDataUrl &&
+                      /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(
+                        ticket.resolutionPhotoDataUrl
+                      ) && (
+                        <img
+                          src={ticket.resolutionPhotoDataUrl}
+                          alt="Field tech proof"
+                          className="max-h-36 rounded-md border border-slate-200 object-contain bg-white"
+                        />
+                      )}
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
                       <span>
                         Logged {formatBstDateTime(ticket.createdAt)} BST
@@ -2059,32 +2282,89 @@ export function InsightsTicketsView({
         )}
       </div>
 
-      {/* Live WhatsApp Inbox & Human Takeover */}
+      {/* Unified Multi-Channel Inbox & Human Takeover */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="flex items-center gap-2">
             <Bot className="h-4 w-4 text-emerald-700" />
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
-                Live WhatsApp Inbox &amp; Human Takeover ({whatsappInbox.length})
+                Unified Multi-Channel Inbox &amp; Human Takeover ({whatsappInbox.length})
               </h3>
               <p className="text-xs text-slate-500">
-                View customer messages, router photos &amp; payment screenshots, pause AI per chat for human takeover, and send manual replies.
+                WhatsApp, Website Live Chat &amp; Facebook Messenger messages in one place—auto-replied by your Trained AI with per-chat human takeover.
               </p>
             </div>
           </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'all', label: 'All Channels' },
+                { id: 'whatsapp', label: 'WhatsApp' },
+                { id: 'webchat', label: 'Web Chat' },
+                { id: 'messenger', label: 'Messenger' },
+              ] as const
+            ).map((tab) => {
+              const active = inboxChannelFilter === tab.id;
+              const count = inboxChannelStats.counts[tab.id];
+              const unread = inboxChannelStats.unread[tab.id];
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setInboxChannelFilter(tab.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? 'border-slate-900 bg-slate-900 text-white'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <span>{tab.label}</span>
+                  <span
+                    className={`font-mono text-[10px] ${
+                      active ? 'text-slate-300' : 'text-slate-400'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                  {unread > 0 && (
+                    <span className="rounded-full bg-emerald-600 px-1.5 py-0.5 font-mono text-[9px] font-bold text-white">
+                      {unread}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        {whatsappInbox.length === 0 ? (
+        {filteredInbox.length === 0 ? (
           <div className="px-6 py-10 text-center text-xs text-slate-500">
-            No incoming WhatsApp conversations yet. Connect WhatsApp QR in Configuration to receive live customer chats and screenshots here.
+            {whatsappInbox.length === 0
+              ? 'No incoming conversations yet. Connect WhatsApp QR, share your Web Chat link/widget, or connect Facebook Messenger Webhook in Configuration.'
+              : `No conversations in ${inboxChannelFilter} yet.`}
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 min-h-[380px] max-h-[520px]">
             {/* Thread sidebar */}
             <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-slate-200 overflow-y-auto divide-y divide-slate-100">
-              {whatsappInbox.map((thread) => {
+              {filteredInbox.map((thread) => {
                 const isActive = activeWaThread?.threadId === thread.threadId;
+                const ch = resolveThreadChannel(thread);
+                const channelBadgeLabel =
+                  ch === 'webchat'
+                    ? 'Web'
+                    : ch === 'messenger'
+                      ? 'Messenger'
+                      : 'WhatsApp';
+                const channelBadgeClass = isActive
+                  ? 'bg-white/15 text-white'
+                  : ch === 'webchat'
+                    ? 'bg-sky-50 text-sky-700 border border-sky-200'
+                    : ch === 'messenger'
+                      ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                      : 'bg-emerald-50 text-emerald-700 border border-emerald-200';
                 return (
                   <button
                     key={thread.threadId}
@@ -2095,9 +2375,16 @@ export function InsightsTicketsView({
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold truncate">
-                        {thread.customerName}
-                      </span>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold shrink-0 ${channelBadgeClass}`}
+                        >
+                          {channelBadgeLabel}
+                        </span>
+                        <span className="text-xs font-semibold truncate">
+                          {thread.customerName}
+                        </span>
+                      </div>
                       <div className="flex items-center gap-1.5 shrink-0">
                         {thread.aiPaused && (
                           <span
@@ -2141,139 +2428,163 @@ export function InsightsTicketsView({
             <div className="lg:col-span-8 flex flex-col bg-slate-50/40 min-h-[340px]">
               {activeWaThread ? (
                 <>
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-3">
-                    <div>
-                      <div className="text-xs font-semibold text-slate-900">
-                        {activeWaThread.customerName}{' '}
-                        <span className="font-mono font-normal text-slate-500">
-                          ({activeWaThread.phoneNumber})
-                        </span>
-                      </div>
-                      {activeWaThread.username && (
-                        <div className="font-mono text-[11px] text-slate-500">
-                          PPPoE: {activeWaThread.username}
-                        </div>
-                      )}
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={busyWaPause}
-                      onClick={() =>
-                        void handleToggleWaAiPause(
-                          activeWaThread.threadId,
-                          !activeWaThread.aiPaused
-                        )
-                      }
-                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 ${
-                        activeWaThread.aiPaused
-                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                          : 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                      }`}
-                    >
-                      {activeWaThread.aiPaused ? (
-                        <>
-                          <Play className="h-3.5 w-3.5" />
-                          Resume AI Bot
-                        </>
-                      ) : (
-                        <>
-                          <Pause className="h-3.5 w-3.5" />
-                          Pause AI (Human Takeover)
-                        </>
-                      )}
-                    </button>
-                  </div>
-
-                  <div className="flex-1 overflow-y-auto p-4 space-y-2.5 max-h-[360px]">
-                    {activeWaThread.messages.map((m) => {
-                      const isCust = m.sender === 'customer';
-                      const safeImgSrc =
-                        m.mediaDataUrl &&
-                        /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(
-                          m.mediaDataUrl
-                        )
-                          ? m.mediaDataUrl
-                          : null;
-
-                      return (
-                        <div
-                          key={m.id}
-                          className={`flex flex-col ${
-                            isCust ? 'items-start' : 'items-end'
-                          }`}
-                        >
-                          <div
-                            className={`max-w-[82%] rounded-xl px-3.5 py-2 text-xs space-y-1.5 ${
-                              isCust
-                                ? 'border border-slate-200 bg-white text-slate-900'
-                                : m.sender === 'staff'
-                                  ? 'bg-slate-900 text-white'
-                                  : 'border border-emerald-200 bg-emerald-50 text-slate-900'
-                            }`}
-                          >
-                            <div
-                              className={`flex items-center justify-between gap-3 text-[10px] font-semibold ${
-                                m.sender === 'staff'
-                                  ? 'text-slate-300'
-                                  : isCust
-                                    ? 'text-slate-500'
-                                    : 'text-emerald-700'
-                              }`}
-                            >
-                              <span>
-                                {isCust
-                                  ? activeWaThread.customerName
-                                  : m.sender === 'staff'
-                                    ? 'Staff (Manual)'
-                                    : 'AI Bot'}
+                  {(() => {
+                    const activeCh = resolveThreadChannel(activeWaThread);
+                    const chLabel =
+                      activeCh === 'webchat'
+                        ? 'Web Chat'
+                        : activeCh === 'messenger'
+                          ? 'Facebook Messenger'
+                          : 'WhatsApp';
+                    return (
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-3">
+                          <div>
+                            <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  activeCh === 'webchat'
+                                    ? 'bg-sky-50 text-sky-700 border border-sky-200'
+                                    : activeCh === 'messenger'
+                                      ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                                      : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                }`}
+                              >
+                                {chLabel}
                               </span>
-                              <span className="font-mono font-normal">
-                                {formatBstTime(m.timestamp, false)}
+                              <span>{activeWaThread.customerName}</span>
+                              <span className="font-mono font-normal text-slate-500">
+                                ({activeWaThread.phoneNumber})
                               </span>
                             </div>
-                            {safeImgSrc && (
-                              <img
-                                src={safeImgSrc}
-                                alt="Customer WhatsApp attachment"
-                                className="max-h-56 rounded-lg border border-slate-200/60 object-contain bg-white"
-                              />
-                            )}
-                            {m.text && (
-                              <p className="whitespace-pre-wrap leading-relaxed">
-                                {m.text}
-                              </p>
+                            {activeWaThread.username && (
+                              <div className="font-mono text-[11px] text-slate-500 mt-0.5">
+                                PPPoE: {activeWaThread.username}
+                              </div>
                             )}
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
 
-                  <form
-                    onSubmit={handleSendWaReply}
-                    className="border-t border-slate-200 bg-white p-3 flex items-center gap-2"
-                  >
-                    <input
-                      type="text"
-                      value={waReplyText}
-                      onChange={(e) => setWaReplyText(e.target.value)}
-                      placeholder="Write a manual WhatsApp reply..."
-                      className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-slate-900 focus:bg-white focus:outline-none"
-                    />
-                    <button
-                      type="submit"
-                      disabled={busyWaReply || !waReplyText.trim()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
-                    >
-                      {busyWaReply ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Send className="h-3.5 w-3.5" />
-                      )}
-                      Reply
-                    </button>
-                  </form>
+                          <button
+                            type="button"
+                            disabled={busyWaPause}
+                            onClick={() =>
+                              void handleToggleWaAiPause(
+                                activeWaThread.threadId,
+                                !activeWaThread.aiPaused
+                              )
+                            }
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 ${
+                              activeWaThread.aiPaused
+                                ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                : 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                            }`}
+                          >
+                            {activeWaThread.aiPaused ? (
+                              <>
+                                <Play className="h-3.5 w-3.5" />
+                                Resume AI Bot
+                              </>
+                            ) : (
+                              <>
+                                <Pause className="h-3.5 w-3.5" />
+                                Pause AI (Human Takeover)
+                              </>
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="flex-1 overflow-y-auto p-4 space-y-2.5 max-h-[360px]">
+                          {activeWaThread.messages.map((m) => {
+                            const isCust = m.sender === 'customer';
+                            const safeImgSrc =
+                              m.mediaDataUrl &&
+                              /^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(
+                                m.mediaDataUrl
+                              )
+                                ? m.mediaDataUrl
+                                : null;
+
+                            return (
+                              <div
+                                key={m.id}
+                                className={`flex flex-col ${
+                                  isCust ? 'items-start' : 'items-end'
+                                }`}
+                              >
+                                <div
+                                  className={`max-w-[82%] rounded-xl px-3.5 py-2 text-xs space-y-1.5 ${
+                                    isCust
+                                      ? 'border border-slate-200 bg-white text-slate-900'
+                                      : m.sender === 'staff'
+                                        ? 'bg-slate-900 text-white'
+                                        : 'border border-emerald-200 bg-emerald-50 text-slate-900'
+                                  }`}
+                                >
+                                  <div
+                                    className={`flex items-center justify-between gap-3 text-[10px] font-semibold ${
+                                      m.sender === 'staff'
+                                        ? 'text-slate-300'
+                                        : isCust
+                                          ? 'text-slate-500'
+                                          : 'text-emerald-700'
+                                    }`}
+                                  >
+                                    <span>
+                                      {isCust
+                                        ? activeWaThread.customerName
+                                        : m.sender === 'staff'
+                                          ? 'Staff (Manual)'
+                                          : 'AI Bot'}
+                                    </span>
+                                    <span className="font-mono font-normal">
+                                      {formatBstTime(m.timestamp, false)}
+                                    </span>
+                                  </div>
+                                  {safeImgSrc && (
+                                    <img
+                                      src={safeImgSrc}
+                                      alt="Customer attachment"
+                                      className="max-h-56 rounded-lg border border-slate-200/60 object-contain bg-white"
+                                    />
+                                  )}
+                                  {m.text && (
+                                    <p className="whitespace-pre-wrap leading-relaxed">
+                                      {m.text}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <form
+                          onSubmit={handleSendWaReply}
+                          className="border-t border-slate-200 bg-white p-3 flex items-center gap-2"
+                        >
+                          <input
+                            type="text"
+                            value={waReplyText}
+                            onChange={(e) => setWaReplyText(e.target.value)}
+                            placeholder={`Write a manual ${chLabel} reply...`}
+                            className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-slate-900 focus:bg-white focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            disabled={busyWaReply || !waReplyText.trim()}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                          >
+                            {busyWaReply ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Send className="h-3.5 w-3.5" />
+                            )}
+                            Reply
+                          </button>
+                        </form>
+                      </>
+                    );
+                  })()}
                 </>
               ) : null}
             </div>
@@ -2452,50 +2763,265 @@ export function InsightsTicketsView({
                     </div>
                   </div>
 
-                  {p.status !== 'reconnected' && p.status !== 'rejected' && (
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                      <input
-                        type="text"
-                        value={pppoeOverrideByPayId[p.id] ?? p.username ?? ''}
-                        onChange={(e) =>
-                          setPppoeOverrideByPayId((prev) => ({
-                            ...prev,
-                            [p.id]: e.target.value,
-                          }))
-                        }
-                        placeholder="PPPoE username"
-                        className="w-28 rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] text-slate-800 focus:border-slate-900 focus:outline-none"
-                      />
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {(p.status === 'verified' || p.status === 'reconnected') && (
                       <button
                         type="button"
-                        disabled={busyPay}
-                        onClick={() => void handleVerifyReconnectPayment(p)}
-                        className="inline-flex items-center gap-1 rounded-md bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                        disabled={downloadingPdfId === p.id}
+                        onClick={() => void handleDownloadPaymentPdf(p.id, p.trxId)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                       >
-                        {busyPay ? (
+                        {downloadingPdfId === p.id ? (
                           <Loader2 className="h-3 w-3 animate-spin" />
                         ) : (
-                          <CheckCircle2 className="h-3 w-3" />
+                          <FileText className="h-3 w-3 text-emerald-700" />
                         )}
-                        Verify &amp; Reconnect
+                        Receipt PDF
                       </button>
-                      <button
-                        type="button"
-                        disabled={busyPay}
-                        onClick={() => void handleRejectPayment(p.id)}
-                        className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-white px-2 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 cursor-pointer"
-                      >
-                        <XCircle className="h-3 w-3" />
-                        Reject
-                      </button>
-                    </div>
-                  )}
+                    )}
+
+                    {p.status !== 'reconnected' && p.status !== 'rejected' && (
+                      <>
+                        <input
+                          type="text"
+                          value={pppoeOverrideByPayId[p.id] ?? p.username ?? ''}
+                          onChange={(e) =>
+                            setPppoeOverrideByPayId((prev) => ({
+                              ...prev,
+                              [p.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="PPPoE username"
+                          className="w-28 rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] text-slate-800 focus:border-slate-900 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={busyPay}
+                          onClick={() => void handleVerifyReconnectPayment(p)}
+                          className="inline-flex items-center gap-1 rounded-md bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                        >
+                          {busyPay ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <CheckCircle2 className="h-3 w-3" />
+                          )}
+                          Verify &amp; Reconnect
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyPay}
+                          onClick={() => void handleRejectPayment(p.id)}
+                          className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-white px-2 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 cursor-pointer"
+                        >
+                          <XCircle className="h-3 w-3" />
+                          Reject
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               );
             })}
           </div>
         )}
       </div>
+
+      {/* Targeted Broadcast Campaign (Anti-Ban Delay) */}
+      {!isReseller && (
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
+            <div className="flex items-center gap-2">
+              <Megaphone className="h-4 w-4 text-slate-800" />
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Targeted Broadcast Campaign (Anti-Ban Delay)
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Send segmented billing reminders, festival wishes, or maintenance notices across WhatsApp, Messenger, or SMS with randomized jitter.
+                </p>
+              </div>
+            </div>
+            {broadcast && broadcast.status !== 'idle' && (
+              <div className="font-mono text-xs tabular-nums text-slate-700">
+                Status:{' '}
+                <span className="font-semibold uppercase text-emerald-700">
+                  {broadcast.status}
+                </span>{' '}
+                · {broadcast.sent}/{broadcast.total} sent
+                {broadcast.failed > 0
+                  ? ` · ${broadcast.failed} failed`
+                  : ''}
+              </div>
+            )}
+          </div>
+
+          <form onSubmit={handleStartBroadcast} className="p-5 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600">
+                  Channel
+                </label>
+                <select
+                  value={bcChannel}
+                  onChange={(e) =>
+                    setBcChannel(e.target.value as BroadcastChannel)
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-slate-900 focus:outline-none"
+                >
+                  <option value="whatsapp">WhatsApp (QR / Webhook)</option>
+                  <option value="messenger">Facebook Messenger Threads</option>
+                  <option value="sms">Android SIM SMS Gateway</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600">
+                  Target Segment
+                </label>
+                <select
+                  value={bcAudience}
+                  onChange={(e) =>
+                    setBcAudience(e.target.value as BroadcastAudience)
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-slate-900 focus:outline-none"
+                >
+                  <option value="expiring_soon">
+                    Expiring Soon (&lt;= 3 days)
+                  </option>
+                  <option value="expired">Expired Subscribers</option>
+                  <option value="active">Active Subscribers</option>
+                  <option value="zone">Specific Zone / Area</option>
+                  <option value="all">All Synced Subscribers</option>
+                </select>
+              </div>
+
+              {bcAudience === 'zone' && (
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600">
+                    Zone Name Filter
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={bcZone}
+                    onChange={(e) => setBcZone(e.target.value)}
+                    placeholder="e.g. Badda"
+                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600">
+                  Anti-Ban Delay: <span className="font-mono">{bcDelaySec}s</span>
+                </label>
+                <input
+                  type="range"
+                  min={3}
+                  max={25}
+                  value={bcDelaySec}
+                  onChange={(e) => setBcDelaySec(Number(e.target.value))}
+                  className="mt-2.5 w-full accent-slate-900"
+                />
+              </div>
+            </div>
+
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                <label className="text-[11px] font-medium text-slate-600">
+                  Message Template
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    '{name}',
+                    '{username}',
+                    '{due}',
+                    '{expiredDate}',
+                    '{bkash}',
+                    '{nagad}',
+                  ].map((token) => (
+                    <button
+                      key={token}
+                      type="button"
+                      onClick={() =>
+                        setBcTemplate((prev) => `${prev}${prev ? ' ' : ''}${token}`)
+                      }
+                      className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      +{token}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <textarea
+                rows={3}
+                required
+                value={bcTemplate}
+                onChange={(e) => setBcTemplate(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            {broadcast && broadcast.status === 'running' && (
+              <div className="space-y-1.5">
+                <div className="h-2 w-full rounded-sm bg-slate-100 overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-600 transition-all"
+                    style={{
+                      width: `${
+                        broadcast.total > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                ((broadcast.sent + broadcast.failed) /
+                                  broadcast.total) *
+                                  100
+                              )
+                            )
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Sending... {broadcast.sent + broadcast.failed} of{' '}
+                  {broadcast.total} processed.
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {broadcast?.status === 'running' ? (
+                <button
+                  type="button"
+                  disabled={busyBroadcast}
+                  onClick={() => void handleStopBroadcast()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                >
+                  <Square className="h-3.5 w-3.5" />
+                  Stop Broadcast
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={busyBroadcast || !bcTemplate.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  {busyBroadcast ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5" />
+                  )}
+                  Start Broadcast
+                </button>
+              )}
+              {broadcast?.lastError && (
+                <span className="text-xs text-red-600">{broadcast.lastError}</span>
+              )}
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Customer WhatsApp & SMS Log + Manual Send */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
@@ -2804,89 +3330,90 @@ export function InsightsTicketsView({
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Webhook className="h-4 w-4 text-slate-700" />
-                <h3 className="text-sm font-semibold text-slate-900">
-                  ISP Billing Panel Webhook Sync
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={handleRotateWebhookSecret}
-                disabled={rotatingWebhook}
-                className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
-              >
-                <RefreshCw className="h-3 w-3" />
-                Rotate Token
-              </button>
-            </div>
-            <p className="text-xs text-slate-500">
-              Connect MikroTik, SmartISP, or your billing panel to auto-mark paid customers so they are skipped from calling immediately.
-            </p>
-            <div className="space-y-2 text-xs">
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  readOnly
-                  value={webhookEndpoint}
-                  className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
-                />
+          {!isReseller && (
+            <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Webhook className="h-4 w-4 text-slate-700" />
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    ISP Billing Panel Webhook Sync
+                  </h3>
+                </div>
                 <button
                   type="button"
-                  onClick={() => copyText(webhookEndpoint, 'url')}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  onClick={handleRotateWebhookSecret}
+                  disabled={rotatingWebhook}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
                 >
-                  {copiedKey === 'url' ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-600" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  URL
+                  <RefreshCw className="h-3 w-3" />
+                  Rotate Token
                 </button>
               </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  readOnly
-                  value={webhookSecret}
-                  className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
-                />
-                <button
-                  type="button"
-                  onClick={() => copyText(webhookSecret, 'token')}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  {copiedKey === 'token' ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-600" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  Token
-                </button>
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  readOnly
-                  value={smsWebhookEndpoint}
-                  className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
-                />
-                <button
-                  type="button"
-                  onClick={() => copyText(smsWebhookEndpoint, 'sms_url')}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  {copiedKey === 'sms_url' ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-600" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  SMS URL
-                </button>
-              </div>
-              <pre className="overflow-x-auto rounded-lg bg-slate-900 p-3 font-mono text-[11px] text-slate-100">
+              <p className="text-xs text-slate-500">
+                Connect MikroTik, SmartISP, or your billing panel to auto-mark paid customers so they are skipped from calling immediately.
+              </p>
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={webhookEndpoint}
+                    className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => copyText(webhookEndpoint, 'url')}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {copiedKey === 'url' ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    URL
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={webhookSecret}
+                    className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => copyText(webhookSecret, 'token')}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {copiedKey === 'token' ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    Token
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={smsWebhookEndpoint}
+                    className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => copyText(smsWebhookEndpoint, 'sms_url')}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {copiedKey === 'sms_url' ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    SMS URL
+                  </button>
+                </div>
+                <pre className="overflow-x-auto rounded-lg bg-slate-900 p-3 font-mono text-[11px] text-slate-100">
 {`POST ${webhookEndpoint}
 Header: x-billing-token: <YOUR_TOKEN>
 Body:   { "action": "mark_paid", "phoneNumber": "01711000001" }
@@ -2895,7 +3422,51 @@ Body:   { "action": "mark_paid", "phoneNumber": "01711000001" }
 POST ${smsWebhookEndpoint}
 Header: x-billing-token: <YOUR_TOKEN>
 Body:   { "rawText": "You have received Tk 800.00 from 017... TrxID BGH4X92K10", "sender": "bKash" }`}
-              </pre>
+                </pre>
+              </div>
+            </div>
+          )}
+
+          {/* Customer Self-Service Portal Link */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Customer Self-Service Portal Link
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Subscribers check live ONU/bill status, submit TrxIDs, download PDF money receipts, and report issues via phone/PPPoE lookup.
+                </p>
+              </div>
+              <a
+                href={publicPortalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Open Portal
+              </a>
+            </div>
+            <div className="flex items-center gap-2 text-xs">
+              <input
+                type="text"
+                readOnly
+                value={publicPortalUrl}
+                className="flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-700"
+              />
+              <button
+                type="button"
+                onClick={() => copyText(publicPortalUrl, 'portal_url')}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                {copiedKey === 'portal_url' ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                Copy Link
+              </button>
             </div>
           </div>
 

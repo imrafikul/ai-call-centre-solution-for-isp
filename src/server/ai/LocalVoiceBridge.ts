@@ -269,6 +269,85 @@ export class LocalVoiceBridge {
       }
     }
 
+    const ivr = this.config.ivrMenu;
+    if (ivr?.enabled !== false && Array.isArray(ivr?.options) && ivr.options.length > 0) {
+      const matchedOpt = ivr.options.find((opt) => opt.digit === digit);
+      if (matchedOpt) {
+        switch (matchedOpt.action) {
+          case 'check_bill':
+            await this.handleUserText('Amar bill ebong line status check koren');
+            return;
+          case 'tech_support':
+            await this.handleUserText('Amar internet চলছে না লাল বাতি সমস্যা');
+            return;
+          case 'new_connection':
+            await this.handleUserText('Internet package ebong new connection dam koto');
+            return;
+          case 'send_bkash_wa':
+            if (this.callbacks.onSendCustomerMessage) {
+              void Promise.resolve(
+                this.callbacks.onSendCustomerMessage({
+                  channel: 'whatsapp',
+                  templateKind: 'payment',
+                  customerName: this.activeCustomerContext?.customerName,
+                  phoneNumber:
+                    this.activeCustomerContext?.phoneNumber || this.activeCallerLabel,
+                })
+              ).catch(() => {});
+            }
+            await this.handleUserText('bKash Nagad payment number koto');
+            return;
+          case 'transfer_sales': {
+            const targetExt =
+              this.config.departmentExtensions?.sales?.trim() ||
+              this.config.transferExtension ||
+              '101';
+            this.callbacks.onTransferRequested(
+              targetExt,
+              `IVR option ${digit} (${matchedOpt.label})`
+            );
+            return;
+          }
+          case 'transfer_tech': {
+            const targetExt =
+              this.config.departmentExtensions?.technical?.trim() ||
+              this.config.transferExtension ||
+              '101';
+            this.callbacks.onTransferRequested(
+              targetExt,
+              `IVR option ${digit} (${matchedOpt.label})`
+            );
+            return;
+          }
+          case 'transfer_billing': {
+            const targetExt =
+              this.config.departmentExtensions?.billing?.trim() ||
+              this.config.transferExtension ||
+              '101';
+            this.callbacks.onTransferRequested(
+              targetExt,
+              `IVR option ${digit} (${matchedOpt.label})`
+            );
+            return;
+          }
+          case 'transfer_operator':
+          default:
+            await this.handleUserText('I want to talk to a human agent');
+            return;
+        }
+      }
+
+      const menuListStr = ivr.options
+        .map((o) => `${o.label} -> ${o.digit}`)
+        .join(', ');
+      await this.speakText(
+        this.config.languageMode === 'en'
+          ? `Invalid option. Please choose: ${menuListStr}.`
+          : `ভুল অপশন চাপা হয়েছে। অনুগ্রহ করে পছন্দ করুন: ${menuListStr}।`
+      );
+      return;
+    }
+
     if (digit === '0') {
       await this.handleUserText('I want to talk to a human agent');
       return;

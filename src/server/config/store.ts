@@ -15,6 +15,8 @@ import type {
   ComplaintRecord,
   DepartmentExtensionsConfig,
   IspPackageItem,
+  IvrActionType,
+  IvrMenuConfig,
   OutageDetectorConfig,
   OutageNoticeConfig,
   PublicAgentConfig,
@@ -615,6 +617,9 @@ export function getDefaultOutageDetectorConfig(): OutageDetectorConfig {
     cooldownMinutes: 30,
     autoEnableOutageNotice: true,
     autoBroadcastWhatsApp: false,
+    proactiveLowSignalEnabled: true,
+    lowSignalThresholdDbm: -27,
+    autoMessageLowSignal: false,
   };
 }
 
@@ -623,6 +628,12 @@ export function sanitizeOutageDetectorConfig(
   fallback: OutageDetectorConfig = getDefaultOutageDetectorConfig()
 ): OutageDetectorConfig {
   if (!input || typeof input !== 'object') return fallback;
+  const rawThresh = Number(
+    input.lowSignalThresholdDbm ?? fallback.lowSignalThresholdDbm ?? -27
+  );
+  const lowSignalThresholdDbm = Number.isFinite(rawThresh)
+    ? Math.max(-38, Math.min(-15, Math.round(rawThresh * 10) / 10))
+    : -27;
   return {
     enabled:
       typeof input.enabled === 'boolean' ? input.enabled : fallback.enabled,
@@ -649,6 +660,86 @@ export function sanitizeOutageDetectorConfig(
       typeof input.autoBroadcastWhatsApp === 'boolean'
         ? input.autoBroadcastWhatsApp
         : fallback.autoBroadcastWhatsApp,
+    proactiveLowSignalEnabled:
+      typeof input.proactiveLowSignalEnabled === 'boolean'
+        ? input.proactiveLowSignalEnabled
+        : fallback.proactiveLowSignalEnabled ?? true,
+    lowSignalThresholdDbm,
+    autoMessageLowSignal:
+      typeof input.autoMessageLowSignal === 'boolean'
+        ? input.autoMessageLowSignal
+        : fallback.autoMessageLowSignal ?? false,
+  };
+}
+
+const VALID_IVR_ACTIONS: Set<IvrActionType> = new Set([
+  'check_bill',
+  'tech_support',
+  'new_connection',
+  'send_bkash_wa',
+  'transfer_sales',
+  'transfer_tech',
+  'transfer_billing',
+  'transfer_operator',
+]);
+
+export function getDefaultIvrMenuConfig(): IvrMenuConfig {
+  return {
+    enabled: true,
+    holdMusicEnabled: true,
+    greetingBn:
+      'অটোমেটেড মেনু: বিল ও সংযোগের তথ্যের জন্য ১, ইন্টারনেট সমস্যার জন্য ২, নতুন সংযোগের জন্য ৩, হোয়াটসঅ্যাপে বিকাশ পেমেন্ট লিংক পেতে ৪, অথবা সরাসরি অপারেটরের জন্য ০ চাপুন।',
+    greetingEn:
+      'Automated menu: Press 1 for bill status, 2 for technical support, 3 for new connection, 4 for bKash link on WhatsApp, or 0 for operator.',
+    options: [
+      { digit: '1', label: 'বিল ও মেয়াদ / Bill & Expiry', action: 'check_bill' },
+      { digit: '2', label: 'টেকনিক্যাল সাপোর্ট / Line Support', action: 'tech_support' },
+      { digit: '3', label: 'নতুন সংযোগ / New Connection', action: 'new_connection' },
+      { digit: '4', label: 'বিকাশ লিংক (WhatsApp) / bKash Info', action: 'send_bkash_wa' },
+      { digit: '0', label: 'সরাসরি অপারেটর / Human Operator', action: 'transfer_operator' },
+    ],
+  };
+}
+
+export function sanitizeIvrMenuConfig(
+  input: Partial<IvrMenuConfig> | undefined,
+  fallback: IvrMenuConfig = getDefaultIvrMenuConfig()
+): IvrMenuConfig {
+  if (!input || typeof input !== 'object') return fallback;
+  const rawOptions = Array.isArray(input.options)
+    ? input.options
+    : fallback.options;
+  const seenDigits = new Set<string>();
+  const sanitizedOptions: IvrMenuConfig['options'] = [];
+  for (const item of rawOptions) {
+    if (!item || typeof item !== 'object') continue;
+    const digit = String(item.digit || '').trim().slice(0, 1);
+    if (!/^[0-9*#]$/.test(digit) || seenDigits.has(digit)) continue;
+    seenDigits.add(digit);
+    const action: IvrActionType = VALID_IVR_ACTIONS.has(item.action as IvrActionType)
+      ? (item.action as IvrActionType)
+      : 'transfer_operator';
+    sanitizedOptions.push({
+      digit,
+      label: String(item.label || `Option ${digit}`).trim().slice(0, 80) || `Option ${digit}`,
+      action,
+    });
+  }
+  return {
+    enabled: typeof input.enabled === 'boolean' ? input.enabled : fallback.enabled,
+    holdMusicEnabled:
+      typeof input.holdMusicEnabled === 'boolean'
+        ? input.holdMusicEnabled
+        : fallback.holdMusicEnabled,
+    greetingBn:
+      typeof input.greetingBn === 'string' && input.greetingBn.trim()
+        ? input.greetingBn.trim().slice(0, 600)
+        : fallback.greetingBn,
+    greetingEn:
+      typeof input.greetingEn === 'string' && input.greetingEn.trim()
+        ? input.greetingEn.trim().slice(0, 600)
+        : fallback.greetingEn,
+    options: sanitizedOptions.length > 0 ? sanitizedOptions : fallback.options,
   };
 }
 
@@ -696,6 +787,7 @@ function getDefaultConfig(): AgentConfig {
     zoneRoutes: [],
     ispPackages: [],
     coverageAreas: [],
+    ivrMenu: getDefaultIvrMenuConfig(),
   };
 }
 
@@ -829,6 +921,7 @@ export function loadConfig(uid: string): AgentConfig {
         parsed.coverageAreas,
         defaults.coverageAreas
       ),
+      ivrMenu: sanitizeIvrMenuConfig(parsed.ivrMenu, defaults.ivrMenu),
     };
 
     if (needsSecretPersist) {
@@ -1001,6 +1094,13 @@ export function saveConfig(
       incoming.coverageAreas !== undefined
         ? sanitizeCoverageAreas(incoming.coverageAreas, current.coverageAreas)
         : current.coverageAreas,
+    ivrMenu:
+      incoming.ivrMenu !== undefined
+        ? sanitizeIvrMenuConfig(
+            incoming.ivrMenu,
+            current.ivrMenu || getDefaultIvrMenuConfig()
+          )
+        : current.ivrMenu || getDefaultIvrMenuConfig(),
   };
 
   if (next.rtpPortRangeEnd <= next.rtpPortRangeStart) {
@@ -1045,6 +1145,8 @@ export function toPublicConfig(config: AgentConfig): PublicAgentConfig {
   const {
     whatsappWebhookSecret,
     smsGatewaySecret,
+    messengerPageAccessToken,
+    messengerAppSecret,
     ...publicMessaging
   } = messaging || getDefaultMessagingConfig();
   const { password: mikrotikPassword, ...publicMikrotik } =
@@ -1074,6 +1176,12 @@ export function toPublicConfig(config: AgentConfig): PublicAgentConfig {
       ),
       smsGatewaySecretSet: Boolean(
         smsGatewaySecret && smsGatewaySecret.length > 0
+      ),
+      messengerPageAccessTokenSet: Boolean(
+        messengerPageAccessToken && messengerPageAccessToken.trim().length > 0
+      ),
+      messengerAppSecretSet: Boolean(
+        messengerAppSecret && messengerAppSecret.trim().length > 0
       ),
     },
     mikrotik: {
@@ -1179,8 +1287,31 @@ export function updateTicketInList(
   uid: string,
   tickets: ComplaintRecord[],
   ticketId: string,
-  patch: { status?: TicketStatus; followUpCalledAt?: string }
+  patch: {
+    status?: TicketStatus;
+    followUpCalledAt?: string;
+    resolutionNote?: string;
+    resolutionPhotoDataUrl?: string;
+    resolvedBy?: string;
+  }
 ): ComplaintRecord[] {
+  const safePhoto =
+    typeof patch.resolutionPhotoDataUrl === 'string' &&
+    /^data:image\/(png|jpe?g|webp);base64,[A-Za-z0-9+/=]+$/i.test(
+      patch.resolutionPhotoDataUrl.trim()
+    ) &&
+    patch.resolutionPhotoDataUrl.trim().length <= 1_800_000
+      ? patch.resolutionPhotoDataUrl.trim()
+      : undefined;
+  const safeNote =
+    typeof patch.resolutionNote === 'string'
+      ? patch.resolutionNote.trim().slice(0, 600)
+      : undefined;
+  const safeResolvedBy =
+    typeof patch.resolvedBy === 'string'
+      ? patch.resolvedBy.trim().slice(0, 120)
+      : undefined;
+
   const next = tickets.map((t) => {
     if (t.id !== ticketId) return t;
     const nextStatus = patch.status ?? t.status ?? 'open';
@@ -1194,6 +1325,9 @@ export function updateTicketInList(
       ...(patch.followUpCalledAt
         ? { followUpCalledAt: patch.followUpCalledAt }
         : {}),
+      ...(safeNote !== undefined ? { resolutionNote: safeNote } : {}),
+      ...(safePhoto !== undefined ? { resolutionPhotoDataUrl: safePhoto } : {}),
+      ...(safeResolvedBy !== undefined ? { resolvedBy: safeResolvedBy } : {}),
     };
   });
   return saveTickets(uid, next);

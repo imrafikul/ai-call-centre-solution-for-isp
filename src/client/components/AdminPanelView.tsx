@@ -19,7 +19,7 @@ import type {
   PersonalApiServerStatus,
   UserAccount,
 } from '../../shared/types.ts';
-import { formatBstDate, formatBstTime } from '../../shared/dateTime.ts';
+import { formatBstTime } from '../../shared/dateTime.ts';
 import {
   adminFetchLicenses,
   adminFetchUsers,
@@ -967,22 +967,12 @@ export function AdminPanelView({
                       </span>
                     </td>
                     <td className="px-4 py-3">
-                      <span
-                        className={`font-medium ${
-                          u.plan === 'expired'
-                            ? 'text-red-700'
-                            : 'text-emerald-700'
-                        }`}
-                      >
-                        {u.plan === 'trial'
-                          ? 'Free Trial'
-                          : u.plan === 'licensed'
-                            ? 'Licensed'
-                            : 'Expired'}
+                      <span className="font-medium text-emerald-700">
+                        {u.plan === 'licensed' ? 'Free (Licensed)' : 'Free Access'}
                       </span>
                     </td>
                     <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-600">
-                      {formatBstDate(u.licenseExpiresAt)}
+                      Unlimited (Free)
                     </td>
                     <td className="px-4 py-3">
                       <span className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">

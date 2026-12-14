@@ -11,7 +11,9 @@ import type {
 export interface ServerUserAccountState {
   uid: string;
   email: string;
-  role: 'user' | 'admin';
+  role: AccountRole;
+  managedByUid?: string;
+  assignedZone?: string;
   plan: 'trial' | 'licensed' | 'expired';
   licenseExpiresAtMs: number;
   allowPersonalApi: boolean;
@@ -27,6 +29,8 @@ interface StoredUserRecord {
   photoURL: string;
   passwordHash: string;
   role: AccountRole;
+  managedByUid?: string;
+  assignedZone?: string;
   plan: AccountPlan;
   trialStartedAt: string;
   trialEndsAt: string;
@@ -243,9 +247,21 @@ export function ensureAuthStoreSeeded(): void {
   }
 }
 
+export const FREE_ACCESS_FOR_ALL = true;
+
 function sanitizeStoredToPublic(user: StoredUserRecord): UserAccount {
   const expMs = new Date(user.licenseExpiresAt).getTime();
-  const isExpired = !Number.isFinite(expMs) || expMs < Date.now();
+  const isExpired = !FREE_ACCESS_FOR_ALL && (!Number.isFinite(expMs) || expMs < Date.now());
+  const effectiveExpIso =
+    FREE_ACCESS_FOR_ALL && (!Number.isFinite(expMs) || expMs < Date.now())
+      ? new Date(Date.now() + ADMIN_SEED_DURATION_MS).toISOString()
+      : user.licenseExpiresAt;
+  const resolvedRole: AccountRole =
+    user.role === 'admin'
+      ? 'admin'
+      : user.role === 'reseller'
+        ? 'reseller'
+        : 'user';
   return {
     uid: user.uid,
     username: user.username,
@@ -253,11 +269,13 @@ function sanitizeStoredToPublic(user: StoredUserRecord): UserAccount {
     displayName: user.displayName,
     phoneNumber: user.phoneNumber || '',
     photoURL: user.photoURL || '',
-    role: user.role === 'admin' ? 'admin' : 'user',
+    role: resolvedRole,
+    ...(user.managedByUid ? { managedByUid: user.managedByUid } : {}),
+    ...(user.assignedZone ? { assignedZone: user.assignedZone } : {}),
     plan: isExpired ? 'expired' : user.plan === 'licensed' ? 'licensed' : 'trial',
     trialStartedAt: user.trialStartedAt,
     trialEndsAt: user.trialEndsAt,
-    licenseExpiresAt: user.licenseExpiresAt,
+    licenseExpiresAt: effectiveExpIso,
     activeLicenseKey: user.activeLicenseKey || '',
     allowPersonalApi: true,
     personalApiEnabled: Boolean(user.personalApiEnabled),
@@ -270,14 +288,27 @@ function sanitizeStoredToPublic(user: StoredUserRecord): UserAccount {
 export function toServerUserAccountState(
   user: UserAccount | StoredUserRecord
 ): ServerUserAccountState {
-  const licenseExpiresAtMs = new Date(user.licenseExpiresAt).getTime();
-  const isExpired = !Number.isFinite(licenseExpiresAtMs) || licenseExpiresAtMs < Date.now();
+  const rawExpMs = new Date(user.licenseExpiresAt).getTime();
+  const isExpired = !FREE_ACCESS_FOR_ALL && (!Number.isFinite(rawExpMs) || rawExpMs < Date.now());
+  const licenseExpiresAtMs = FREE_ACCESS_FOR_ALL
+    ? Math.max(Number.isFinite(rawExpMs) ? rawExpMs : 0, Date.now() + ADMIN_SEED_DURATION_MS)
+    : Number.isFinite(rawExpMs)
+      ? rawExpMs
+      : 0;
+  const resolvedRole: AccountRole =
+    user.role === 'admin'
+      ? 'admin'
+      : user.role === 'reseller'
+        ? 'reseller'
+        : 'user';
   return {
     uid: user.uid,
     email: user.email,
-    role: user.role === 'admin' ? 'admin' : 'user',
+    role: resolvedRole,
+    ...(user.managedByUid ? { managedByUid: user.managedByUid } : {}),
+    ...(user.assignedZone ? { assignedZone: user.assignedZone } : {}),
     plan: isExpired ? 'expired' : user.plan === 'licensed' ? 'licensed' : 'trial',
-    licenseExpiresAtMs: Number.isFinite(licenseExpiresAtMs) ? licenseExpiresAtMs : 0,
+    licenseExpiresAtMs,
     allowPersonalApi: true,
     personalApiEnabled: Boolean(user.personalApiEnabled),
   };
@@ -741,3 +772,148 @@ export function adminUpdateUserRecord(
   writeUsersRaw(users);
   return sanitizeStoredToPublic(user);
 }
+
+export function listTeamResellers(ownerUid: string): UserAccount[] {
+  ensureAuthStoreSeeded();
+  return readUsersRaw()
+    .filter((u) => u.role === 'reseller' && u.managedByUid === ownerUid)
+    .map(sanitizeStoredToPublic)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export function createTeamReseller(
+  ownerUid: string,
+  params: {
+    username: string;
+    email: string;
+    password: string;
+    displayName: string;
+    phoneNumber?: string;
+    assignedZone: string;
+  }
+): UserAccount {
+  ensureAuthStoreSeeded();
+  const users = readUsersRaw();
+  const owner = users.find((u) => u.uid === ownerUid);
+  if (!owner || owner.role === 'reseller') {
+    throw new Error('Only ISP owners or administrators can create resellers.');
+  }
+
+  const email = validateEmail(params.email);
+  const username = validateUsername(params.username);
+  const displayName = String(params.displayName || '').trim().slice(0, 120);
+  const phoneNumber = String(params.phoneNumber || '').trim().slice(0, 40);
+  const assignedZone = String(params.assignedZone || '').trim().slice(0, 80);
+  const password = String(params.password || '');
+
+  if (displayName.length < 2) {
+    throw new Error('Reseller name must be at least 2 characters.');
+  }
+  if (!assignedZone) {
+    throw new Error('Please assign a zone/area name for this reseller.');
+  }
+  if (password.length < 6 || password.length > 128) {
+    throw new Error('Password must be between 6 and 128 characters.');
+  }
+  if (users.some((u) => u.email.toLowerCase() === email)) {
+    throw new Error('An account with this email already exists.');
+  }
+  if (users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
+    throw new Error('This username is already taken.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const reseller: StoredUserRecord = {
+    uid: `rsl_${crypto.randomBytes(10).toString('hex')}`,
+    username,
+    email,
+    displayName,
+    phoneNumber,
+    photoURL: '',
+    passwordHash: hashPassword(password),
+    role: 'reseller',
+    managedByUid: ownerUid,
+    assignedZone,
+    plan: 'licensed',
+    trialStartedAt: nowIso,
+    trialEndsAt: nowIso,
+    licenseExpiresAt: owner.licenseExpiresAt || new Date(Date.now() + ADMIN_SEED_DURATION_MS).toISOString(),
+    activeLicenseKey: 'RESELLER-SUB',
+    allowPersonalApi: false,
+    personalApiEnabled: false,
+    personalApiLabel: '',
+    tokenVersion: 1,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  users.unshift(reseller);
+  writeUsersRaw(users);
+  return sanitizeStoredToPublic(reseller);
+}
+
+export function updateTeamReseller(
+  ownerUid: string,
+  resellerUid: string,
+  updates: {
+    assignedZone?: string;
+    displayName?: string;
+    phoneNumber?: string;
+    newPassword?: string;
+  }
+): UserAccount {
+  ensureAuthStoreSeeded();
+  const users = readUsersRaw();
+  const idx = users.findIndex(
+    (u) =>
+      u.uid === resellerUid &&
+      u.role === 'reseller' &&
+      u.managedByUid === ownerUid
+  );
+  if (idx === -1) {
+    throw new Error('Reseller account not found under your organization.');
+  }
+  const user = users[idx];
+  if (typeof updates.assignedZone === 'string' && updates.assignedZone.trim()) {
+    user.assignedZone = updates.assignedZone.trim().slice(0, 80);
+  }
+  if (typeof updates.displayName === 'string' && updates.displayName.trim().length >= 2) {
+    user.displayName = updates.displayName.trim().slice(0, 120);
+  }
+  if (typeof updates.phoneNumber === 'string') {
+    user.phoneNumber = updates.phoneNumber.trim().slice(0, 40);
+  }
+  if (typeof updates.newPassword === 'string' && updates.newPassword.length > 0) {
+    if (updates.newPassword.length < 6 || updates.newPassword.length > 128) {
+      throw new Error('Password must be between 6 and 128 characters.');
+    }
+    user.passwordHash = hashPassword(updates.newPassword);
+    user.tokenVersion = (user.tokenVersion || 1) + 1;
+  }
+  user.updatedAt = new Date().toISOString();
+  writeUsersRaw(users);
+  return sanitizeStoredToPublic(user);
+}
+
+export function deleteTeamReseller(
+  ownerUid: string,
+  resellerUid: string
+): UserAccount[] {
+  ensureAuthStoreSeeded();
+  const users = readUsersRaw();
+  const exists = users.some(
+    (u) =>
+      u.uid === resellerUid &&
+      u.role === 'reseller' &&
+      u.managedByUid === ownerUid
+  );
+  if (!exists) {
+    throw new Error('Reseller account not found under your organization.');
+  }
+  const filtered = users.filter((u) => u.uid !== resellerUid);
+  writeUsersRaw(filtered);
+  return filtered
+    .filter((u) => u.role === 'reseller' && u.managedByUid === ownerUid)
+    .map(sanitizeStoredToPublic);
+}
+

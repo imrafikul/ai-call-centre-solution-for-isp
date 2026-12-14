@@ -69,6 +69,17 @@ export function getDefaultMessagingConfig(): MessagingConfig {
     ticketMessageTemplate: getDefaultTicketTemplate(),
     csatFollowUpEnabled: true,
     csatDelayMinutes: 2,
+    webchatEnabled: true,
+    webchatTitle: 'Live ISP Support Chat',
+    webchatWelcomeMessage:
+      'আসসালামু আলাইকুম! আমি AI সাপোর্ট অ্যাসিস্ট্যান্ট। ইন্টারনেট লাইন, প্যাকেজ, বিল বা যেকোনো সমস্যায় আমাকে মেসেজ করুন।',
+    messengerEnabled: false,
+    messengerAiBotEnabled: true,
+    messengerPageId: '',
+    messengerPageName: '',
+    messengerVerifyToken: `isp_fb_${crypto.randomBytes(6).toString('hex')}`,
+    messengerPageAccessToken: '',
+    messengerAppSecret: '',
   };
 }
 
@@ -182,6 +193,52 @@ export function sanitizeMessagingConfig(
       1440,
       fallback.csatDelayMinutes ?? 2
     ),
+    webchatEnabled:
+      typeof input.webchatEnabled === 'boolean'
+        ? input.webchatEnabled
+        : fallback.webchatEnabled ?? true,
+    webchatTitle:
+      typeof input.webchatTitle === 'string' && input.webchatTitle.trim().length > 0
+        ? input.webchatTitle.trim().slice(0, 80)
+        : fallback.webchatTitle || 'Live ISP Support Chat',
+    webchatWelcomeMessage:
+      typeof input.webchatWelcomeMessage === 'string' &&
+      input.webchatWelcomeMessage.trim().length > 0
+        ? input.webchatWelcomeMessage.trim().slice(0, 500)
+        : fallback.webchatWelcomeMessage ||
+          'আসসালামু আলাইকুম! আমি AI সাপোর্ট অ্যাসিস্ট্যান্ট। ইন্টারনেট লাইন, প্যাকেজ, বিল বা যেকোনো সমস্যায় আমাকে মেসেজ করুন।',
+    messengerEnabled:
+      typeof input.messengerEnabled === 'boolean'
+        ? input.messengerEnabled
+        : fallback.messengerEnabled ?? false,
+    messengerAiBotEnabled:
+      typeof input.messengerAiBotEnabled === 'boolean'
+        ? input.messengerAiBotEnabled
+        : fallback.messengerAiBotEnabled ?? true,
+    messengerPageId:
+      typeof input.messengerPageId === 'string'
+        ? input.messengerPageId.trim().replace(/[^0-9]/g, '').slice(0, 40)
+        : fallback.messengerPageId || '',
+    messengerPageName:
+      typeof input.messengerPageName === 'string'
+        ? input.messengerPageName.trim().slice(0, 100)
+        : fallback.messengerPageName || '',
+    messengerVerifyToken:
+      typeof input.messengerVerifyToken === 'string' &&
+      input.messengerVerifyToken.trim().length >= 4
+        ? input.messengerVerifyToken.trim().slice(0, 120)
+        : fallback.messengerVerifyToken ||
+          `isp_fb_${crypto.randomBytes(6).toString('hex')}`,
+    messengerPageAccessToken:
+      typeof input.messengerPageAccessToken === 'string' &&
+      input.messengerPageAccessToken.trim().length > 0
+        ? input.messengerPageAccessToken.trim().slice(0, 500)
+        : fallback.messengerPageAccessToken || '',
+    messengerAppSecret:
+      typeof input.messengerAppSecret === 'string' &&
+      input.messengerAppSecret.trim().length > 0
+        ? input.messengerAppSecret.trim().slice(0, 200)
+        : fallback.messengerAppSecret || '',
   };
 }
 

@@ -139,14 +139,29 @@ export interface MessagingConfig {
   ticketMessageTemplate: string;
   csatFollowUpEnabled?: boolean;
   csatDelayMinutes?: number;
+  webchatEnabled?: boolean;
+  webchatTitle?: string;
+  webchatWelcomeMessage?: string;
+  messengerEnabled?: boolean;
+  messengerAiBotEnabled?: boolean;
+  messengerPageId?: string;
+  messengerPageName?: string;
+  messengerVerifyToken?: string;
+  messengerPageAccessToken?: string;
+  messengerAppSecret?: string;
 }
 
 export type PublicMessagingConfig = Omit<
   MessagingConfig,
-  'whatsappWebhookSecret' | 'smsGatewaySecret'
+  | 'whatsappWebhookSecret'
+  | 'smsGatewaySecret'
+  | 'messengerPageAccessToken'
+  | 'messengerAppSecret'
 > & {
   whatsappWebhookSecretSet: boolean;
   smsGatewaySecretSet: boolean;
+  messengerPageAccessTokenSet: boolean;
+  messengerAppSecretSet: boolean;
 };
 
 export interface MikrotikConfig {
@@ -170,9 +185,36 @@ export interface OutageDetectorConfig {
   autoEnableOutageNotice: boolean;
   autoBroadcastWhatsApp: boolean;
   cooldownMinutes: number;
+  proactiveLowSignalEnabled?: boolean;
+  lowSignalThresholdDbm?: number;
+  autoMessageLowSignal?: boolean;
   lastScanAt?: string | null;
   lastDetectedZone?: string | null;
   lastDetectedAt?: string | null;
+}
+
+export type IvrActionType =
+  | 'check_bill'
+  | 'tech_support'
+  | 'new_connection'
+  | 'send_bkash_wa'
+  | 'transfer_sales'
+  | 'transfer_tech'
+  | 'transfer_billing'
+  | 'transfer_operator';
+
+export interface IvrMenuOption {
+  digit: string;
+  label: string;
+  action: IvrActionType;
+}
+
+export interface IvrMenuConfig {
+  enabled: boolean;
+  holdMusicEnabled: boolean;
+  greetingBn: string;
+  greetingEn: string;
+  options: IvrMenuOption[];
 }
 
 export type PaymentProvider = 'bkash' | 'nagad' | 'rocket' | 'manual';
@@ -218,8 +260,11 @@ export interface PaymentSmsInboxRecord {
   matchedPaymentId?: string;
 }
 
+export type InboxChannel = 'whatsapp' | 'webchat' | 'messenger';
+
 export interface WhatsAppInboxMessage {
   id: string;
+  channel?: InboxChannel;
   direction: 'in' | 'out';
   sender: 'customer' | 'ai' | 'staff';
   text: string;
@@ -231,6 +276,8 @@ export interface WhatsAppInboxMessage {
 
 export interface WhatsAppChatThread {
   threadId: string;
+  channel?: InboxChannel;
+  externalId?: string;
   customerName: string;
   phoneNumber: string;
   username?: string;
@@ -242,6 +289,16 @@ export interface WhatsAppChatThread {
   messages: WhatsAppInboxMessage[];
 }
 
+export interface PublicWebChatInfo {
+  uid: string;
+  enabled: boolean;
+  businessName: string;
+  title: string;
+  welcomeMessage: string;
+  coverageAreas: string[];
+  ispPackages: IspPackageItem[];
+}
+
 export interface PublicBookingPageData {
   uid: string;
   businessName: string;
@@ -249,6 +306,45 @@ export interface PublicBookingPageData {
   ispPackages: IspPackageItem[];
   bkashMerchantNumber?: string;
   nagadNumber?: string;
+}
+
+export interface PublicPortalCustomerSummary {
+  name: string;
+  username: string;
+  phoneNumber: string;
+  packageName?: string;
+  billAmount?: string;
+  dueAmount?: string;
+  expiredDate: string;
+  remainingDays?: number | null;
+  status: 'active' | 'expired' | 'disabled' | 'unknown';
+  onlineStatus?: 'online' | 'offline' | 'unknown';
+  onuStatus?: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
+  onuPower?: string;
+  uptime?: string;
+  zone?: string;
+}
+
+export interface PublicPortalDashboardData {
+  uid: string;
+  businessName: string;
+  portalToken: string;
+  bkashMerchantNumber?: string;
+  nagadNumber?: string;
+  outageNotice?: OutageNoticeConfig;
+  ispPackages: IspPackageItem[];
+  coverageAreas: string[];
+  customer: PublicPortalCustomerSummary;
+  payments: PaymentTransactionRecord[];
+  tickets: ComplaintRecord[];
+}
+
+export interface TechPortalJobData {
+  uid: string;
+  businessName: string;
+  zone: string;
+  technicianName: string;
+  tickets: ComplaintRecord[];
 }
 
 export interface ZoneRouteRule {
@@ -291,13 +387,19 @@ export interface WhatsAppSessionSnapshot {
 export interface CustomerMessageLog {
   id: string;
   callId?: string;
-  channel: CustomerMessageChannel;
+  channel: CustomerMessageChannel | InboxChannel;
   customerName: string;
   phoneNumber: string;
   username?: string;
   text: string;
   status: 'sent' | 'queued' | 'failed';
-  gatewayUsed?: 'whatsapp_qr' | 'webhook' | 'sms_gateway' | 'manual_link';
+  gatewayUsed?:
+    | 'whatsapp_qr'
+    | 'webhook'
+    | 'sms_gateway'
+    | 'manual_link'
+    | 'webchat'
+    | 'messenger_graph';
   error?: string;
   waUrl: string;
   smsUrl: string;
@@ -348,6 +450,7 @@ export interface AgentConfig {
   zoneRoutes: ZoneRouteRule[];
   ispPackages: IspPackageItem[];
   coverageAreas: string[];
+  ivrMenu?: IvrMenuConfig;
 }
 
 export type PublicAgentConfig = Omit<
@@ -385,6 +488,9 @@ export interface ComplaintRecord {
   csatRespondedAt?: string;
   reopenedAt?: string;
   reopenedCount?: number;
+  resolutionNote?: string;
+  resolutionPhotoDataUrl?: string;
+  resolvedBy?: string;
   telegramSent: boolean;
   telegramError?: string;
   createdAt: string;
@@ -488,11 +594,36 @@ export interface AgentStatusSnapshot {
   whatsappInbox?: WhatsAppChatThread[];
   payments?: PaymentTransactionRecord[];
   paymentSmsInbox?: PaymentSmsInboxRecord[];
+  broadcast?: BroadcastState;
   availableVoices: Array<{
     id: string;
     name: string;
     tone: string;
   }>;
+}
+
+export type BroadcastChannel = 'whatsapp' | 'messenger' | 'sms';
+export type BroadcastAudience =
+  | 'all'
+  | 'active'
+  | 'expired'
+  | 'expiring_soon'
+  | 'zone';
+
+export interface BroadcastState {
+  status: 'idle' | 'running' | 'completed' | 'stopped';
+  channel: BroadcastChannel;
+  audience: BroadcastAudience;
+  zone: string;
+  template: string;
+  delaySec: number;
+  total: number;
+  sent: number;
+  failed: number;
+  lastTarget?: string;
+  lastError?: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
 }
 
 export type CampaignContactStatus =
@@ -640,12 +771,13 @@ export type ServerWsEvent =
   | { type: 'payment_sms:update'; payload: PaymentSmsInboxRecord[] }
   | { type: 'incomingCalls:update'; payload: boolean }
   | { type: 'campaign:update'; payload: CampaignState }
+  | { type: 'broadcast:update'; payload: BroadcastState }
   | { type: 'test:audio'; payload: { audio: string } }
   | { type: 'test:interrupted' }
   | { type: 'test:error'; payload: { message: string } };
 
 export type AccountPlan = 'trial' | 'licensed' | 'expired';
-export type AccountRole = 'user' | 'admin';
+export type AccountRole = 'user' | 'admin' | 'reseller';
 
 export interface UserAccount {
   uid: string;
@@ -655,6 +787,8 @@ export interface UserAccount {
   phoneNumber: string;
   photoURL: string;
   role: AccountRole;
+  managedByUid?: string;
+  assignedZone?: string;
   plan: AccountPlan;
   trialStartedAt: string;
   trialEndsAt: string;

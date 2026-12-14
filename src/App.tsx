@@ -36,6 +36,7 @@ import type {
   AgentStatusSnapshot,
   AiTrainerProfile,
   AiTrainingItem,
+  BroadcastState,
   CallHistoryRecord,
   CampaignState,
   ComplaintRecord,
@@ -74,6 +75,9 @@ import { AiTrainerView } from './client/components/AiTrainerView.tsx';
 import { InsightsTicketsView } from './client/components/InsightsTicketsView.tsx';
 import { ProfileModal } from './client/components/ProfileModal.tsx';
 import { PublicBookingPage } from './client/components/PublicBookingPage.tsx';
+import { PublicWebChatPage } from './client/components/PublicWebChatPage.tsx';
+import { PublicCustomerPortalPage } from './client/components/PublicCustomerPortalPage.tsx';
+import { PublicTechJobPage } from './client/components/PublicTechJobPage.tsx';
 import { ConfigAssistantChat } from './client/components/ConfigAssistantChat.tsx';
 
 type NavTab =
@@ -88,15 +92,53 @@ type NavTab =
   | 'deploy';
 
 export default function App() {
+  const searchParams = new URLSearchParams(window.location.search);
+
   const pathBookingMatch = window.location.pathname.match(
     /^\/book\/([a-zA-Z0-9_\-]{1,128})\/?$/
   );
-  const queryBookingUid = new URLSearchParams(window.location.search).get('book');
+  const queryBookingUid = searchParams.get('book');
   const publicBookingUid =
     pathBookingMatch?.[1] ||
     (queryBookingUid && /^[a-zA-Z0-9_\-]{1,128}$/.test(queryBookingUid.trim())
       ? queryBookingUid.trim()
       : null);
+
+  const pathChatMatch = window.location.pathname.match(
+    /^\/chat\/([a-zA-Z0-9_\-]{1,128})\/?$/
+  );
+  const queryChatUid = searchParams.get('chat');
+  const publicChatUid =
+    pathChatMatch?.[1] ||
+    (queryChatUid && /^[a-zA-Z0-9_\-]{1,128}$/.test(queryChatUid.trim())
+      ? queryChatUid.trim()
+      : null);
+  const publicChatEmbed = searchParams.get('embed') === '1';
+
+  const pathPortalMatch = window.location.pathname.match(
+    /^\/portal\/([a-zA-Z0-9_\-]{1,128})\/?$/
+  );
+  const queryPortalUid = searchParams.get('portal');
+  const publicPortalUid =
+    pathPortalMatch?.[1] ||
+    (queryPortalUid && /^[a-zA-Z0-9_\-]{1,128}$/.test(queryPortalUid.trim())
+      ? queryPortalUid.trim()
+      : null);
+
+  const pathTechMatch = window.location.pathname.match(
+    /^\/tech\/([a-zA-Z0-9_\-]{1,128})\/?$/
+  );
+  const queryTechUid = searchParams.get('tech');
+  const publicTechUid =
+    pathTechMatch?.[1] ||
+    (queryTechUid && /^[a-zA-Z0-9_\-]{1,128}$/.test(queryTechUid.trim())
+      ? queryTechUid.trim()
+      : null);
+  const publicTechToken = searchParams.get('token') || '';
+
+  const isPublicPage = Boolean(
+    publicBookingUid || publicChatUid || publicPortalUid || publicTechUid
+  );
 
   const [authReady, setAuthReady] = useState(false);
   const [account, setAccount] = useState<UserAccount | null>(null);
@@ -150,6 +192,19 @@ export default function App() {
     ok: boolean;
     text: string;
   } | null>(null);
+  const [broadcastState, setBroadcastState] = useState<BroadcastState>({
+    status: 'idle',
+    channel: 'whatsapp',
+    audience: 'expiring_soon',
+    zone: '',
+    template: '',
+    delaySec: 6,
+    total: 0,
+    sent: 0,
+    failed: 0,
+    startedAt: null,
+    finishedAt: null,
+  });
   const [campaign, setCampaign] = useState<CampaignState>({
     id: 'default',
     name: 'Bill Payment Reminder Campaign',
@@ -278,6 +333,19 @@ export default function App() {
     setOutageMessage('');
     setOutageEta('');
     setAvailableVoices([]);
+    setBroadcastState({
+      status: 'idle',
+      channel: 'whatsapp',
+      audience: 'expiring_soon',
+      zone: '',
+      template: '',
+      delaySec: 6,
+      total: 0,
+      sent: 0,
+      failed: 0,
+      startedAt: null,
+      finishedAt: null,
+    });
     setActiveTab('monitor');
     setCampaign({
       id: 'default',
@@ -386,7 +454,7 @@ export default function App() {
 
   // Initial session hydration from HttpOnly session cookie
   useEffect(() => {
-    if (publicBookingUid) return;
+    if (isPublicPage) return;
     let cancelled = false;
     (async () => {
       try {
@@ -416,7 +484,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [applyAuthenticatedSession, publicBookingUid]);
+  }, [applyAuthenticatedSession, isPublicPage]);
 
   const sendWs = useCallback((payload: unknown) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -472,6 +540,7 @@ export default function App() {
     if (snap.paymentSmsInbox) setPaymentSmsInbox(snap.paymentSmsInbox);
     if (snap.dndNumbers) setDndNumbers(snap.dndNumbers);
     if (snap.smartIspSync) setSmartIspSync(snap.smartIspSync);
+    if (snap.broadcast) setBroadcastState(snap.broadcast);
     if (snap.outageNotice) {
       setOutageNotice(snap.outageNotice);
       setOutageArea(snap.outageNotice.area || '');
@@ -488,7 +557,7 @@ export default function App() {
   // Live WebSocket connection (authenticated per user UID) with automatic HTTP /api/status fallback
   const currentUid = account?.uid ?? null;
   useEffect(() => {
-    if (publicBookingUid || !authReady || !currentUid) return;
+    if (isPublicPage || !authReady || !currentUid) return;
 
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -607,6 +676,8 @@ export default function App() {
             setDndNumbers(msg.payload);
           } else if (msg.type === 'smartisp:update') {
             setSmartIspSync(msg.payload);
+          } else if (msg.type === 'broadcast:update') {
+            setBroadcastState(msg.payload);
           } else if (msg.type === 'test:audio') {
             playAudioRef.current(msg.payload.audio);
           } else if (msg.type === 'test:interrupted') {
@@ -681,7 +752,7 @@ export default function App() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [authReady, currentUid, publicBookingUid, setTestError]);
+  }, [authReady, currentUid, isPublicPage, setTestError]);
 
   useEffect(() => {
     if (!autoScrollTranscript) return;
@@ -1055,6 +1126,18 @@ export default function App() {
     return <PublicBookingPage uid={publicBookingUid} />;
   }
 
+  if (publicChatUid) {
+    return <PublicWebChatPage uid={publicChatUid} embed={publicChatEmbed} />;
+  }
+
+  if (publicPortalUid) {
+    return <PublicCustomerPortalPage uid={publicPortalUid} />;
+  }
+
+  if (publicTechUid) {
+    return <PublicTechJobPage uid={publicTechUid} token={publicTechToken} />;
+  }
+
   if (!authReady) {
     return (
       <div className="min-h-screen bg-white flex items-center justify-center">
@@ -1091,6 +1174,10 @@ export default function App() {
     deploy: 'Deployment Guide',
   };
 
+  const isReseller = account.role === 'reseller';
+  const effectiveTenantUid =
+    isReseller && account.managedByUid ? account.managedByUid : account.uid;
+
   const openTicketCount = tickets.filter((t) => t.status !== 'resolved').length;
   const unreadWaCount = whatsappInbox.reduce((acc, t) => acc + (t.unreadCount || 0), 0);
   const pendingPaymentsCount = payments.filter((p) => p.status === 'pending').length;
@@ -1111,22 +1198,18 @@ export default function App() {
       icon: BarChart3,
       badge: analyticsBadge > 0 ? analyticsBadge : undefined,
     },
-    { id: 'config', label: 'Configuration', icon: Settings },
+    ...(!isReseller
+      ? [{ id: 'config' as const, label: 'Configuration', icon: Settings }]
+      : []),
     { id: 'history', label: 'Call History', icon: History },
     { id: 'account', label: 'Account & Licenses', icon: KeyRound },
     ...(account.role === 'admin'
       ? [{ id: 'admin' as const, label: 'Admin Panel', icon: Shield }]
       : []),
-    { id: 'deploy', label: 'Deployment', icon: BookOpen },
+    ...(!isReseller
+      ? [{ id: 'deploy' as const, label: 'Deployment', icon: BookOpen }]
+      : []),
   ];
-
-  const daysLeft = Math.max(
-    0,
-    Math.ceil(
-      (new Date(account.licenseExpiresAt).getTime() - Date.now()) /
-        (24 * 60 * 60 * 1000)
-    )
-  );
 
   return (
     <div
@@ -1185,20 +1268,18 @@ export default function App() {
                 {account.phoneNumber}
               </div>
             )}
+            {isReseller && (
+              <div className="flex items-center justify-between pt-1">
+                <span>Role / Zone</span>
+                <span className="font-medium text-sky-700 truncate max-w-[130px]">
+                  Reseller · {account.assignedZone || 'All'}
+                </span>
+              </div>
+            )}
             <div className="flex items-center justify-between pt-1">
               <span>Plan</span>
-              <span
-                className={
-                  account.plan === 'expired'
-                    ? 'font-medium text-red-700'
-                    : 'font-medium text-emerald-700'
-                }
-              >
-                {account.plan === 'trial'
-                  ? `Free Trial (${daysLeft}d)`
-                  : account.plan === 'licensed'
-                    ? `Licensed (${daysLeft}d)`
-                    : 'Expired'}
+              <span className="font-medium text-emerald-700">
+                {account.plan === 'licensed' ? 'Free (Licensed)' : 'Free Access'}
               </span>
             </div>
             <div className="flex items-center justify-between">
@@ -1268,57 +1349,60 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={handleToggleSip}
-              disabled={sipActionBusy}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {sipState === 'registered' || sipState === 'registering' ? (
-                <>
-                  <Square className="h-3.5 w-3.5 text-slate-600" />
-                  Stop SIP
-                </>
-              ) : (
-                <>
-                  <RefreshCw className="h-3.5 w-3.5 text-slate-600" />
-                  Register SIP
-                </>
-              )}
-            </button>
+            {!isReseller && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleToggleSip}
+                  disabled={sipActionBusy}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {sipState === 'registered' || sipState === 'registering' ? (
+                    <>
+                      <Square className="h-3.5 w-3.5 text-slate-600" />
+                      Stop SIP
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw className="h-3.5 w-3.5 text-slate-600" />
+                      Register SIP
+                    </>
+                  )}
+                </button>
 
-            <button
-              type="button"
-              onClick={handleToggleIncomingCalls}
-              disabled={incomingToggleBusy}
-              title={
-                receiveIncomingCalls
-                  ? 'Incoming SIP call auto-answer is ON (click to pause incoming calls)'
-                  : 'Incoming SIP call auto-answer is OFF (click to receive incoming calls)'
-              }
-              className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer ${
-                receiveIncomingCalls
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                  : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
-              }`}
-            >
-              {receiveIncomingCalls ? (
-                <>
-                  <PhoneIncoming className="h-3.5 w-3.5 text-emerald-700" />
-                  Incoming: ON
-                </>
-              ) : (
-                <>
-                  <PhoneOff className="h-3.5 w-3.5 text-amber-700" />
-                  Incoming: OFF
-                </>
-              )}
-            </button>
+                <button
+                  type="button"
+                  onClick={handleToggleIncomingCalls}
+                  disabled={incomingToggleBusy}
+                  title={
+                    receiveIncomingCalls
+                      ? 'Incoming SIP call auto-answer is ON (click to pause incoming calls)'
+                      : 'Incoming SIP call auto-answer is OFF (click to receive incoming calls)'
+                  }
+                  className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer ${
+                    receiveIncomingCalls
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                      : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                  }`}
+                >
+                  {receiveIncomingCalls ? (
+                    <>
+                      <PhoneIncoming className="h-3.5 w-3.5 text-emerald-700" />
+                      Incoming: ON
+                    </>
+                  ) : (
+                    <>
+                      <PhoneOff className="h-3.5 w-3.5 text-amber-700" />
+                      Incoming: OFF
+                    </>
+                  )}
+                </button>
+              </>
+            )}
 
             <button
               type="button"
               onClick={() => (isTesting ? stopTestCall(true) : startTestCall())}
-              disabled={account.plan === 'expired'}
               className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
                 isTesting
                   ? 'bg-red-600 text-white hover:bg-red-700'
@@ -1362,21 +1446,6 @@ export default function App() {
 
         {/* Viewport Body */}
         <main className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto">
-          {account.plan === 'expired' && activeTab !== 'account' && (
-            <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-              <span>
-                Your 1-month free trial or license has expired. Activate a license key to resume live calls.
-              </span>
-              <button
-                type="button"
-                onClick={() => setActiveTab('account')}
-                className="rounded-md bg-amber-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-800 cursor-pointer"
-              >
-                Activate License
-              </button>
-            </div>
-          )}
-
           {testError && (
             <div className="mb-6 flex items-center justify-between rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
               <span>{testError}</span>
@@ -1642,8 +1711,7 @@ export default function App() {
                       quickDialBusy ||
                       !quickDialPhone.trim() ||
                       sipState !== 'registered' ||
-                      Boolean(activeCall) ||
-                      account.plan === 'expired'
+                      Boolean(activeCall)
                     }
                     title={
                       sipState !== 'registered'
@@ -2143,7 +2211,7 @@ export default function App() {
               ispPackages={config.ispPackages || []}
               coverageAreas={config.coverageAreas || []}
               isTesting={isTesting}
-              accountExpired={account.plan === 'expired'}
+              accountExpired={false}
               aiEngineMode={config.aiEngineMode}
               geminiApiKeyConfigured={config.geminiApiKeyConfigured}
               authFetch={authFetch}
@@ -2169,7 +2237,7 @@ export default function App() {
               config={config}
               smartIspSync={smartIspSync}
               sipState={sipState}
-              accountExpired={account.plan === 'expired'}
+              accountExpired={false}
               authFetch={authFetch}
               onCampaignUpdated={(next) => setCampaign(next)}
               onConfigUpdated={(next) => setConfig(next)}
@@ -2182,7 +2250,8 @@ export default function App() {
 
           {activeTab === 'analytics' && (
             <InsightsTicketsView
-              uid={account.uid}
+              uid={effectiveTenantUid}
+              isReseller={isReseller}
               history={history}
               campaign={campaign}
               tickets={tickets}
@@ -2191,6 +2260,7 @@ export default function App() {
               whatsappInbox={whatsappInbox}
               payments={payments}
               paymentSmsInbox={paymentSmsInbox}
+              broadcast={broadcastState}
               config={config}
               sipState={sipState}
               authFetch={authFetch}
@@ -2202,6 +2272,7 @@ export default function App() {
                 setPayments(nextPayments);
                 if (nextSms) setPaymentSmsInbox(nextSms);
               }}
+              onBroadcastUpdated={(next) => setBroadcastState(next)}
               onConfigUpdated={(next) => setConfig(next)}
               onCampaignUpdated={(next) => setCampaign(next)}
               onDialManual={handleDialManualNumber}
@@ -2209,8 +2280,9 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'config' && config && (
+          {activeTab === 'config' && config && !isReseller && (
             <ConfigForm
+              uid={effectiveTenantUid}
               config={config}
               availableVoices={
                 availableVoices.length > 0
@@ -2252,7 +2324,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'deploy' && <DeploymentGuide />}
+          {activeTab === 'deploy' && !isReseller && <DeploymentGuide />}
         </main>
       </div>
 
@@ -2263,15 +2335,17 @@ export default function App() {
         onSaveProfile={handleSaveProfile}
       />
 
-      <ConfigAssistantChat
-        key={account.uid}
-        account={account}
-        authFetch={authFetch}
-        onConfigApplied={(updatedConfig) => {
-          setConfig(updatedConfig);
-          setReceiveIncomingCalls(updatedConfig.receiveIncomingCalls !== false);
-        }}
-      />
+      {!isReseller && (
+        <ConfigAssistantChat
+          key={account.uid}
+          account={account}
+          authFetch={authFetch}
+          onConfigApplied={(updatedConfig) => {
+            setConfig(updatedConfig);
+            setReceiveIncomingCalls(updatedConfig.receiveIncomingCalls !== false);
+          }}
+        />
+      )}
     </div>
   );
 }

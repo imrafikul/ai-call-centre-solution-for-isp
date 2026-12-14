@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -10,6 +10,8 @@ import {
   RotateCcw,
   ShieldCheck,
   Trash2,
+  UserPlus,
+  Users,
 } from 'lucide-react';
 import type {
   PersonalApiServerStatus,
@@ -56,11 +58,119 @@ export function AccountBillingView({
   const [apiNotice, setApiNotice] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
 
-  const expiresMs = new Date(account.licenseExpiresAt).getTime();
-  const daysRemaining = Math.max(
-    0,
-    Math.ceil((expiresMs - Date.now()) / (24 * 60 * 60 * 1000))
-  );
+  // Area Reseller / Sub-Admin Team Management
+  const isReseller = account.role === 'reseller';
+  const [resellers, setResellers] = useState<UserAccount[]>([]);
+  const [loadingResellers, setLoadingResellers] = useState(false);
+  const [rUsername, setRUsername] = useState('');
+  const [rEmail, setREmail] = useState('');
+  const [rPassword, setRPassword] = useState('');
+  const [rDisplayName, setRDisplayName] = useState('');
+  const [rPhone, setRPhone] = useState('');
+  const [rZone, setRZone] = useState('');
+  const [busyReseller, setBusyReseller] = useState(false);
+  const [resellerNotice, setResellerNotice] = useState<string | null>(null);
+  const [resellerError, setResellerError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isReseller) return;
+    let active = true;
+    setLoadingResellers(true);
+    getIdToken()
+      .then((token) => {
+        if (!token) return null;
+        return fetch('/api/team/resellers', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+      })
+      .then((res) => (res && res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data && Array.isArray(data.resellers)) {
+          setResellers(data.resellers as UserAccount[]);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoadingResellers(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [getIdToken, isReseller]);
+
+  const handleCreateReseller = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusyReseller(true);
+    setResellerError(null);
+    setResellerNotice(null);
+    try {
+      const token = await getIdToken();
+      if (!token) throw new Error('Authentication session expired.');
+      const res = await fetch('/api/team/resellers', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          username: rUsername.trim(),
+          email: rEmail.trim(),
+          password: rPassword,
+          displayName: rDisplayName.trim(),
+          phoneNumber: rPhone.trim(),
+          assignedZone: rZone.trim(),
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || 'Failed creating area reseller.');
+      if (Array.isArray(body.resellers)) {
+        setResellers(body.resellers as UserAccount[]);
+      }
+      setRUsername('');
+      setREmail('');
+      setRPassword('');
+      setRDisplayName('');
+      setRPhone('');
+      setResellerNotice(`Area reseller created for zone "${rZone.trim()}".`);
+      setRZone('');
+    } catch (err) {
+      setResellerError(
+        err instanceof Error ? err.message : 'Failed creating area reseller.'
+      );
+    } finally {
+      setBusyReseller(false);
+    }
+  };
+
+  const handleDeleteReseller = async (resellerUid: string) => {
+    setBusyReseller(true);
+    setResellerError(null);
+    setResellerNotice(null);
+    try {
+      const token = await getIdToken();
+      if (!token) throw new Error('Authentication session expired.');
+      const res = await fetch(
+        `/api/team/resellers/${encodeURIComponent(resellerUid)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || 'Failed removing reseller.');
+      if (Array.isArray(body.resellers)) {
+        setResellers(body.resellers as UserAccount[]);
+      }
+      setResellerNotice('Area reseller login removed.');
+    } catch (err) {
+      setResellerError(
+        err instanceof Error ? err.message : 'Failed removing reseller.'
+      );
+    } finally {
+      setBusyReseller(false);
+    }
+  };
 
   const handleRedeem = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -288,32 +398,26 @@ export function AccountBillingView({
             {account.displayName}
           </div>
           <div className="mt-0.5 text-xs text-slate-500 truncate">
-            {account.email} · {account.role === 'admin' ? 'Admin' : 'Member'}
+            {account.email} ·{' '}
+            {account.role === 'admin'
+              ? 'Admin'
+              : account.role === 'reseller'
+                ? `Area Reseller (${account.assignedZone || 'All'})`
+                : 'Owner / Member'}
           </div>
         </div>
 
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500">
-            Subscription Status
+            Access Plan
           </div>
           <div className="mt-1.5 flex items-center gap-2">
-            <span
-              className={`text-sm font-semibold ${
-                account.plan === 'expired'
-                  ? 'text-red-700'
-                  : 'text-emerald-700'
-              }`}
-            >
-              {account.plan === 'trial'
-                ? '1-Month Free Trial'
-                : account.plan === 'licensed'
-                  ? 'Licensed Pro'
-                  : 'Expired'}
+            <span className="text-sm font-semibold text-emerald-700">
+              Free Unlimited (All Users)
             </span>
           </div>
-          <div className="mt-0.5 font-mono text-xs tabular-nums text-slate-500">
-            {daysRemaining} days left · ends{' '}
-            {formatBstDate(account.licenseExpiresAt)}
+          <div className="mt-0.5 text-xs text-slate-500">
+            All features unlocked for everyone — no license needed right now
           </div>
         </div>
 
@@ -340,10 +444,10 @@ export function AccountBillingView({
         <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
           <div className="border-b border-slate-100 pb-4">
             <h3 className="text-base font-semibold text-slate-900">
-              Activate License Key
+              Activate License Key (Optional)
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              Redeem a license code issued from the Admin Panel to extend your access or unlock Pro permissions.
+              All features are currently free for everyone. Optionally redeem an admin-issued license code here.
             </p>
           </div>
 
@@ -658,6 +762,163 @@ export function AccountBillingView({
             </div>
         </section>
       </div>
+
+      {/* Area Resellers & Zone Sub-Admin Management */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+          <div className="flex items-center gap-2.5">
+            <Users className="h-4 w-4 text-slate-700" />
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Area Resellers &amp; Sub-Admin Logins
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Create zone-scoped reseller logins. Resellers see only tickets and SmartISP subscribers in their assigned area, without access to SIP trunk secrets or gateway settings.
+              </p>
+            </div>
+          </div>
+          <span className="font-mono text-xs text-slate-500 tabular-nums">
+            {isReseller
+              ? `Scoped Zone: ${account.assignedZone || 'General'}`
+              : `${resellers.length} sub-admins`}
+          </span>
+        </div>
+
+        {isReseller ? (
+          <div className="rounded-lg border border-sky-200 bg-sky-50/70 px-4 py-3 text-xs text-sky-900">
+            You are signed in as an Area Reseller assigned to{' '}
+            <span className="font-semibold">
+              {account.assignedZone || 'your designated zone'}
+            </span>
+            . Tickets, inbox conversations, and SmartISP subscribers are automatically filtered for your zone.
+          </div>
+        ) : (
+          <div className="space-y-5">
+            {resellerError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+                {resellerError}
+              </div>
+            )}
+            {resellerNotice && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800">
+                {resellerNotice}
+              </div>
+            )}
+
+            <form
+              onSubmit={handleCreateReseller}
+              className="grid grid-cols-1 gap-3 sm:grid-cols-3 rounded-lg border border-slate-200 bg-slate-50/60 p-4"
+            >
+              <input
+                type="text"
+                required
+                value={rDisplayName}
+                onChange={(e) => setRDisplayName(e.target.value)}
+                placeholder="Reseller Name (e.g. Karim Telecom)"
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+              <input
+                type="text"
+                required
+                value={rZone}
+                onChange={(e) => setRZone(e.target.value)}
+                placeholder="Assigned Zone (e.g. Badda)"
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+              <input
+                type="text"
+                required
+                value={rUsername}
+                onChange={(e) => setRUsername(e.target.value)}
+                placeholder="Login Username (e.g. badda_reseller)"
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+              <input
+                type="email"
+                required
+                value={rEmail}
+                onChange={(e) => setREmail(e.target.value)}
+                placeholder="Email (reseller@isp.com)"
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+              <input
+                type="password"
+                required
+                value={rPassword}
+                onChange={(e) => setRPassword(e.target.value)}
+                placeholder="Password (min 6 chars)"
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={rPhone}
+                  onChange={(e) => setRPhone(e.target.value)}
+                  placeholder="Phone (optional)"
+                  className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={busyReseller}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                >
+                  {busyReseller ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <UserPlus className="h-3.5 w-3.5" />
+                  )}
+                  Create
+                </button>
+              </div>
+            </form>
+
+            {loadingResellers ? (
+              <div className="text-xs text-slate-500">Loading area resellers...</div>
+            ) : resellers.length === 0 ? (
+              <div className="text-xs text-slate-500">
+                No area resellers created yet. Add one above to delegate zone support and collection tracking.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+                {resellers.map((r) => (
+                  <div
+                    key={r.uid}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-slate-900">
+                          {r.displayName}
+                        </span>
+                        <span className="rounded bg-sky-50 border border-sky-200 px-1.5 py-0.5 text-[10px] font-semibold text-sky-800">
+                          Zone: {r.assignedZone || 'Unassigned'}
+                        </span>
+                        <span className="font-mono text-slate-500">
+                          @{r.username}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {r.email}
+                        {r.phoneNumber ? ` · ${r.phoneNumber}` : ''}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={busyReseller}
+                      onClick={() => void handleDeleteReseller(r.uid)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

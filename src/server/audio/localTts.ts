@@ -289,3 +289,28 @@ export function generateSoftTone24k(durationMs = 180, freqHz = 520): Int16Array 
   }
   return out;
 }
+
+export function generateHoldChimePcm8k(): Int16Array {
+  const sampleRate = 8000;
+  // Two gentle chime notes (C5 -> E5) over ~0.9s + calm pause
+  const totalSamples = Math.floor(sampleRate * 1.1);
+  const out = new Int16Array(totalSamples);
+  const notes = [
+    { start: 0, dur: 0.36, freq: 523.25 },
+    { start: 0.42, dur: 0.48, freq: 659.25 },
+  ];
+  for (const n of notes) {
+    const sIdx = Math.floor(n.start * sampleRate);
+    const nLen = Math.floor(n.dur * sampleRate);
+    const attack = Math.floor(0.025 * sampleRate);
+    for (let j = 0; j < nLen && sIdx + j < totalSamples; j++) {
+      const env =
+        j < attack ? j / attack : Math.pow(1 - j / nLen, 1.8);
+      const sample =
+        Math.sin((2 * Math.PI * n.freq * j) / sampleRate) * 2100 * env;
+      out[sIdx + j] = Math.round(sample);
+    }
+  }
+  return out;
+}
+

@@ -7,6 +7,9 @@ import type {
   AgentConfig,
   AgentStatusSnapshot,
   AssistantChatMessage,
+  BroadcastAudience,
+  BroadcastChannel,
+  BroadcastState,
   CallHistoryRecord,
   CallOutcomeTag,
   CampaignContact,
@@ -17,6 +20,7 @@ import type {
   CustomerMessageChannel,
   CustomerMessageLog,
   InboundCallerProfile,
+  InboxChannel,
   LogEntry,
   MikrotikConfig,
   OutageNoticeConfig,
@@ -26,12 +30,15 @@ import type {
   PaymentTransactionRecord,
   PublicAgentConfig,
   PublicBookingPageData,
+  PublicPortalDashboardData,
+  PublicWebChatInfo,
   RecordingStorageStats,
   ServerWsEvent,
   SipRegistrationState,
   SmartIspConfig,
   SmartIspCustomerRecord,
   SmartIspSyncSummary,
+  TechPortalJobData,
   TicketStatus,
   TrainerCategory,
   TranscriptEntry,
@@ -86,12 +93,18 @@ import {
   savePayments,
   saveWhatsAppInbox,
 } from './isp/paymentStore.ts';
+import { generatePaymentReceiptPdf } from './isp/pdfReceipt.ts';
+import { generateHoldChimePcm8k } from './audio/localTts.ts';
 import {
   clearCustomerMessagesFile,
   dispatchCustomerMessage,
   loadCustomerMessages,
   saveCustomerMessages,
 } from './messaging/customerMessenger.ts';
+import {
+  fetchMessengerSenderProfile,
+  sendMessengerTextMessage,
+} from './messaging/messengerClient.ts';
 import {
   getTenantWhatsAppSession,
   type IncomingWhatsAppMessage,
@@ -100,6 +113,8 @@ import {
 import {
   extractQueryHintsFromText,
   generateWhatsAppAiReply,
+  type WhatsAppAiReplyPlan,
+  type WhatsAppCustomerContext,
 } from './ai/WhatsAppAiResponder.ts';
 import {
   base64ToPcm16,
@@ -264,11 +279,29 @@ export class VoiceAgentManager {
   private paymentSmsInbox: PaymentSmsInboxRecord[] = [];
   private whatsappInbox: WhatsAppChatThread[] = [];
   private lastPopAlertByZone = new Map<string, number>();
+  private lastProactiveCareAtByKey = new Map<string, number>();
+  private holdMusicTimer: NodeJS.Timeout | null = null;
   private csatTimers = new Map<string, NodeJS.Timeout>();
   private whatsappSession: TenantWhatsAppSession;
   private assistantChat: AssistantChatMessage[] = [];
   private autoCallbackInFlight = false;
   private processedWaMessageIds = new Set<string>();
+  private processedMessengerMessageIds = new Set<string>();
+  private broadcastStopRequested = false;
+  private broadcastState: BroadcastState = {
+    status: 'idle',
+    channel: 'whatsapp',
+    audience: 'expiring_soon',
+    zone: '',
+    template: '',
+    delaySec: 6,
+    total: 0,
+    sent: 0,
+    failed: 0,
+    lastError: null,
+    startedAt: null,
+    finishedAt: null,
+  };
   private lastReminderFunnelAttemptMs = 0;
 
   constructor(tenantUid: string) {
@@ -1947,6 +1980,7 @@ export class VoiceAgentManager {
       whatsappInbox: this.whatsappInbox,
       payments: this.payments,
       paymentSmsInbox: this.paymentSmsInbox,
+      broadcast: this.broadcastState,
       availableVoices: AVAILABLE_VOICES,
     };
   }
@@ -2377,13 +2411,28 @@ export class VoiceAgentManager {
     return this.tickets;
   }
 
-  updateTicketStatus(ticketId: string, status: TicketStatus): ComplaintRecord[] {
+  updateTicketStatus(
+    ticketId: string,
+    status: TicketStatus,
+    extra?: {
+      resolutionNote?: string;
+      resolutionPhotoDataUrl?: string;
+      resolvedBy?: string;
+    }
+  ): ComplaintRecord[] {
     if (status !== 'open' && status !== 'in_progress' && status !== 'resolved') {
       throw new Error('Invalid ticket status.');
     }
     const prev = this.tickets.find((t) => t.id === ticketId);
     this.tickets = updateTicketInList(this.tenantUid, this.tickets, ticketId, {
       status,
+      ...(extra?.resolutionNote !== undefined
+        ? { resolutionNote: extra.resolutionNote }
+        : {}),
+      ...(extra?.resolutionPhotoDataUrl !== undefined
+        ? { resolutionPhotoDataUrl: extra.resolutionPhotoDataUrl }
+        : {}),
+      ...(extra?.resolvedBy !== undefined ? { resolvedBy: extra.resolvedBy } : {}),
     });
     this.broadcast({ type: 'tickets:update', payload: this.tickets });
     this.log('SYSTEM', 'info', `Ticket ${ticketId} marked as ${status}`);
@@ -2630,6 +2679,8 @@ export class VoiceAgentManager {
 
   private recordWhatsAppInboxMessage(params: {
     threadId: string;
+    channel?: InboxChannel;
+    externalId?: string;
     customerName: string;
     phoneNumber: string;
     username?: string;
@@ -2640,8 +2691,17 @@ export class VoiceAgentManager {
     incrementUnread?: boolean;
     clearUnread?: boolean;
   }): WhatsAppChatThread {
+    const resolvedChannel: InboxChannel =
+      params.channel ||
+      (params.threadId.startsWith('web_')
+        ? 'webchat'
+        : params.threadId.startsWith('fb_')
+          ? 'messenger'
+          : 'whatsapp');
+
     const entry: WhatsAppInboxMessage = {
       id: `wim_${crypto.randomBytes(5).toString('hex')}`,
+      channel: resolvedChannel,
       direction: params.sender === 'customer' ? 'in' : 'out',
       sender: params.sender,
       text: params.text,
@@ -2653,6 +2713,8 @@ export class VoiceAgentManager {
       this.tenantUid,
       appendMessageToWhatsAppInbox(this.whatsappInbox, {
         threadId: params.threadId,
+        channel: resolvedChannel,
+        externalId: params.externalId,
         customerName: params.customerName,
         phoneNumber: params.phoneNumber,
         username: params.username,
@@ -2695,7 +2757,7 @@ export class VoiceAgentManager {
   ): WhatsAppChatThread[] {
     const found = this.whatsappInbox.some((t) => t.threadId === threadId);
     if (!found) {
-      throw new Error('WhatsApp conversation thread not found.');
+      throw new Error('Conversation thread not found.');
     }
     this.whatsappInbox = saveWhatsAppInbox(
       this.tenantUid,
@@ -2710,7 +2772,7 @@ export class VoiceAgentManager {
     this.log(
       'SYSTEM',
       'info',
-      `WhatsApp AI ${paused ? 'PAUSED (Human Takeover)' : 'RESUMED'} for ${threadId}`
+      `Inbox AI ${paused ? 'PAUSED (Human Takeover)' : 'RESUMED'} for ${threadId}`
     );
     return this.whatsappInbox;
   }
@@ -2728,9 +2790,37 @@ export class VoiceAgentManager {
       throw new Error('Conversation thread not found.');
     }
 
-    if (this.whatsappSession.isConnected()) {
+    const channel: InboxChannel =
+      thread.channel ||
+      (thread.threadId.startsWith('web_')
+        ? 'webchat'
+        : thread.threadId.startsWith('fb_')
+          ? 'messenger'
+          : 'whatsapp');
+
+    let gatewayUsed: CustomerMessageLog['gatewayUsed'] = 'whatsapp_qr';
+
+    if (channel === 'webchat') {
+      gatewayUsed = 'webchat';
+    } else if (channel === 'messenger') {
+      const psid =
+        thread.externalId || thread.threadId.replace(/^fb_/, '').trim();
+      const pageToken =
+        this.config.messaging?.messengerPageAccessToken?.trim() || '';
+      if (!pageToken) {
+        throw new Error(
+          'Facebook Messenger Page Access Token is not configured in Settings.'
+        );
+      }
+      await sendMessengerTextMessage(pageToken, psid, cleanText);
+      gatewayUsed = 'messenger_graph';
+    } else if (this.whatsappSession.isConnected()) {
       await this.whatsappSession.sendText(thread.threadId, cleanText);
-    } else if (thread.phoneNumber && this.config.messaging?.whatsappWebhookUrl?.trim()) {
+      gatewayUsed = 'whatsapp_qr';
+    } else if (
+      thread.phoneNumber &&
+      this.config.messaging?.whatsappWebhookUrl?.trim()
+    ) {
       await this.sendCustomerMessage({
         channel: 'whatsapp',
         phoneNumber: thread.phoneNumber,
@@ -2738,6 +2828,7 @@ export class VoiceAgentManager {
         username: thread.username,
         text: cleanText,
       });
+      gatewayUsed = 'webhook';
     } else {
       throw new Error(
         'Connect WhatsApp QR in Configuration (or set WhatsApp Webhook) to send replies.'
@@ -2745,14 +2836,14 @@ export class VoiceAgentManager {
     }
 
     const logEntry: CustomerMessageLog = {
-      id: `wa_staff_${crypto.randomBytes(5).toString('hex')}`,
-      channel: 'whatsapp',
+      id: `${channel}_staff_${crypto.randomBytes(5).toString('hex')}`,
+      channel,
       customerName: thread.customerName,
       phoneNumber: thread.phoneNumber || thread.threadId.split('@')[0] || '',
       ...(thread.username ? { username: thread.username } : {}),
       text: `[Staff Reply] ${cleanText}`,
       status: 'sent',
-      gatewayUsed: this.whatsappSession.isConnected() ? 'whatsapp_qr' : 'webhook',
+      gatewayUsed,
       waUrl: '',
       smsUrl: '',
       createdAt: new Date().toISOString(),
@@ -2766,6 +2857,8 @@ export class VoiceAgentManager {
 
     this.recordWhatsAppInboxMessage({
       threadId: thread.threadId,
+      channel,
+      externalId: thread.externalId,
       customerName: thread.customerName,
       phoneNumber: thread.phoneNumber,
       username: thread.username,
@@ -2774,6 +2867,107 @@ export class VoiceAgentManager {
       clearUnread: true,
     });
     return { threads: this.whatsappInbox, log: logEntry };
+  }
+
+  private async runChannelAiPostReplyActions(params: {
+    channel: InboxChannel;
+    plan: WhatsAppAiReplyPlan;
+    customerContext: WhatsAppCustomerContext | null;
+    resolvedName: string;
+    displayPhone: string;
+    rawMessageText: string;
+  }): Promise<void> {
+    const {
+      channel,
+      plan,
+      customerContext,
+      resolvedName,
+      displayPhone,
+      rawMessageText,
+    } = params;
+
+    if (
+      plan.mikrotikAction &&
+      plan.mikrotikAction !== 'none' &&
+      this.config.mikrotik?.enabled &&
+      this.config.mikrotik?.allowAiControl &&
+      customerContext?.username &&
+      customerContext.username !== '-'
+    ) {
+      const ctrlAction =
+        plan.mikrotikAction === 'clear_mac' ? 'clear_mac' : 'kick';
+      void this.executeMikrotikControl({
+        action: ctrlAction,
+        username: customerContext.username,
+      }).catch(() => {});
+    }
+
+    if (plan.trxIdSubmitted) {
+      await this.submitCustomerPayment({
+        trxId: plan.trxIdSubmitted,
+        provider: plan.detectedProvider,
+        amount: plan.detectedAmount,
+        customerName: resolvedName,
+        username:
+          customerContext?.username && customerContext.username !== '-'
+            ? customerContext.username
+            : undefined,
+        customerPhone: displayPhone,
+        source: channel === 'whatsapp' ? 'whatsapp' : 'manual',
+        rawText: rawMessageText,
+      }).catch(() => {});
+    }
+
+    if (plan.createTicket || plan.trxIdSubmitted) {
+      const zoneRule = this.resolveZoneRoute(
+        `${plan.detectedAddress || ''} ${plan.ticketSummary}`,
+        customerContext?.zone
+      );
+      const complaint: ComplaintRecord = {
+        id: crypto.randomBytes(5).toString('hex'),
+        callId: `${channel}-bot`,
+        callerNumber: displayPhone || channel,
+        customerName: resolvedName,
+        phoneNumber: displayPhone || undefined,
+        address: plan.detectedAddress || customerContext?.zone,
+        category: plan.ticketCategory || 'technical_support',
+        severity: plan.ticketSeverity || 'medium',
+        summary: plan.ticketSummary,
+        status: 'open',
+        ...(zoneRule?.technicianName
+          ? { assignedTechnician: zoneRule.technicianName }
+          : {}),
+        ...(zoneRule?.phoneNumber
+          ? { assignedTechnicianPhone: zoneRule.phoneNumber }
+          : {}),
+        telegramSent: false,
+        createdAt: new Date().toISOString(),
+      };
+      this.tickets = saveTickets(this.tenantUid, [complaint, ...this.tickets]);
+      this.broadcast({ type: 'tickets:update', payload: this.tickets });
+      this.broadcast({ type: 'complaint:logged', payload: complaint });
+
+      const targetChatId =
+        zoneRule?.telegramChatId?.trim() || this.config.telegramChatId;
+      if (
+        this.config.telegramEnabled &&
+        this.config.telegramBotToken &&
+        targetChatId
+      ) {
+        void sendTelegramComplaintAlert({
+          botToken: this.config.telegramBotToken,
+          chatId: targetChatId,
+          complaint,
+          channelMode: `${channel}-bot`,
+        })
+          .then(() => {
+            complaint.telegramSent = true;
+            this.tickets = saveTickets(this.tenantUid, this.tickets);
+            this.broadcast({ type: 'tickets:update', payload: this.tickets });
+          })
+          .catch(() => {});
+      }
+    }
   }
 
   private async handleIncomingWhatsAppMessage(
@@ -3363,10 +3557,11 @@ export class VoiceAgentManager {
         Boolean(this.config.messaging?.whatsappWebhookUrl?.trim()))
     ) {
       const biz = this.config.trainerProfile.businessName?.trim() || 'ISP Support';
+      const receiptCode = `RCP-${updatedPayment.id.toUpperCase().slice(0, 10)}`;
       const waText =
         updatedPayment.status === 'reconnected'
-          ? `ধন্যবাদ${updatedPayment.customerName ? ` ${updatedPayment.customerName}` : ''}! আপনার ${updatedPayment.provider.toUpperCase()} পেমেন্ট (TrxID: ${updatedPayment.trxId}${updatedPayment.amount ? `, ৳${updatedPayment.amount}` : ''}) ভেরিফাই হয়েছে এবং আপনার সংযোগ (${updatedPayment.username}) চালু করা হয়েছে। — ${biz}`
-          : `ধন্যবাদ${updatedPayment.customerName ? ` ${updatedPayment.customerName}` : ''}! আপনার ${updatedPayment.provider.toUpperCase()} পেমেন্ট (TrxID: ${updatedPayment.trxId}${updatedPayment.amount ? `, ৳${updatedPayment.amount}` : ''}) সফলভাবে ভেরিফাই হয়েছে। — ${biz}`;
+          ? `ধন্যবাদ${updatedPayment.customerName ? ` ${updatedPayment.customerName}` : ''}! আপনার ${updatedPayment.provider.toUpperCase()} পেমেন্ট (TrxID: ${updatedPayment.trxId}${updatedPayment.amount ? `, ৳${updatedPayment.amount}` : ''}) ভেরিফাই হয়েছে এবং আপনার সংযোগ (${updatedPayment.username}) চালু করা হয়েছে। রিসিট নং: ${receiptCode} — ${biz}`
+          : `ধন্যবাদ${updatedPayment.customerName ? ` ${updatedPayment.customerName}` : ''}! আপনার ${updatedPayment.provider.toUpperCase()} পেমেন্ট (TrxID: ${updatedPayment.trxId}${updatedPayment.amount ? `, ৳${updatedPayment.amount}` : ''}) সফলভাবে ভেরিফাই হয়েছে। রিসিট নং: ${receiptCode} — ${biz}`;
       void this.sendCustomerMessage({
         channel: 'whatsapp',
         phoneNumber: updatedPayment.customerPhone,
@@ -3420,6 +3615,7 @@ export class VoiceAgentManager {
   async runPopOutageDetector(triggeredBySync = false): Promise<{
     scannedZones: number;
     alertsTriggered: number;
+    proactiveCareCount: number;
     alerts: Array<{
       zone: string;
       offlineCount: number;
@@ -3429,8 +3625,8 @@ export class VoiceAgentManager {
     }>;
   }> {
     const cfg = this.config.outageDetector;
-    if (triggeredBySync && cfg?.enabled === false) {
-      return { scannedZones: 0, alertsTriggered: 0, alerts: [] };
+    if (triggeredBySync && cfg?.enabled === false && cfg?.proactiveLowSignalEnabled === false) {
+      return { scannedZones: 0, alertsTriggered: 0, proactiveCareCount: 0, alerts: [] };
     }
     const minCount = cfg?.minOfflineCount ?? 4;
     const minPct = cfg?.minOfflinePercent ?? 45;
@@ -3470,69 +3666,1055 @@ export class VoiceAgentManager {
       losCount: number;
     }> = [];
     const nowMs = Date.now();
+    const alertedZones = new Set<string>();
 
-    for (const [zone, stats] of byZone.entries()) {
-      if (stats.total === 0) continue;
-      const pct = Math.round((stats.offline / stats.total) * 100);
-      if (stats.offline < minCount || pct < minPct) continue;
+    if (cfg?.enabled !== false) {
+      for (const [zone, stats] of byZone.entries()) {
+        if (stats.total === 0) continue;
+        const pct = Math.round((stats.offline / stats.total) * 100);
+        if (stats.offline < minCount || pct < minPct) continue;
+        alertedZones.add(zone.toLowerCase());
 
-      const zoneKey = zone.toLowerCase();
-      const lastSent = this.lastPopAlertByZone.get(zoneKey) || 0;
-      if (triggeredBySync && nowMs - lastSent < cooldownMs) {
-        continue;
-      }
-      this.lastPopAlertByZone.set(zoneKey, nowMs);
-
-      alerts.push({
-        zone,
-        offlineCount: stats.offline,
-        totalCount: stats.total,
-        offlinePercent: pct,
-        losCount: stats.los,
-      });
-
-      this.log(
-        'SYSTEM',
-        'warn',
-        `POP/OLT Outage Detected in ${zone}: ${stats.offline}/${stats.total} offline (${pct}%)`
-      );
-
-      if (cfg?.autoEnableOutageNotice) {
-        this.updateOutageNotice({
-          enabled: true,
-          area: zone,
-          message: `${zone} এলাকায় মেইন ফাইবার লাইন বা POP-এ সাময়িক সমস্যা দেখা দিয়েছে। আমাদের টেকনিক্যাল টিম দ্রুত সমাধানের কাজ করছে।`,
-          eta: this.config.outageNotice?.eta || '১–২ ঘণ্টার মধ্যে সমাধান হতে পারে',
-        });
-        if (cfg.autoBroadcastWhatsApp) {
-          void this.broadcastOutageWhatsApp().catch(() => {});
+        const zoneKey = zone.toLowerCase();
+        const lastSent = this.lastPopAlertByZone.get(zoneKey) || 0;
+        if (triggeredBySync && nowMs - lastSent < cooldownMs) {
+          continue;
         }
-      }
+        this.lastPopAlertByZone.set(zoneKey, nowMs);
 
-      if (
-        this.config.telegramEnabled &&
-        this.config.telegramBotToken &&
-        this.config.telegramChatId
-      ) {
-        void sendTelegramPopOutageAlert({
-          botToken: this.config.telegramBotToken,
-          chatId: this.config.telegramChatId,
+        alerts.push({
           zone,
           offlineCount: stats.offline,
           totalCount: stats.total,
           offlinePercent: pct,
           losCount: stats.los,
-          autoOutageEnabled: Boolean(cfg?.autoEnableOutageNotice),
-          sampleUsernames: stats.sampleUsers,
-        }).catch(() => {});
+        });
+
+        this.log(
+          'SYSTEM',
+          'warn',
+          `POP/OLT Outage Detected in ${zone}: ${stats.offline}/${stats.total} offline (${pct}%)`
+        );
+
+        if (cfg?.autoEnableOutageNotice) {
+          this.updateOutageNotice({
+            enabled: true,
+            area: zone,
+            message: `${zone} এলাকায় মেইন ফাইবার লাইন বা POP-এ সাময়িক সমস্যা দেখা দিয়েছে। আমাদের টেকনিক্যাল টিম দ্রুত সমাধানের কাজ করছে।`,
+            eta: this.config.outageNotice?.eta || '১–২ ঘণ্টার মধ্যে সমাধান হতে পারে',
+          });
+          if (cfg.autoBroadcastWhatsApp) {
+            void this.broadcastOutageWhatsApp().catch(() => {});
+          }
+        }
+
+        if (
+          this.config.telegramEnabled &&
+          this.config.telegramBotToken &&
+          this.config.telegramChatId
+        ) {
+          void sendTelegramPopOutageAlert({
+            botToken: this.config.telegramBotToken,
+            chatId: this.config.telegramChatId,
+            zone,
+            offlineCount: stats.offline,
+            totalCount: stats.total,
+            offlinePercent: pct,
+            losCount: stats.los,
+            autoOutageEnabled: Boolean(cfg?.autoEnableOutageNotice),
+            sampleUsernames: stats.sampleUsers,
+          }).catch(() => {});
+        }
+      }
+    }
+
+    // Proactive Low-Signal & Individual Red-Light (LOS) Care
+    let proactiveCareCount = 0;
+    if (cfg?.proactiveLowSignalEnabled !== false) {
+      const dbmThresh =
+        typeof cfg?.lowSignalThresholdDbm === 'number'
+          ? cfg.lowSignalThresholdDbm
+          : -27;
+      const dedupeWindowMs = 24 * 60 * 60_000;
+      const newTickets: ComplaintRecord[] = [];
+      const biz =
+        this.config.trainerProfile?.businessName?.trim() || 'ISP Support';
+
+      for (const c of this.smartIspCustomers) {
+        if (c.status === 'disabled' || c.status === 'expired') continue;
+        const zoneLower = (c.zone || 'General').trim().toLowerCase();
+        if (alertedZones.has(zoneLower)) continue; // Avoid flooding tickets during mass POP cut
+
+        const powerMatch = String(c.onuPower || '').match(/-?\d+(?:\.\d+)?/);
+        const parsedDbm = powerMatch ? Number(powerMatch[0]) : null;
+        const isWeakSignal =
+          parsedDbm !== null &&
+          Number.isFinite(parsedDbm) &&
+          parsedDbm < -5 &&
+          parsedDbm <= dbmThresh;
+        const isSingleLos = c.onuStatus === 'los';
+
+        if (!isWeakSignal && !isSingleLos) continue;
+
+        const custKey = (
+          c.username ||
+          normalizePhoneKey(c.phoneNumber) ||
+          c.id
+        )
+          .toLowerCase()
+          .trim();
+        if (!custKey) continue;
+
+        const lastCare = this.lastProactiveCareAtByKey.get(custKey) || 0;
+        if (nowMs - lastCare < dedupeWindowMs) continue;
+
+        // Also check recent open/proactive ticket within 24h
+        const hasRecentOpen = this.tickets.some(
+          (t) =>
+            t.category === 'proactive_care' &&
+            t.status !== 'resolved' &&
+            (Date.now() - Date.parse(t.createdAt) < dedupeWindowMs) &&
+            ((c.username && t.summary.includes(c.username)) ||
+              (c.phoneNumber &&
+                normalizePhoneKey(t.phoneNumber || '') ===
+                  normalizePhoneKey(c.phoneNumber)))
+        );
+        if (hasRecentOpen) continue;
+
+        this.lastProactiveCareAtByKey.set(custKey, nowMs);
+        proactiveCareCount++;
+
+        const zoneRule = this.resolveZoneRoute(c.zone || '', c.zone);
+        const signalDetail = isSingleLos
+          ? `ONU Red Light (LOS)${parsedDbm !== null ? ` · RX: ${parsedDbm} dBm` : ''}`
+          : `Weak Optical Signal (${parsedDbm} dBm <= ${dbmThresh} dBm)`;
+
+        const ticket: ComplaintRecord = {
+          id: crypto.randomBytes(5).toString('hex'),
+          callId: 'proactive_care',
+          callerNumber: c.phoneNumber || c.username || 'Auto-Care',
+          customerName: c.name || c.username,
+          phoneNumber: c.phoneNumber || undefined,
+          address: c.zone || undefined,
+          category: 'proactive_care',
+          severity: isSingleLos ? 'high' : 'medium',
+          summary: `[Proactive Care] ${c.name || ''} (${c.username || '-'}): ${signalDetail}`,
+          status: 'open',
+          ...(zoneRule?.technicianName
+            ? { assignedTechnician: zoneRule.technicianName }
+            : {}),
+          ...(zoneRule?.phoneNumber
+            ? { assignedTechnicianPhone: zoneRule.phoneNumber }
+            : {}),
+          telegramSent: false,
+          createdAt: new Date().toISOString(),
+        };
+        newTickets.push(ticket);
+
+        const targetChatId =
+          zoneRule?.telegramChatId?.trim() || this.config.telegramChatId;
+        if (
+          this.config.telegramEnabled &&
+          this.config.telegramBotToken &&
+          targetChatId &&
+          newTickets.length <= 5
+        ) {
+          void sendTelegramComplaintAlert({
+            botToken: this.config.telegramBotToken,
+            chatId: targetChatId,
+            complaint: ticket,
+            channelMode: 'proactive_care',
+            sipExtension: this.config.sipUsername,
+          })
+            .then(() => {
+              ticket.telegramSent = true;
+            })
+            .catch(() => {});
+        }
+
+        if (
+          cfg?.autoMessageLowSignal &&
+          c.phoneNumber &&
+          (this.whatsappSession.isConnected() ||
+            Boolean(this.config.messaging?.whatsappWebhookUrl?.trim())) &&
+          newTickets.length <= 8
+        ) {
+          const waNotice = isSingleLos
+            ? `প্রিয় ${c.name || c.username}, আমাদের অটো-মনিটরে আপনার রাউটার/ওএনইউ সংযোগে রেড-লাইট (LOS) সমস্যা দেখা যাচ্ছে। আমাদের টেকনিশিয়ান বিষয়টি দেখছেন। প্রয়োজনে কল করুন। — ${biz}`
+            : `প্রিয় ${c.name || c.username}, আমাদের অটো-মনিটরে আপনার ফাইবার লাইনের সিগন্যাল একটু দুর্বল (${parsedDbm} dBm) দেখাচ্ছে। লাইন স্লো বা ডিসকানেক্ট হলে রিপ্লাই দিন, আমাদের টিম চেক করে দিবে। — ${biz}`;
+          void this.sendCustomerMessage({
+            channel: 'whatsapp',
+            phoneNumber: c.phoneNumber,
+            customerName: c.name,
+            username: c.username,
+            text: waNotice,
+          }).catch(() => {});
+        }
+
+        if (newTickets.length >= 15) break; // Safety cap per scan cycle
+      }
+
+      if (newTickets.length > 0) {
+        this.tickets = saveTickets(this.tenantUid, [
+          ...newTickets,
+          ...this.tickets,
+        ]);
+        this.broadcast({ type: 'tickets:update', payload: this.tickets });
+        this.log(
+          'SYSTEM',
+          'info',
+          `Proactive Optical Care flagged ${newTickets.length} customer(s) with weak signal/LOS.`
+        );
       }
     }
 
     return {
       scannedZones: byZone.size,
       alertsTriggered: alerts.length,
+      proactiveCareCount,
       alerts,
     };
+  }
+
+  getPaymentReceiptPdf(paymentId: string): { filename: string; buffer: Buffer } {
+    const payment = this.payments.find((p) => p.id === paymentId);
+    if (!payment) {
+      throw new Error('Payment record not found.');
+    }
+    const matchedCustomer =
+      searchSmartIspCustomers(
+        payment.username || payment.customerPhone || '',
+        this.smartIspCustomers
+      )[0] || null;
+    const buffer = generatePaymentReceiptPdf({
+      businessName:
+        this.config.trainerProfile?.businessName?.trim() || 'Fiber Internet ISP',
+      payment,
+      customer: matchedCustomer,
+      bkashNumber: this.config.messaging?.bkashMerchantNumber,
+      nagadNumber: this.config.messaging?.nagadNumber,
+    });
+    return {
+      filename: `receipt-${payment.trxId || payment.id}.pdf`.replace(
+        /[^a-zA-Z0-9._\-]/g,
+        '_'
+      ),
+      buffer,
+    };
+  }
+
+  // Targeted Broadcast Campaign (WhatsApp / Messenger / SMS with Anti-Ban Delay)
+  getBroadcastState(): BroadcastState {
+    return this.broadcastState;
+  }
+
+  stopBroadcastCampaign(): BroadcastState {
+    if (this.broadcastState.status === 'running') {
+      this.broadcastStopRequested = true;
+      this.broadcastState = {
+        ...this.broadcastState,
+        status: 'stopped',
+        finishedAt: new Date().toISOString(),
+      };
+      this.broadcast({ type: 'broadcast:update', payload: this.broadcastState });
+      this.log('SYSTEM', 'warn', 'Targeted broadcast stopped by operator.');
+    }
+    return this.broadcastState;
+  }
+
+  async startBroadcastCampaign(params: {
+    channel: BroadcastChannel;
+    audience: BroadcastAudience;
+    zone?: string;
+    template: string;
+    delaySec?: number;
+  }): Promise<BroadcastState> {
+    if (this.broadcastState.status === 'running') {
+      throw new Error('A broadcast campaign is already running.');
+    }
+    const cleanTemplate = String(params.template || '').trim();
+    if (!cleanTemplate) {
+      throw new Error('Broadcast message template cannot be empty.');
+    }
+    const channel: BroadcastChannel =
+      params.channel === 'messenger' || params.channel === 'sms'
+        ? params.channel
+        : 'whatsapp';
+    const audience: BroadcastAudience =
+      params.audience === 'all' ||
+      params.audience === 'active' ||
+      params.audience === 'expired' ||
+      params.audience === 'expiring_soon' ||
+      params.audience === 'zone'
+        ? params.audience
+        : 'expiring_soon';
+    const zoneFilter = String(params.zone || '').trim();
+    const delaySec = Math.max(
+      3,
+      Math.min(30, Math.round(Number(params.delaySec) || 6))
+    );
+
+    if (
+      channel === 'whatsapp' &&
+      !this.whatsappSession.isConnected() &&
+      !this.config.messaging?.whatsappWebhookUrl?.trim()
+    ) {
+      throw new Error(
+        'Connect WhatsApp QR or configure a WhatsApp Webhook first.'
+      );
+    }
+    if (
+      channel === 'messenger' &&
+      !this.config.messaging?.messengerPageAccessToken?.trim()
+    ) {
+      throw new Error(
+        'Configure Facebook Messenger Page Access Token in Configuration first.'
+      );
+    }
+    if (channel === 'sms' && !this.config.messaging?.smsGatewayUrl?.trim()) {
+      throw new Error('Configure SMS Gateway URL in Configuration first.');
+    }
+
+    const biz =
+      this.config.trainerProfile?.businessName?.trim() || 'ISP Support';
+    const bkash = this.config.messaging?.bkashMerchantNumber?.trim() || '-';
+    const nagad = this.config.messaging?.nagadNumber?.trim() || '-';
+
+    const renderMsg = (vars: {
+      name: string;
+      username: string;
+      due: string;
+      expiredDate: string;
+      zone: string;
+    }) =>
+      cleanTemplate
+        .replace(/\{name\}/gi, vars.name || 'Customer')
+        .replace(/\{username\}/gi, vars.username || '-')
+        .replace(/\{due\}/gi, vars.due || '0 BDT')
+        .replace(/\{expiredDate\}/gi, vars.expiredDate || '-')
+        .replace(/\{zone\}/gi, vars.zone || '-')
+        .replace(/\{bkash\}/gi, bkash)
+        .replace(/\{nagad\}/gi, nagad)
+        .replace(/\{business\}/gi, biz);
+
+    type TargetItem = {
+      key: string;
+      psid?: string;
+      phoneNumber?: string;
+      name: string;
+      username?: string;
+      text: string;
+    };
+    const targets: TargetItem[] = [];
+    const seenKeys = new Set<string>();
+
+    if (channel === 'messenger') {
+      const fbThreads = this.whatsappInbox.filter(
+        (t) => t.channel === 'messenger' && (t.externalId || t.threadId.startsWith('fb_'))
+      );
+      for (const th of fbThreads) {
+        const psid = th.externalId || th.threadId.replace(/^fb_/, '').trim();
+        if (!psid || seenKeys.has(psid)) continue;
+        const cust = searchSmartIspCustomers(
+          th.username || th.phoneNumber || th.customerName,
+          this.smartIspCustomers
+        )[0];
+        if (audience === 'zone' && zoneFilter) {
+          if (
+            !cust?.zone ||
+            !cust.zone.toLowerCase().includes(zoneFilter.toLowerCase())
+          ) {
+            continue;
+          }
+        } else if (audience === 'active' && cust && cust.status !== 'active') {
+          continue;
+        } else if (audience === 'expired' && (!cust || cust.status !== 'expired')) {
+          continue;
+        } else if (audience === 'expiring_soon') {
+          if (
+            !cust ||
+            typeof cust.remainingDays !== 'number' ||
+            cust.remainingDays > 5
+          ) {
+            continue;
+          }
+        }
+        seenKeys.add(psid);
+        targets.push({
+          key: psid,
+          psid,
+          name: th.customerName || cust?.name || 'Subscriber',
+          username: th.username || cust?.username,
+          text: renderMsg({
+            name: th.customerName || cust?.name || 'Subscriber',
+            username: th.username || cust?.username || '-',
+            due: cust?.dueAmount || cust?.billAmount || '0 BDT',
+            expiredDate: cust?.expiredDate || '-',
+            zone: cust?.zone || '-',
+          }),
+        });
+      }
+    } else {
+      const sourceList: Array<{
+        name: string;
+        username: string;
+        phoneNumber: string;
+        status: string;
+        remainingDays?: number | null;
+        due: string;
+        expiredDate: string;
+        zone: string;
+      }> =
+        this.smartIspCustomers.length > 0
+          ? this.smartIspCustomers.map((c) => ({
+              name: c.name,
+              username: c.username,
+              phoneNumber: c.phoneNumber,
+              status: c.status,
+              remainingDays: c.remainingDays,
+              due: c.dueAmount || c.billAmount || '0 BDT',
+              expiredDate: c.expiredDate,
+              zone: c.zone || '',
+            }))
+          : this.campaign.contacts.map((c) => ({
+              name: c.name,
+              username: c.username,
+              phoneNumber: c.phoneNumber,
+              status: c.outcomeTag === 'already_paid' ? 'active' : 'expired',
+              remainingDays: c.remainingDays ?? null,
+              due: c.billAmount || '0 BDT',
+              expiredDate: c.expiredDate,
+              zone: '',
+            }));
+
+      for (const item of sourceList) {
+        if (!item.phoneNumber) continue;
+        if (isPhoneInDndList(item.phoneNumber, this.config.dndNumbers)) continue;
+        const phoneKey = normalizePhoneKey(item.phoneNumber);
+        if (phoneKey.length < 8 || seenKeys.has(phoneKey)) continue;
+
+        if (audience === 'active' && item.status !== 'active') continue;
+        if (audience === 'expired' && item.status !== 'expired') continue;
+        if (audience === 'expiring_soon') {
+          const days = resolveEffectiveRemainingDays(
+            item.remainingDays,
+            item.expiredDate
+          );
+          if (days === null || days > 5 || days < -3) continue;
+        }
+        if (audience === 'zone' && zoneFilter) {
+          if (!item.zone.toLowerCase().includes(zoneFilter.toLowerCase())) {
+            continue;
+          }
+        }
+
+        seenKeys.add(phoneKey);
+        targets.push({
+          key: phoneKey,
+          phoneNumber: item.phoneNumber,
+          name: item.name,
+          username: item.username,
+          text: renderMsg({
+            name: item.name,
+            username: item.username,
+            due: item.due,
+            expiredDate: item.expiredDate,
+            zone: item.zone,
+          }),
+        });
+      }
+    }
+
+    if (targets.length === 0) {
+      throw new Error(
+        'No matching customers/threads found for the selected audience & channel.'
+      );
+    }
+
+    this.broadcastStopRequested = false;
+    this.broadcastState = {
+      status: 'running',
+      channel,
+      audience,
+      zone: zoneFilter,
+      template: cleanTemplate,
+      delaySec,
+      total: targets.length,
+      sent: 0,
+      failed: 0,
+      lastError: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+    this.broadcast({ type: 'broadcast:update', payload: this.broadcastState });
+    this.log(
+      'SYSTEM',
+      'info',
+      `Started ${channel.toUpperCase()} broadcast to ${targets.length} recipient(s) (${delaySec}s delay)`
+    );
+
+    void (async () => {
+      for (let i = 0; i < targets.length; i++) {
+        if (this.broadcastStopRequested) break;
+        const target = targets[i];
+        try {
+          if (channel === 'messenger' && target.psid) {
+            const pageToken =
+              this.config.messaging?.messengerPageAccessToken?.trim() || '';
+            await sendMessengerTextMessage(pageToken, target.psid, target.text);
+          } else if (target.phoneNumber) {
+            await this.sendCustomerMessage({
+              channel: channel === 'sms' ? 'sms' : 'whatsapp',
+              phoneNumber: target.phoneNumber,
+              customerName: target.name,
+              username: target.username,
+              text: target.text,
+            });
+          }
+          this.broadcastState = {
+            ...this.broadcastState,
+            sent: this.broadcastState.sent + 1,
+            lastTarget: target.name || target.phoneNumber || target.psid,
+          };
+        } catch (err) {
+          this.broadcastState = {
+            ...this.broadcastState,
+            failed: this.broadcastState.failed + 1,
+            lastTarget: target.name || target.phoneNumber || target.psid,
+            lastError: err instanceof Error ? err.message : String(err),
+          };
+        }
+        this.broadcast({
+          type: 'broadcast:update',
+          payload: this.broadcastState,
+        });
+
+        if (i < targets.length - 1 && !this.broadcastStopRequested) {
+          // Anti-ban random jitter (+/- 25% around configured delaySec)
+          const jitterFactor = 0.75 + Math.random() * 0.5;
+          const waitMs = Math.max(3000, Math.round(delaySec * 1000 * jitterFactor));
+          await new Promise((r) => setTimeout(r, waitMs));
+        }
+      }
+
+      if (this.broadcastState.status === 'running') {
+        this.broadcastState = {
+          ...this.broadcastState,
+          status: this.broadcastStopRequested ? 'stopped' : 'completed',
+          finishedAt: new Date().toISOString(),
+        };
+        this.broadcast({
+          type: 'broadcast:update',
+          payload: this.broadcastState,
+        });
+        this.log(
+          'SYSTEM',
+          'info',
+          `Broadcast finished: ${this.broadcastState.sent} sent, ${this.broadcastState.failed} failed.`
+        );
+      }
+    })();
+
+    return this.broadcastState;
+  }
+
+  // Customer Self-Service Portal (/portal/:uid)
+  private signPortalToken(customerKey: string): string {
+    const exp = Date.now() + 2 * 60 * 60_000;
+    const payloadB64 = Buffer.from(
+      JSON.stringify({ uid: this.tenantUid, key: customerKey, exp }),
+      'utf8'
+    ).toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', this.getWebChatSigningKey())
+      .update(`portal:${payloadB64}`)
+      .digest('base64url');
+    return `${payloadB64}.${sig}`;
+  }
+
+  verifyPortalToken(token: string): string {
+    const clean = String(token || '').trim();
+    const parts = clean.split('.');
+    if (parts.length !== 2) {
+      throw new Error('Invalid customer portal session token.');
+    }
+    const [payloadB64, providedSig] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', this.getWebChatSigningKey())
+      .update(`portal:${payloadB64}`)
+      .digest('base64url');
+    const a = Buffer.from(providedSig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      throw new Error('Invalid or tampered customer portal session.');
+    }
+    const parsed = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8')
+    ) as { uid?: string; key?: string; exp?: number };
+    if (
+      parsed.uid !== this.tenantUid ||
+      !parsed.key ||
+      !parsed.exp ||
+      parsed.exp < Date.now()
+    ) {
+      throw new Error('Portal session expired. Please verify your phone or username again.');
+    }
+    return parsed.key;
+  }
+
+  private findExactPortalCustomer(
+    query: string
+  ): { customerKey: string; summary: PublicPortalDashboardData['customer'] } | null {
+    const raw = String(query || '').trim();
+    if (!raw || raw.length < 3) return null;
+    const qLower = raw.toLowerCase();
+    const qPhoneKey = normalizePhoneKey(raw);
+
+    const exactSmart = this.smartIspCustomers.find((c) => {
+      const userMatch =
+        c.username &&
+        c.username !== '-' &&
+        c.username.trim().toLowerCase() === qLower;
+      const phoneMatch =
+        qPhoneKey.length >= 10 &&
+        normalizePhoneKey(c.phoneNumber) === qPhoneKey;
+      return Boolean(userMatch || phoneMatch);
+    });
+
+    if (exactSmart) {
+      const key =
+        exactSmart.username && exactSmart.username !== '-'
+          ? `u:${exactSmart.username.trim().toLowerCase()}`
+          : `p:${normalizePhoneKey(exactSmart.phoneNumber)}`;
+      return {
+        customerKey: key,
+        summary: {
+          name: exactSmart.name,
+          username: exactSmart.username,
+          phoneNumber: exactSmart.phoneNumber,
+          packageName: exactSmart.packageName,
+          billAmount: exactSmart.billAmount,
+          dueAmount: exactSmart.dueAmount,
+          expiredDate: exactSmart.expiredDate,
+          remainingDays: exactSmart.remainingDays,
+          status: exactSmart.status,
+          onlineStatus: exactSmart.onlineStatus,
+          onuStatus: exactSmart.onuStatus,
+          onuPower: exactSmart.onuPower,
+          uptime: exactSmart.uptime,
+          zone: exactSmart.zone,
+        },
+      };
+    }
+
+    const exactCamp = this.campaign.contacts.find((c) => {
+      const userMatch =
+        c.username &&
+        c.username !== '-' &&
+        c.username.trim().toLowerCase() === qLower;
+      const phoneMatch =
+        qPhoneKey.length >= 10 &&
+        normalizePhoneKey(c.phoneNumber) === qPhoneKey;
+      return Boolean(userMatch || phoneMatch);
+    });
+
+    if (exactCamp) {
+      const key =
+        exactCamp.username && exactCamp.username !== '-'
+          ? `u:${exactCamp.username.trim().toLowerCase()}`
+          : `p:${normalizePhoneKey(exactCamp.phoneNumber)}`;
+      return {
+        customerKey: key,
+        summary: {
+          name: exactCamp.name,
+          username: exactCamp.username,
+          phoneNumber: exactCamp.phoneNumber,
+          billAmount: exactCamp.billAmount,
+          expiredDate: exactCamp.expiredDate,
+          remainingDays: exactCamp.remainingDays,
+          status: exactCamp.outcomeTag === 'already_paid' ? 'active' : 'expired',
+        },
+      };
+    }
+
+    return null;
+  }
+
+  private resolvePortalCustomerByKey(
+    customerKey: string
+  ): PublicPortalDashboardData['customer'] | null {
+    if (customerKey.startsWith('u:')) {
+      const u = customerKey.slice(2);
+      return this.findExactPortalCustomer(u)?.summary || null;
+    }
+    if (customerKey.startsWith('p:')) {
+      const p = customerKey.slice(2);
+      return this.findExactPortalCustomer(p)?.summary || null;
+    }
+    return null;
+  }
+
+  private isPaymentForPortalCustomer(
+    p: PaymentTransactionRecord,
+    cust: PublicPortalDashboardData['customer']
+  ): boolean {
+    const custUser = (cust.username || '').trim().toLowerCase();
+    const custPhoneKey = normalizePhoneKey(cust.phoneNumber || '');
+    if (
+      custUser &&
+      custUser !== '-' &&
+      p.username?.trim().toLowerCase() === custUser
+    ) {
+      return true;
+    }
+    if (
+      custPhoneKey.length >= 8 &&
+      normalizePhoneKey(p.customerPhone || '') === custPhoneKey
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private isTicketForPortalCustomer(
+    t: ComplaintRecord,
+    cust: PublicPortalDashboardData['customer']
+  ): boolean {
+    const custUser = (cust.username || '').trim().toLowerCase();
+    const custPhoneKey = normalizePhoneKey(cust.phoneNumber || '');
+    if (
+      custPhoneKey.length >= 8 &&
+      (normalizePhoneKey(t.phoneNumber || '') === custPhoneKey ||
+        normalizePhoneKey(t.callerNumber || '') === custPhoneKey)
+    ) {
+      return true;
+    }
+    if (
+      custUser &&
+      custUser !== '-' &&
+      t.summary.toLowerCase().includes(custUser)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  lookupCustomerPortal(query: string): PublicPortalDashboardData {
+    const found = this.findExactPortalCustomer(query);
+    if (!found) {
+      throw new Error(
+        'No subscriber found with that exact PPPoE username or 11-digit mobile number.'
+      );
+    }
+    const token = this.signPortalToken(found.customerKey);
+    return this.buildPortalDashboard(found.summary, token);
+  }
+
+  getPortalDashboardData(token: string): PublicPortalDashboardData {
+    const key = this.verifyPortalToken(token);
+    const customer = this.resolvePortalCustomerByKey(key);
+    if (!customer) {
+      throw new Error('Subscriber account could not be found.');
+    }
+    return this.buildPortalDashboard(customer, token);
+  }
+
+  private buildPortalDashboard(
+    customer: PublicPortalDashboardData['customer'],
+    portalToken: string
+  ): PublicPortalDashboardData {
+    return {
+      uid: this.tenantUid,
+      businessName:
+        this.config.trainerProfile?.businessName?.trim() || 'Fiber Internet ISP',
+      portalToken,
+      ...(this.config.messaging?.bkashMerchantNumber
+        ? { bkashMerchantNumber: this.config.messaging.bkashMerchantNumber }
+        : {}),
+      ...(this.config.messaging?.nagadNumber
+        ? { nagadNumber: this.config.messaging.nagadNumber }
+        : {}),
+      ...(this.config.outageNotice?.enabled
+        ? { outageNotice: this.config.outageNotice }
+        : {}),
+      ispPackages: (this.config.ispPackages || []).filter((p) => p.active),
+      coverageAreas: this.config.coverageAreas || [],
+      customer,
+      payments: this.payments
+        .filter((p) => this.isPaymentForPortalCustomer(p, customer))
+        .slice(0, 25),
+      tickets: this.tickets
+        .filter((t) => this.isTicketForPortalCustomer(t, customer))
+        .slice(0, 20),
+    };
+  }
+
+  async submitPortalPayment(
+    token: string,
+    params: { trxId: string; provider?: string; amount?: number }
+  ) {
+    const key = this.verifyPortalToken(token);
+    const customer = this.resolvePortalCustomerByKey(key);
+    if (!customer) throw new Error('Subscriber account not found.');
+    const result = await this.submitCustomerPayment({
+      trxId: params.trxId,
+      provider: params.provider,
+      amount: params.amount,
+      customerName: customer.name,
+      username: customer.username !== '-' ? customer.username : undefined,
+      customerPhone: customer.phoneNumber,
+      source: 'manual',
+    });
+    return {
+      ...result,
+      portal: this.buildPortalDashboard(customer, token),
+    };
+  }
+
+  async createPortalTicket(
+    token: string,
+    params: { category: string; summary: string }
+  ): Promise<{ ticket: ComplaintRecord; portal: PublicPortalDashboardData }> {
+    const key = this.verifyPortalToken(token);
+    const customer = this.resolvePortalCustomerByKey(key);
+    if (!customer) throw new Error('Subscriber account not found.');
+
+    const cleanSummary = String(params.summary || '').trim().slice(0, 500);
+    if (!cleanSummary) {
+      throw new Error('Please describe your request or issue.');
+    }
+    const cleanCategory = String(params.category || 'support').trim().slice(0, 40);
+    const zoneRule = this.resolveZoneRoute(customer.zone || '', customer.zone);
+
+    const ticket: ComplaintRecord = {
+      id: crypto.randomBytes(5).toString('hex'),
+      callId: 'customer_portal',
+      callerNumber: customer.phoneNumber || customer.username || 'Portal',
+      customerName: customer.name,
+      phoneNumber: customer.phoneNumber,
+      address: customer.zone || '',
+      category: cleanCategory,
+      severity: cleanCategory === 'package_change' ? 'low' : 'medium',
+      summary: `[Portal · ${customer.username || '-'}] ${cleanSummary}`,
+      status: 'open',
+      ...(zoneRule?.technicianName
+        ? { assignedTechnician: zoneRule.technicianName }
+        : {}),
+      ...(zoneRule?.phoneNumber
+        ? { assignedTechnicianPhone: zoneRule.phoneNumber }
+        : {}),
+      telegramSent: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    this.tickets = saveTickets(this.tenantUid, [ticket, ...this.tickets]);
+    this.broadcast({ type: 'tickets:update', payload: this.tickets });
+    this.broadcast({ type: 'complaint:logged', payload: ticket });
+
+    const targetChatId =
+      zoneRule?.telegramChatId?.trim() || this.config.telegramChatId;
+    if (
+      this.config.telegramEnabled &&
+      this.config.telegramBotToken &&
+      targetChatId
+    ) {
+      void sendTelegramComplaintAlert({
+        botToken: this.config.telegramBotToken,
+        chatId: targetChatId,
+        complaint: ticket,
+        channelMode: 'customer_portal',
+        sipExtension: this.config.sipUsername,
+      })
+        .then(() => {
+          ticket.telegramSent = true;
+          this.tickets = saveTickets(this.tenantUid, this.tickets);
+          this.broadcast({ type: 'tickets:update', payload: this.tickets });
+        })
+        .catch(() => {});
+    }
+
+    return {
+      ticket,
+      portal: this.buildPortalDashboard(customer, token),
+    };
+  }
+
+  getPortalPaymentReceiptPdf(
+    token: string,
+    paymentId: string
+  ): { filename: string; buffer: Buffer } {
+    const key = this.verifyPortalToken(token);
+    const customer = this.resolvePortalCustomerByKey(key);
+    if (!customer) throw new Error('Subscriber account not found.');
+    const payment = this.payments.find(
+      (p) => p.id === paymentId && this.isPaymentForPortalCustomer(p, customer)
+    );
+    if (!payment) {
+      throw new Error('Payment receipt not found for this account.');
+    }
+    return this.getPaymentReceiptPdf(payment.id);
+  }
+
+  // Field Technician Mobile Job View (/tech/:uid?token=...)
+  private signTechZoneToken(ruleId: string): string {
+    const sig = crypto
+      .createHmac('sha256', this.getWebChatSigningKey())
+      .update(`tech-zone-v1:${this.tenantUid}:${ruleId}`)
+      .digest('base64url');
+    return `${ruleId}.${sig}`;
+  }
+
+  getZoneTechLinks(): Array<{
+    ruleId: string;
+    zone: string;
+    technicianName: string;
+    token: string;
+    relativeUrl: string;
+  }> {
+    const rules = this.config.zoneRoutes || [];
+    const items = rules.map((r) => {
+      const token = this.signTechZoneToken(r.id);
+      return {
+        ruleId: r.id,
+        zone: r.zone || 'General',
+        technicianName: r.technicianName || 'Field Technician',
+        token,
+        relativeUrl: `/tech/${encodeURIComponent(this.tenantUid)}?token=${encodeURIComponent(token)}`,
+      };
+    });
+    const allToken = this.signTechZoneToken('__ALL__');
+    items.unshift({
+      ruleId: '__ALL__',
+      zone: 'All Zones (Supervisor)',
+      technicianName: 'All Field Technicians',
+      token: allToken,
+      relativeUrl: `/tech/${encodeURIComponent(this.tenantUid)}?token=${encodeURIComponent(allToken)}`,
+    });
+    return items;
+  }
+
+  verifyTechToken(token: string): {
+    ruleId: string;
+    zone: string;
+    technicianName: string;
+    isAllZones: boolean;
+  } {
+    const clean = String(token || '').trim();
+    const dotIdx = clean.indexOf('.');
+    if (dotIdx <= 0) {
+      throw new Error('Invalid technician access link.');
+    }
+    const ruleId = clean.slice(0, dotIdx);
+    const providedSig = clean.slice(dotIdx + 1);
+    const expectedSig = crypto
+      .createHmac('sha256', this.getWebChatSigningKey())
+      .update(`tech-zone-v1:${this.tenantUid}:${ruleId}`)
+      .digest('base64url');
+
+    const a = Buffer.from(providedSig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      throw new Error('Unauthorized or expired technician link.');
+    }
+
+    if (ruleId === '__ALL__') {
+      return {
+        ruleId,
+        zone: 'All Zones',
+        technicianName: 'Lead Technician',
+        isAllZones: true,
+      };
+    }
+
+    const rule = (this.config.zoneRoutes || []).find((r) => r.id === ruleId);
+    if (!rule) {
+      throw new Error('Zone rule no longer exists.');
+    }
+    return {
+      ruleId: rule.id,
+      zone: rule.zone || 'Assigned Zone',
+      technicianName: rule.technicianName || 'Technician',
+      isAllZones: false,
+    };
+  }
+
+  private filterTicketsForTech(
+    scope: ReturnType<VoiceAgentManager['verifyTechToken']>
+  ): ComplaintRecord[] {
+    if (scope.isAllZones) return this.tickets;
+    const zLower = scope.zone.trim().toLowerCase();
+    const tLower = scope.technicianName.trim().toLowerCase();
+    return this.tickets.filter((t) => {
+      const addrLower = (t.address || '').toLowerCase();
+      const techLower = (t.assignedTechnician || '').toLowerCase();
+      if (tLower && techLower === tLower) return true;
+      if (zLower && (addrLower.includes(zLower) || t.summary.toLowerCase().includes(zLower))) {
+        return true;
+      }
+      return false;
+    });
+  }
+
+  getTechPortalJobs(token: string): TechPortalJobData {
+    const scope = this.verifyTechToken(token);
+    return {
+      uid: this.tenantUid,
+      businessName:
+        this.config.trainerProfile?.businessName?.trim() || 'Fiber Internet ISP',
+      zone: scope.zone,
+      technicianName: scope.technicianName,
+      tickets: this.filterTicketsForTech(scope),
+    };
+  }
+
+  updateTechPortalTicket(
+    token: string,
+    ticketId: string,
+    params: {
+      status: TicketStatus;
+      resolutionNote?: string;
+      resolutionPhotoDataUrl?: string;
+    }
+  ): TechPortalJobData {
+    const scope = this.verifyTechToken(token);
+    const allowedTickets = this.filterTicketsForTech(scope);
+    const target = allowedTickets.find((t) => t.id === ticketId);
+    if (!target) {
+      throw new Error('Ticket not found in your assigned zone.');
+    }
+
+    this.updateTicketStatus(ticketId, params.status, {
+      resolutionNote: params.resolutionNote,
+      resolutionPhotoDataUrl: params.resolutionPhotoDataUrl,
+      resolvedBy: scope.technicianName,
+    });
+
+    if (
+      params.status === 'resolved' &&
+      this.config.telegramEnabled &&
+      this.config.telegramBotToken &&
+      this.config.telegramChatId
+    ) {
+      const updated = this.tickets.find((t) => t.id === ticketId);
+      const noteText = updated?.resolutionNote
+        ? `\n📝 Note: ${updated.resolutionNote}`
+        : '';
+      const photoText = updated?.resolutionPhotoDataUrl
+        ? '\n📸 Proof photo attached'
+        : '';
+      void sendTelegramComplaintAlert({
+        botToken: this.config.telegramBotToken,
+        chatId: this.config.telegramChatId,
+        complaint: {
+          ...(updated || target),
+          summary: `[RESOLVED by ${scope.technicianName}] ${(updated || target).summary}${noteText}${photoText}`,
+        },
+        channelMode: 'tech_mobile_portal',
+        sipExtension: this.config.sipUsername,
+      }).catch(() => {});
+    }
+
+    return this.getTechPortalJobs(token);
   }
 
   getPublicBookingData(): PublicBookingPageData {
@@ -3549,6 +4731,460 @@ export class VoiceAgentManager {
         ? { nagadNumber: this.config.messaging.nagadNumber }
         : {}),
     };
+  }
+
+  getPublicWebChatInfo(): PublicWebChatInfo {
+    const businessName =
+      this.config.trainerProfile?.businessName?.trim() || 'Fiber Internet ISP';
+    return {
+      uid: this.tenantUid,
+      enabled: this.config.messaging?.webchatEnabled !== false,
+      businessName,
+      title:
+        this.config.messaging?.webchatTitle?.trim() ||
+        `${businessName} Support`,
+      welcomeMessage:
+        this.config.messaging?.webchatWelcomeMessage?.trim() ||
+        'আসসালামু আলাইকুম! আমি AI সাপোর্ট অ্যাসিস্ট্যান্ট। ইন্টারনেট লাইন, প্যাকেজ, বিল বা যেকোনো সমস্যায় আমাকে মেসেজ করুন।',
+      coverageAreas: this.config.coverageAreas || [],
+      ispPackages: (this.config.ispPackages || []).filter((p) => p.active),
+    };
+  }
+
+  private getWebChatSigningKey(): Buffer {
+    const secret =
+      this.config.billingWebhookSecret?.trim() || `wc_fallback_${this.tenantUid}`;
+    return crypto
+      .createHmac('sha256', secret)
+      .update(`webchat-session-v1:${this.tenantUid}`)
+      .digest();
+  }
+
+  private signWebChatVisitorId(visitorId: string): string {
+    const sig = crypto
+      .createHmac('sha256', this.getWebChatSigningKey())
+      .update(`${this.tenantUid}:${visitorId}`)
+      .digest('hex');
+    return `${visitorId}.${sig}`;
+  }
+
+  verifyWebChatSessionToken(token: string): string | null {
+    const clean = String(token || '').trim();
+    const parts = clean.split('.');
+    if (parts.length !== 2) return null;
+    const [visitorId, providedSig] = parts;
+    if (!/^v_[a-f0-9]{20}$/.test(visitorId) || !/^[a-f0-9]{64}$/.test(providedSig)) {
+      return null;
+    }
+    const expectedSig = crypto
+      .createHmac('sha256', this.getWebChatSigningKey())
+      .update(`${this.tenantUid}:${visitorId}`)
+      .digest('hex');
+    const providedBuf = Buffer.from(providedSig, 'hex');
+    const expectedBuf = Buffer.from(expectedSig, 'hex');
+    if (providedBuf.length !== expectedBuf.length) return null;
+    return crypto.timingSafeEqual(providedBuf, expectedBuf) ? visitorId : null;
+  }
+
+  createWebChatSession(): {
+    sessionToken: string;
+    threadId: string;
+    info: PublicWebChatInfo;
+    messages: WhatsAppInboxMessage[];
+  } {
+    const info = this.getPublicWebChatInfo();
+    if (!info.enabled) {
+      throw new Error('Live Web Chat is currently disabled by this ISP.');
+    }
+    const visitorId = `v_${crypto.randomBytes(10).toString('hex')}`;
+    return {
+      sessionToken: this.signWebChatVisitorId(visitorId),
+      threadId: `web_${visitorId}`,
+      info,
+      messages: [],
+    };
+  }
+
+  getWebChatMessagesForToken(token: string): {
+    threadId: string;
+    aiPaused: boolean;
+    messages: WhatsAppInboxMessage[];
+  } | null {
+    const visitorId = this.verifyWebChatSessionToken(token);
+    if (!visitorId) return null;
+    const threadId = `web_${visitorId}`;
+    const thread = this.whatsappInbox.find((t) => t.threadId === threadId);
+    return {
+      threadId,
+      aiPaused: Boolean(thread?.aiPaused),
+      messages: thread?.messages || [],
+    };
+  }
+
+  async handleIncomingWebChatMessage(params: {
+    sessionToken: string;
+    text: string;
+    customerName?: string;
+    phoneNumber?: string;
+  }): Promise<{
+    threadId: string;
+    aiPaused: boolean;
+    aiReply: string | null;
+    messages: WhatsAppInboxMessage[];
+  }> {
+    if (this.config.messaging?.webchatEnabled === false) {
+      throw new Error('Live Web Chat is disabled for this account.');
+    }
+    const visitorId = this.verifyWebChatSessionToken(params.sessionToken);
+    if (!visitorId) {
+      throw new Error('Invalid or expired chat session. Please refresh chat.');
+    }
+    const cleanText = String(params.text || '').trim().slice(0, 2000);
+    if (!cleanText) {
+      throw new Error('Message text is required.');
+    }
+
+    const threadId = `web_${visitorId}`;
+    const existingThread = this.whatsappInbox.find((t) => t.threadId === threadId);
+    const cleanPhone =
+      normalizePhoneNumber(String(params.phoneNumber || '').trim()) ||
+      existingThread?.phoneNumber ||
+      '';
+    const rawName = String(params.customerName || '').trim().slice(0, 60);
+
+    const hints = extractQueryHintsFromText(cleanText);
+    const lookupQuery = hints[0] || (cleanPhone.replace(/\D/g, '').length >= 8 ? cleanPhone : '');
+    const customerContext = lookupQuery
+      ? await this.checkCustomerLineStatus(lookupQuery).catch(() => null)
+      : null;
+
+    const displayPhone =
+      cleanPhone ||
+      customerContext?.phoneNumber ||
+      existingThread?.phoneNumber ||
+      'Web Visitor';
+    const displayName =
+      customerContext?.customerName ||
+      (rawName || undefined) ||
+      (existingThread?.customerName && !existingThread.customerName.startsWith('Web Visitor')
+        ? existingThread.customerName
+        : `Web Visitor ${visitorId.slice(2, 6).toUpperCase()}`);
+
+    const thread = this.recordWhatsAppInboxMessage({
+      threadId,
+      channel: 'webchat',
+      externalId: visitorId,
+      customerName: displayName,
+      phoneNumber: displayPhone,
+      username:
+        customerContext?.username && customerContext.username !== '-'
+          ? customerContext.username
+          : existingThread?.username,
+      sender: 'customer',
+      text: cleanText,
+      incrementUnread: true,
+    });
+
+    if (thread.aiPaused) {
+      return {
+        threadId,
+        aiPaused: true,
+        aiReply: null,
+        messages: thread.messages,
+      };
+    }
+
+    let aiReply: string | null = null;
+    try {
+      const plan = await generateWhatsAppAiReply({
+        tenantUid: this.tenantUid,
+        config: this.config,
+        keyPool: this.resolveTenantCredentials().keyPool,
+        senderKey: threadId,
+        senderPhone: displayPhone,
+        pushName: displayName,
+        messageText: cleanText,
+        customerContext,
+      });
+
+      aiReply = plan.replyText;
+      const resolvedName =
+        plan.detectedCustomerName ||
+        customerContext?.customerName ||
+        displayName;
+
+      const logEntry: CustomerMessageLog = {
+        id: `web_bot_${crypto.randomBytes(5).toString('hex')}`,
+        channel: 'webchat',
+        customerName: resolvedName,
+        phoneNumber: displayPhone,
+        ...(customerContext?.username && customerContext.username !== '-'
+          ? { username: customerContext.username }
+          : {}),
+        text: `[Web Chat AI] ${plan.replyText} (Re: "${cleanText.slice(0, 80)}")`,
+        status: 'sent',
+        gatewayUsed: 'webchat',
+        waUrl: '',
+        smsUrl: '',
+        createdAt: new Date().toISOString(),
+        sentAt: new Date().toISOString(),
+      };
+      this.messages = saveCustomerMessages(this.tenantUid, [
+        logEntry,
+        ...this.messages,
+      ]);
+      this.broadcast({ type: 'messages:update', payload: this.messages });
+
+      const updatedThread = this.recordWhatsAppInboxMessage({
+        threadId,
+        channel: 'webchat',
+        externalId: visitorId,
+        customerName: resolvedName,
+        phoneNumber: displayPhone,
+        username:
+          customerContext?.username && customerContext.username !== '-'
+            ? customerContext.username
+            : undefined,
+        sender: 'ai',
+        text: plan.replyText,
+      });
+
+      await this.runChannelAiPostReplyActions({
+        channel: 'webchat',
+        plan,
+        customerContext,
+        resolvedName,
+        displayPhone,
+        rawMessageText: cleanText,
+      });
+
+      return {
+        threadId,
+        aiPaused: false,
+        aiReply,
+        messages: updatedThread.messages,
+      };
+    } catch (err) {
+      this.log(
+        'SYSTEM',
+        'warn',
+        `Web Chat AI reply failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+      return {
+        threadId,
+        aiPaused: false,
+        aiReply: null,
+        messages: this.whatsappInbox.find((t) => t.threadId === threadId)?.messages || thread.messages,
+      };
+    }
+  }
+
+  getMessengerWebhookCredentials(): {
+    enabled: boolean;
+    verifyToken: string;
+    appSecret: string;
+    pageAccessToken: string;
+  } {
+    return {
+      enabled: Boolean(this.config.messaging?.messengerEnabled),
+      verifyToken: this.config.messaging?.messengerVerifyToken?.trim() || '',
+      appSecret: this.config.messaging?.messengerAppSecret?.trim() || '',
+      pageAccessToken:
+        this.config.messaging?.messengerPageAccessToken?.trim() || '',
+    };
+  }
+
+  async handleIncomingMessengerWebhook(payload: unknown): Promise<{
+    processed: number;
+  }> {
+    if (!this.config.messaging?.messengerEnabled) {
+      return { processed: 0 };
+    }
+    if (!payload || typeof payload !== 'object') {
+      return { processed: 0 };
+    }
+    const body = payload as {
+      object?: string;
+      entry?: Array<{
+        id?: string;
+        messaging?: Array<{
+          sender?: { id?: string };
+          recipient?: { id?: string };
+          message?: {
+            mid?: string;
+            is_echo?: boolean;
+            text?: string;
+            attachments?: Array<{ type?: string }>;
+          };
+        }>;
+      }>;
+    };
+    if (body.object && body.object !== 'page') {
+      return { processed: 0 };
+    }
+
+    const pageAccessToken =
+      this.config.messaging?.messengerPageAccessToken?.trim() || '';
+    let processed = 0;
+
+    for (const entry of body.entry || []) {
+      for (const evt of entry.messaging || []) {
+        if (evt.message?.is_echo) continue;
+        const senderId = String(evt.sender?.id || '').trim();
+        if (!/^[0-9]{4,40}$/.test(senderId)) continue;
+
+        const mid = String(evt.message?.mid || '').trim();
+        if (mid) {
+          if (this.processedMessengerMessageIds.has(mid)) continue;
+          this.processedMessengerMessageIds.add(mid);
+          if (this.processedMessengerMessageIds.size > 800) {
+            const oldest = this.processedMessengerMessageIds.values().next().value;
+            if (oldest) this.processedMessengerMessageIds.delete(oldest);
+          }
+        }
+
+        const rawText = String(evt.message?.text || '').trim();
+        const hasAttachment = Boolean(evt.message?.attachments?.length);
+        const text = rawText || (hasAttachment ? '[Attachment received on Messenger]' : '');
+        if (!text) continue;
+
+        const threadId = `fb_${senderId}`;
+        const existingThread = this.whatsappInbox.find(
+          (t) => t.threadId === threadId
+        );
+
+        let profileName: string | null = null;
+        if (
+          pageAccessToken &&
+          (!existingThread || existingThread.customerName.startsWith('Messenger User'))
+        ) {
+          profileName = await fetchMessengerSenderProfile(
+            pageAccessToken,
+            senderId
+          );
+        }
+
+        const hints = extractQueryHintsFromText(text);
+        const lookupQuery = hints[0] || existingThread?.phoneNumber || '';
+        const customerContext = lookupQuery
+          ? await this.checkCustomerLineStatus(lookupQuery).catch(() => null)
+          : null;
+
+        const displayPhone =
+          customerContext?.phoneNumber ||
+          existingThread?.phoneNumber ||
+          `FB:${senderId.slice(-6)}`;
+        const displayName =
+          customerContext?.customerName ||
+          profileName ||
+          existingThread?.customerName ||
+          `Messenger User ${senderId.slice(-4)}`;
+
+        const thread = this.recordWhatsAppInboxMessage({
+          threadId,
+          channel: 'messenger',
+          externalId: senderId,
+          customerName: displayName,
+          phoneNumber: displayPhone,
+          username:
+            customerContext?.username && customerContext.username !== '-'
+              ? customerContext.username
+              : existingThread?.username,
+          sender: 'customer',
+          text,
+          incrementUnread: true,
+        });
+        processed += 1;
+
+        if (
+          thread.aiPaused ||
+          this.config.messaging?.messengerAiBotEnabled === false ||
+          !pageAccessToken
+        ) {
+          continue;
+        }
+
+        try {
+          const plan = await generateWhatsAppAiReply({
+            tenantUid: this.tenantUid,
+            config: this.config,
+            keyPool: this.resolveTenantCredentials().keyPool,
+            senderKey: threadId,
+            senderPhone: displayPhone,
+            pushName: displayName,
+            messageText: text,
+            customerContext,
+          });
+
+          await sendMessengerTextMessage(pageAccessToken, senderId, plan.replyText);
+
+          const resolvedName =
+            plan.detectedCustomerName ||
+            customerContext?.customerName ||
+            displayName;
+
+          const logEntry: CustomerMessageLog = {
+            id: `fb_bot_${crypto.randomBytes(5).toString('hex')}`,
+            channel: 'messenger',
+            customerName: resolvedName,
+            phoneNumber: displayPhone,
+            ...(customerContext?.username && customerContext.username !== '-'
+              ? { username: customerContext.username }
+              : {}),
+            text: `[Messenger AI] ${plan.replyText} (Re: "${text.slice(0, 80)}")`,
+            status: 'sent',
+            gatewayUsed: 'messenger_graph',
+            waUrl: '',
+            smsUrl: '',
+            createdAt: new Date().toISOString(),
+            sentAt: new Date().toISOString(),
+          };
+          this.messages = saveCustomerMessages(this.tenantUid, [
+            logEntry,
+            ...this.messages,
+          ]);
+          this.broadcast({ type: 'messages:update', payload: this.messages });
+
+          this.recordWhatsAppInboxMessage({
+            threadId,
+            channel: 'messenger',
+            externalId: senderId,
+            customerName: resolvedName,
+            phoneNumber: displayPhone,
+            username:
+              customerContext?.username && customerContext.username !== '-'
+                ? customerContext.username
+                : undefined,
+            sender: 'ai',
+            text: plan.replyText,
+          });
+          this.log(
+            'SYSTEM',
+            'info',
+            `Messenger AI Bot replied to ${resolvedName} (PSID ${senderId})`
+          );
+
+          await this.runChannelAiPostReplyActions({
+            channel: 'messenger',
+            plan,
+            customerContext,
+            resolvedName,
+            displayPhone,
+            rawMessageText: text,
+          });
+        } catch (err) {
+          this.log(
+            'SYSTEM',
+            'warn',
+            `Messenger AI Bot reply failed: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
+      }
+    }
+
+    return { processed };
   }
 
   async createPublicBookingLead(payload: {
@@ -4479,8 +6115,7 @@ export class VoiceAgentManager {
     if (
       this.campaign.schedule.enabled &&
       this.campaign.schedule.autoStartOnUpload &&
-      contacts.some((c) => c.status === 'pending') &&
-      (!this.activeTenant || this.activeTenant.plan !== 'expired')
+      contacts.some((c) => c.status === 'pending')
     ) {
       try {
         this.startCampaign();
@@ -4759,11 +6394,6 @@ export class VoiceAgentManager {
   }
 
   startCampaign(): CampaignState {
-    if (this.activeTenant && this.activeTenant.plan === 'expired') {
-      throw new Error(
-        'Your trial or license has expired. Activate a license key to run outbound calls.'
-      );
-    }
     const queueCount = this.countPendingOrRetryContacts();
     if (queueCount === 0) {
       throw new Error(
@@ -5050,6 +6680,7 @@ export class VoiceAgentManager {
 
       this.pendingBridgeDialCallId = humanCallId;
       this.pendingBridgeRtp = humanRtp;
+      this.startHoldAudioLoop();
 
       const inviteRes = await this.sipClient.makeOutboundCall({
         callId: humanCallId,
@@ -5064,6 +6695,7 @@ export class VoiceAgentManager {
         },
       });
 
+      this.stopHoldAudioLoop();
       this.pendingBridgeDialCallId = null;
       this.pendingBridgeRtp = null;
       this.bridgeDialing = false;
@@ -5158,6 +6790,7 @@ export class VoiceAgentManager {
         `Call ${customerCallId} bridged live with human extension ${ext} (leg ${humanCallId})`
       );
     } catch (err) {
+      this.stopHoldAudioLoop();
       this.pendingBridgeDialCallId = null;
       this.pendingBridgeRtp = null;
       this.bridgeDialing = false;
@@ -5177,8 +6810,33 @@ export class VoiceAgentManager {
     }
   }
 
+  private startHoldAudioLoop(): void {
+    this.stopHoldAudioLoop();
+    if (this.config.ivrMenu?.holdMusicEnabled === false) return;
+    if (!this.rtpSession) return;
+    const playChime = () => {
+      if (!this.bridgeDialing || !this.rtpSession) {
+        this.stopHoldAudioLoop();
+        return;
+      }
+      const chime = generateHoldChimePcm8k();
+      this.rtpSession.enqueuePcm8k(chime);
+    };
+    playChime();
+    this.holdMusicTimer = setInterval(playChime, 2600);
+    this.holdMusicTimer.unref?.();
+  }
+
+  private stopHoldAudioLoop(): void {
+    if (this.holdMusicTimer) {
+      clearInterval(this.holdMusicTimer);
+      this.holdMusicTimer = null;
+    }
+  }
+
   private cleanupBridgeResources(): void {
     this.bridgeDialing = false;
+    this.stopHoldAudioLoop();
     if (this.pendingBridgeDialCallId) {
       this.sipClient.cancelOutboundCall(this.pendingBridgeDialCallId);
       this.pendingBridgeDialCallId = null;
@@ -5207,15 +6865,6 @@ export class VoiceAgentManager {
         'SIP',
         'warn',
         `Rejected incoming call from ${invite.callerNumber}: incoming call receiving is turned OFF`
-      );
-      return { rejectCode: 480, rejectReason: 'Temporarily Unavailable' };
-    }
-
-    if (this.activeTenant && this.activeTenant.plan === 'expired') {
-      this.log(
-        'SIP',
-        'warn',
-        `Rejected incoming call from ${invite.callerNumber}: account license expired`
       );
       return { rejectCode: 480, rejectReason: 'Temporarily Unavailable' };
     }
@@ -5434,17 +7083,6 @@ export class VoiceAgentManager {
         });
         return;
       }
-    }
-
-    if (this.activeTenant && this.activeTenant.plan === 'expired') {
-      this.sendToClient(ws, {
-        type: 'test:error',
-        payload: {
-          message:
-            'Your trial or license has expired. Activate a license key in Account & Licenses to continue.',
-        },
-      });
-      return;
     }
 
     const contact = contactId
@@ -6259,7 +7897,6 @@ export class VoiceAgentManager {
       !this.activeCall &&
       !this.activeOutboundCallId &&
       (this.campaign.status === 'idle' || this.campaign.status === 'completed') &&
-      (!this.activeTenant || this.activeTenant.plan !== 'expired') &&
       this.sipClient.getStatusSnapshot().sipState === 'registered' &&
       isWithinCallingWindow(this.campaign.schedule)
     ) {
@@ -6298,10 +7935,6 @@ export class VoiceAgentManager {
       });
       this.broadcastCampaignUpdate();
       this.maybeSendAutoDailyTelegramSummary();
-      return;
-    }
-
-    if (this.activeTenant && this.activeTenant.plan === 'expired') {
       return;
     }
 

@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type {
+  InboxChannel,
   PaymentProvider,
   PaymentSmsInboxRecord,
   PaymentTransactionRecord,
@@ -148,7 +149,15 @@ export function loadWhatsAppInbox(uid: string): WhatsAppChatThread[] {
   if (!fs.existsSync(filePath)) return [];
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    return Array.isArray(parsed) ? (parsed as WhatsAppChatThread[]) : [];
+    return Array.isArray(parsed)
+      ? (parsed as WhatsAppChatThread[]).map((thread) => ({
+          ...thread,
+          channel:
+            thread.channel === 'webchat' || thread.channel === 'messenger'
+              ? thread.channel
+              : 'whatsapp',
+        }))
+      : [];
   } catch {
     return [];
   }
@@ -162,6 +171,10 @@ export function saveWhatsAppInbox(
     .slice(0, 80)
     .map((thread) => ({
       ...thread,
+      channel:
+        thread.channel === 'webchat' || thread.channel === 'messenger'
+          ? thread.channel
+          : ('whatsapp' as InboxChannel),
       messages: (thread.messages || []).slice(-40).map((m) => ({
         ...m,
         mediaDataUrl:
@@ -180,6 +193,8 @@ export function appendMessageToWhatsAppInbox(
   threads: WhatsAppChatThread[],
   params: {
     threadId: string;
+    channel?: InboxChannel;
+    externalId?: string;
     customerName: string;
     phoneNumber: string;
     username?: string;
@@ -194,10 +209,20 @@ export function appendMessageToWhatsAppInbox(
     : params.message.mediaDataUrl
       ? '[Image Attachment]'
       : '';
+  const resolvedChannel: InboxChannel =
+    params.channel ||
+    params.message.channel ||
+    (params.threadId.startsWith('web_')
+      ? 'webchat'
+      : params.threadId.startsWith('fb_')
+        ? 'messenger'
+        : 'whatsapp');
 
   if (idx === -1) {
     const fresh: WhatsAppChatThread = {
       threadId: params.threadId,
+      channel: resolvedChannel,
+      ...(params.externalId ? { externalId: params.externalId } : {}),
       customerName: params.customerName || params.phoneNumber || params.threadId,
       phoneNumber: params.phoneNumber || '',
       ...(params.username ? { username: params.username } : {}),
@@ -213,6 +238,10 @@ export function appendMessageToWhatsAppInbox(
   const existing = threads[idx];
   const updated: WhatsAppChatThread = {
     ...existing,
+    channel: existing.channel || resolvedChannel,
+    ...(params.externalId || existing.externalId
+      ? { externalId: params.externalId || existing.externalId }
+      : {}),
     customerName:
       params.customerName && params.customerName !== existing.phoneNumber
         ? params.customerName

@@ -179,7 +179,15 @@ export async function sendTelegramComplaintAlert(params: {
   botToken: string;
   chatId: string;
   complaint: ComplaintRecord;
-  channelMode: 'sip' | 'browser-test' | 'whatsapp-bot';
+  channelMode:
+    | 'sip'
+    | 'browser-test'
+    | 'whatsapp-bot'
+    | 'webchat-bot'
+    | 'messenger-bot'
+    | 'proactive_care'
+    | 'customer_portal'
+    | 'tech_mobile_portal';
   sipExtension?: string;
 }): Promise<void> {
   const { botToken, chatId, complaint, channelMode, sipExtension } = params;
@@ -191,7 +199,17 @@ export async function sendTelegramComplaintAlert(params: {
       ? `SIP Ext ${escapeHtml(sipExtension || '-')}`
       : channelMode === 'whatsapp-bot'
         ? 'WhatsApp AI Bot'
-        : 'Browser Mic Test';
+        : channelMode === 'webchat-bot'
+          ? 'Website Live Chat AI'
+          : channelMode === 'messenger-bot'
+            ? 'Facebook Messenger AI'
+            : channelMode === 'proactive_care'
+              ? 'Proactive Low-Signal / LOS Monitor'
+              : channelMode === 'customer_portal'
+                ? 'Customer Self-Service Portal'
+                : channelMode === 'tech_mobile_portal'
+                  ? 'Field Technician Mobile Portal'
+                  : 'Browser Mic Test';
 
   const lines = [
     `<b>${heading}</b>`,

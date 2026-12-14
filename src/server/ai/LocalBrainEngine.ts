@@ -710,10 +710,20 @@ export function buildLocalGreetingText(
     ? ` Welcome ${callerProfile.name}!`
     : '';
 
+  const customIvrBn =
+    config.ivrMenu?.enabled !== false && config.ivrMenu?.greetingBn?.trim()
+      ? config.ivrMenu.greetingBn.trim()
+      : 'বিল ও মেয়াদ জানতে ১, নেট সমস্যায় ২, নতুন প্যাকেজে ৩, বিকাশ বা নগদ নম্বরের জন্য ৪, অথবা সরাসরি এজেন্টের জন্য ০ চাপুন — বা বাংলায় আপনার প্রশ্ন বলুন।';
+
+  const customIvrEn =
+    config.ivrMenu?.enabled !== false && config.ivrMenu?.greetingEn?.trim()
+      ? config.ivrMenu.greetingEn.trim()
+      : 'Press 1 for billing status, 2 for internet support, 3 for packages and new connections, 4 for payment info, or 0 to speak with an agent.';
+
   return localizeText(
     config,
-    `আসসালামু আলাইকুম,${callerNameNoteBn} ${biz}-এ স্বাগতম।${outagePartBn} বিল ও মেয়াদ জানতে ১, নেট সমস্যায় ২, নতুন প্যাকেজে ৩, বিকাশ বা নগদ নম্বরের জন্য ৪, অথবা সরাসরি এজেন্টের জন্য ০ চাপুন — বা বাংলায় আপনার প্রশ্ন বলুন।`,
-    `Hello,${callerNameNoteEn} welcome to ${biz}.${outagePartEn} Press 1 for billing status, 2 for internet support, 3 for packages and new connections, 4 for payment info, or 0 to speak with an agent.`
+    `আসসালামু আলাইকুম,${callerNameNoteBn} ${biz}-এ স্বাগতম।${outagePartBn} ${customIvrBn}`,
+    `Hello,${callerNameNoteEn} welcome to ${biz}.${outagePartEn} ${customIvrEn}`
   );
 }
 

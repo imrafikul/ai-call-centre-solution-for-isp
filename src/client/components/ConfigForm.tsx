@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Check,
+  Copy,
   Loader2,
   MessageSquare,
   PlugZap,
@@ -17,6 +18,8 @@ import {
 import type {
   AiEngineMode,
   BargeInSensitivity,
+  IvrActionType,
+  IvrMenuOption,
   LanguageMode,
   PublicAgentConfig,
   SipTransferMode,
@@ -38,6 +41,8 @@ export type ConfigSavePayload = Omit<
   messaging?: Partial<PublicAgentConfig['messaging']> & {
     whatsappWebhookSecret?: string;
     smsGatewaySecret?: string;
+    messengerPageAccessToken?: string;
+    messengerAppSecret?: string;
   };
   mikrotik?: Partial<PublicAgentConfig['mikrotik']> & {
     password?: string;
@@ -45,6 +50,7 @@ export type ConfigSavePayload = Omit<
 };
 
 interface ConfigFormProps {
+  uid?: string;
   config: PublicAgentConfig;
   availableVoices: Array<{ id: string; name: string; tone: string }>;
   authFetch?: (url: string, init?: RequestInit) => Promise<Response>;
@@ -64,6 +70,7 @@ const DEFAULT_PROMPT_TEMPLATE = `You are a polite, helpful customer support voic
 - If the caller asks to speak with a human agent, supervisor, or technical specialist, immediately call the transfer_to_human tool and tell the caller you are transferring them now.`;
 
 export function ConfigForm({
+  uid,
   config,
   availableVoices,
   authFetch,
@@ -205,6 +212,37 @@ export function ConfigForm({
   const [waBusy, setWaBusy] = useState(false);
   const [waLocalError, setWaLocalError] = useState<string | null>(null);
 
+  // Website Live Chat Widget & Facebook Messenger Page
+  const [webchatEnabled, setWebchatEnabled] = useState(
+    config.messaging?.webchatEnabled !== false
+  );
+  const [webchatTitle, setWebchatTitle] = useState(
+    config.messaging?.webchatTitle || 'Live ISP Support Chat'
+  );
+  const [webchatWelcomeMessage, setWebchatWelcomeMessage] = useState(
+    config.messaging?.webchatWelcomeMessage || ''
+  );
+  const [messengerEnabled, setMessengerEnabled] = useState(
+    Boolean(config.messaging?.messengerEnabled)
+  );
+  const [messengerAiBotEnabled, setMessengerAiBotEnabled] = useState(
+    config.messaging?.messengerAiBotEnabled !== false
+  );
+  const [messengerPageId, setMessengerPageId] = useState(
+    config.messaging?.messengerPageId || ''
+  );
+  const [messengerPageName, setMessengerPageName] = useState(
+    config.messaging?.messengerPageName || ''
+  );
+  const [messengerVerifyToken, setMessengerVerifyToken] = useState(
+    config.messaging?.messengerVerifyToken || ''
+  );
+  const [messengerPageAccessToken, setMessengerPageAccessToken] = useState('');
+  const [messengerAppSecret, setMessengerAppSecret] = useState('');
+  const [copiedWidgetKey, setCopiedWidgetKey] = useState<
+    'chat_url' | 'embed_js' | 'fb_webhook' | 'fb_verify' | null
+  >(null);
+
   // MikroTik RouterOS Live Check & Active Control
   const [mikrotikEnabled, setMikrotikEnabled] = useState(
     Boolean(config.mikrotik?.enabled)
@@ -229,7 +267,7 @@ export function ConfigForm({
     text: string;
   } | null>(null);
 
-  // Auto POP / OLT Outage Detector
+  // Auto POP / OLT Outage Detector & Proactive Low-Signal Care
   const [outageDetEnabled, setOutageDetEnabled] = useState(
     config.outageDetector?.enabled !== false
   );
@@ -248,11 +286,55 @@ export function ConfigForm({
   const [outageDetAutoWa, setOutageDetAutoWa] = useState(
     Boolean(config.outageDetector?.autoBroadcastWhatsApp)
   );
+  const [proactiveLowSignalEnabled, setProactiveLowSignalEnabled] = useState(
+    config.outageDetector?.proactiveLowSignalEnabled !== false
+  );
+  const [lowSignalThresholdDbm, setLowSignalThresholdDbm] = useState(
+    String(config.outageDetector?.lowSignalThresholdDbm ?? -27)
+  );
+  const [autoMessageLowSignal, setAutoMessageLowSignal] = useState(
+    Boolean(config.outageDetector?.autoMessageLowSignal)
+  );
 
-  // Zone-Based Technician Routing
+  // Configurable SIP DTMF IVR Menu & Hold Chime
+  const DEFAULT_IVR_OPTIONS: IvrMenuOption[] = [
+    { digit: '1', label: 'Bill Status & Expiry', action: 'check_bill' },
+    { digit: '2', label: 'Technical Support & ONU Check', action: 'tech_support' },
+    { digit: '3', label: 'New Connection & Packages', action: 'new_connection' },
+    { digit: '4', label: 'bKash / Nagad SMS Info', action: 'send_bkash_wa' },
+    { digit: '0', label: 'Talk to Human Agent', action: 'transfer_operator' },
+  ];
+  const [ivrEnabled, setIvrEnabled] = useState(config.ivrMenu?.enabled !== false);
+  const [ivrHoldMusicEnabled, setIvrHoldMusicEnabled] = useState(
+    config.ivrMenu?.holdMusicEnabled !== false
+  );
+  const [ivrGreetingBn, setIvrGreetingBn] = useState(
+    config.ivrMenu?.greetingBn ||
+      'আসসালামু আলাইকুম। বিলের জন্য ১, লাইনের সমস্যার জন্য ২, নতুন সংযোগ ও প্যাকেজের জন্য ৩, বিকাশ বা নগদ তথ্য পেতে ৪, এবং সরাসরি কথা বলতে ০ চাপুন।'
+  );
+  const [ivrGreetingEn, setIvrGreetingEn] = useState(
+    config.ivrMenu?.greetingEn ||
+      'Welcome. Press 1 for bill status, 2 for technical support, 3 for new packages, 4 for payment info, or 0 for an operator.'
+  );
+  const [ivrOptions, setIvrOptions] = useState<IvrMenuOption[]>(
+    config.ivrMenu?.options && config.ivrMenu.options.length > 0
+      ? config.ivrMenu.options
+      : DEFAULT_IVR_OPTIONS
+  );
+
+  // Zone-Based Technician Routing + Signed Mobile Job Links
   const [zoneRoutes, setZoneRoutes] = useState<ZoneRouteRule[]>(
     config.zoneRoutes || []
   );
+  const [techLinks, setTechLinks] = useState<
+    Array<{
+      ruleId: string;
+      zone: string;
+      technicianName: string;
+      relativeUrl: string;
+    }>
+  >([]);
+  const [copiedTechKey, setCopiedTechKey] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
@@ -319,6 +401,14 @@ export function ConfigForm({
     setTicketMessageTemplate(
       config.messaging?.ticketMessageTemplate || getDefaultTicketTemplate()
     );
+    setWebchatEnabled(config.messaging?.webchatEnabled !== false);
+    setWebchatTitle(config.messaging?.webchatTitle || 'Live ISP Support Chat');
+    setWebchatWelcomeMessage(config.messaging?.webchatWelcomeMessage || '');
+    setMessengerEnabled(Boolean(config.messaging?.messengerEnabled));
+    setMessengerAiBotEnabled(config.messaging?.messengerAiBotEnabled !== false);
+    setMessengerPageId(config.messaging?.messengerPageId || '');
+    setMessengerPageName(config.messaging?.messengerPageName || '');
+    setMessengerVerifyToken(config.messaging?.messengerVerifyToken || '');
 
     setMikrotikEnabled(Boolean(config.mikrotik?.enabled));
     setMikrotikHost(config.mikrotik?.host || '');
@@ -337,9 +427,42 @@ export function ConfigForm({
       Boolean(config.outageDetector?.autoEnableOutageNotice)
     );
     setOutageDetAutoWa(Boolean(config.outageDetector?.autoBroadcastWhatsApp));
+    setProactiveLowSignalEnabled(
+      config.outageDetector?.proactiveLowSignalEnabled !== false
+    );
+    setLowSignalThresholdDbm(
+      String(config.outageDetector?.lowSignalThresholdDbm ?? -27)
+    );
+    setAutoMessageLowSignal(
+      Boolean(config.outageDetector?.autoMessageLowSignal)
+    );
+
+    setIvrEnabled(config.ivrMenu?.enabled !== false);
+    setIvrHoldMusicEnabled(config.ivrMenu?.holdMusicEnabled !== false);
+    if (config.ivrMenu?.greetingBn) setIvrGreetingBn(config.ivrMenu.greetingBn);
+    if (config.ivrMenu?.greetingEn) setIvrGreetingEn(config.ivrMenu.greetingEn);
+    if (config.ivrMenu?.options && config.ivrMenu.options.length > 0) {
+      setIvrOptions(config.ivrMenu.options);
+    }
 
     setZoneRoutes(config.zoneRoutes || []);
   }, [config]);
+
+  useEffect(() => {
+    if (!authFetch) return;
+    let active = true;
+    authFetch('/api/zone-routes/tech-links')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data && Array.isArray(data.links)) {
+          setTechLinks(data.links);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [authFetch, config.zoneRoutes]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -420,6 +543,20 @@ export function ConfigForm({
             paymentMessageTemplate.trim() || getDefaultPaymentTemplate(),
           ticketMessageTemplate:
             ticketMessageTemplate.trim() || getDefaultTicketTemplate(),
+          webchatEnabled,
+          webchatTitle: webchatTitle.trim() || 'Live ISP Support Chat',
+          webchatWelcomeMessage: webchatWelcomeMessage.trim(),
+          messengerEnabled,
+          messengerAiBotEnabled,
+          messengerPageId: messengerPageId.trim(),
+          messengerPageName: messengerPageName.trim(),
+          messengerVerifyToken: messengerVerifyToken.trim(),
+          ...(messengerPageAccessToken.trim()
+            ? { messengerPageAccessToken: messengerPageAccessToken.trim() }
+            : {}),
+          ...(messengerAppSecret.trim()
+            ? { messengerAppSecret: messengerAppSecret.trim() }
+            : {}),
         },
         mikrotik: {
           enabled: mikrotikEnabled,
@@ -446,6 +583,25 @@ export function ConfigForm({
           ),
           autoEnableOutageNotice: outageDetAutoNotice,
           autoBroadcastWhatsApp: outageDetAutoWa,
+          proactiveLowSignalEnabled,
+          lowSignalThresholdDbm: Math.max(
+            -40,
+            Math.min(-18, Number(lowSignalThresholdDbm) || -27)
+          ),
+          autoMessageLowSignal,
+        },
+        ivrMenu: {
+          enabled: ivrEnabled,
+          holdMusicEnabled: ivrHoldMusicEnabled,
+          greetingBn: ivrGreetingBn.trim(),
+          greetingEn: ivrGreetingEn.trim(),
+          options: ivrOptions
+            .filter((o) => /^[0-9*#]$/.test(o.digit.trim()))
+            .map((o) => ({
+              digit: o.digit.trim(),
+              label: o.label.trim() || `Option ${o.digit.trim()}`,
+              action: o.action,
+            })),
         },
         zoneRoutes: zoneRoutes
           .filter((r) => r.zone.trim() || r.technicianName.trim())
@@ -462,6 +618,8 @@ export function ConfigForm({
       setTelegramBotToken('');
       setWhatsappWebhookSecret('');
       setSmsGatewaySecret('');
+      setMessengerPageAccessToken('');
+      setMessengerAppSecret('');
       setMikrotikPassword('');
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 3000);
@@ -708,6 +866,36 @@ export function ConfigForm({
 
   const removeZoneRoute = (id: string) => {
     setZoneRoutes((prev) => prev.filter((row) => row.id !== id));
+  };
+
+  const addIvrOption = () => {
+    const used = new Set(ivrOptions.map((o) => o.digit));
+    const nextDigit =
+      ['5', '6', '7', '8', '9', '*', '#'].find((d) => !used.has(d)) || '9';
+    setIvrOptions((prev) => [
+      ...prev,
+      { digit: nextDigit, label: 'Custom Option', action: 'transfer_operator' },
+    ]);
+  };
+
+  const updateIvrOption = (
+    idx: number,
+    patch: Partial<IvrMenuOption>
+  ) => {
+    setIvrOptions((prev) =>
+      prev.map((row, i) => (i === idx ? { ...row, ...patch } : row))
+    );
+  };
+
+  const removeIvrOption = (idx: number) => {
+    setIvrOptions((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const copyTechLink = (relativeUrl: string, key: string) => {
+    const full = `${window.location.origin}${relativeUrl}`;
+    void navigator.clipboard.writeText(full);
+    setCopiedTechKey(key);
+    setTimeout(() => setCopiedTechKey(null), 2000);
   };
 
   return (
@@ -1808,6 +1996,266 @@ export function ConfigForm({
             {messagingNotice.text}
           </div>
         )}
+
+        {/* Website Live Chat Widget + Facebook Messenger Page (Unified Inbox) */}
+        <div className="grid grid-cols-1 gap-5 border-t border-slate-200 pt-5 lg:grid-cols-2">
+          {/* Web Chat Widget (0% API) */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-semibold text-slate-900">
+                  Website Live Chat Widget (Zero API Required)
+                </h4>
+                <p className="text-[11px] text-slate-500">
+                  Embed on any ISP website or share directly. Uses your Trained AI &amp; Direct Server replies in the Unified Inbox.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-800 cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={webchatEnabled}
+                  onChange={(e) => setWebchatEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                />
+                Enabled
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Chat Widget Header Title
+                </label>
+                <input
+                  type="text"
+                  value={webchatTitle}
+                  onChange={(e) => setWebchatTitle(e.target.value)}
+                  placeholder="Live ISP Support Chat"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Welcome Message (Bengali / English)
+                </label>
+                <textarea
+                  rows={2}
+                  value={webchatWelcomeMessage}
+                  onChange={(e) => setWebchatWelcomeMessage(e.target.value)}
+                  placeholder="আসসালামু আলাইকুম! আমি AI সাপোর্ট অ্যাসিস্ট্যান্ট..."
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+
+              {uid && (
+                <div className="space-y-2 rounded-lg border border-slate-200 bg-white p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-slate-700">
+                      Direct Web Chat URL
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const url = `${window.location.origin}/chat/${uid}`;
+                        void navigator.clipboard.writeText(url);
+                        setCopiedWidgetKey('chat_url');
+                        setTimeout(() => setCopiedWidgetKey(null), 2000);
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      {copiedWidgetKey === 'chat_url' ? (
+                        <Check className="h-3 w-3 text-emerald-700" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      {copiedWidgetKey === 'chat_url' ? 'Copied' : 'Copy Link'}
+                    </button>
+                  </div>
+                  <div className="truncate rounded bg-slate-50 px-2 py-1 font-mono text-[10px] text-slate-600">
+                    {`${window.location.origin}/chat/${uid}`}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <span className="text-[11px] font-semibold text-slate-700">
+                      Embed &lt;script&gt; for Your Website
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const snippet = `<script src="${window.location.origin}/api/public/webchat-widget.js?uid=${encodeURIComponent(uid)}" async></script>`;
+                        void navigator.clipboard.writeText(snippet);
+                        setCopiedWidgetKey('embed_js');
+                        setTimeout(() => setCopiedWidgetKey(null), 2000);
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      {copiedWidgetKey === 'embed_js' ? (
+                        <Check className="h-3 w-3 text-emerald-700" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      {copiedWidgetKey === 'embed_js' ? 'Copied' : 'Copy Script'}
+                    </button>
+                  </div>
+                  <div className="break-all rounded bg-slate-50 px-2 py-1 font-mono text-[10px] text-slate-600">
+                    {`<script src="${window.location.origin}/api/public/webchat-widget.js?uid=${encodeURIComponent(uid)}" async></script>`}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Facebook Messenger Page Integration */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-semibold text-slate-900">
+                  Facebook Messenger Page (Free Meta Graph Webhook)
+                </h4>
+                <p className="text-[11px] text-slate-500">
+                  Connect your ISP Facebook Page using a free Meta App Page Access Token to auto-reply and manage chats in the Unified Inbox.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-800 cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={messengerEnabled}
+                  onChange={(e) => setMessengerEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                />
+                Enabled
+              </label>
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={messengerAiBotEnabled}
+                onChange={(e) => setMessengerAiBotEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+              />
+              Auto-reply incoming Facebook Page messages with Trained AI
+            </label>
+
+            {uid && (
+              <div className="space-y-1.5 rounded-lg border border-slate-200 bg-white p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-700">
+                    Meta Webhook Callback URL
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const url = `${window.location.origin}/api/webhooks/messenger/${uid}`;
+                      void navigator.clipboard.writeText(url);
+                      setCopiedWidgetKey('fb_webhook');
+                      setTimeout(() => setCopiedWidgetKey(null), 2000);
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {copiedWidgetKey === 'fb_webhook' ? (
+                      <Check className="h-3 w-3 text-emerald-700" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    {copiedWidgetKey === 'fb_webhook' ? 'Copied' : 'Copy URL'}
+                  </button>
+                </div>
+                <div className="truncate rounded bg-slate-50 px-2 py-1 font-mono text-[10px] text-slate-600">
+                  {`${window.location.origin}/api/webhooks/messenger/${uid}`}
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div>
+                <div className="flex items-center justify-between">
+                  <label className="block text-[11px] font-medium text-slate-700">
+                    Meta Verify Token
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(messengerVerifyToken);
+                      setCopiedWidgetKey('fb_verify');
+                      setTimeout(() => setCopiedWidgetKey(null), 2000);
+                    }}
+                    className="text-[10px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                  >
+                    {copiedWidgetKey === 'fb_verify' ? 'Copied!' : 'Copy'}
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={messengerVerifyToken}
+                  onChange={(e) => setMessengerVerifyToken(e.target.value)}
+                  placeholder="isp_fb_..."
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Facebook Page Name (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={messengerPageName}
+                  onChange={(e) => setMessengerPageName(e.target.value)}
+                  placeholder="e.g. SpeedNet ISP"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Page Access Token (from Meta Developer Console → Messenger)
+                </label>
+                <input
+                  type="password"
+                  value={messengerPageAccessToken}
+                  onChange={(e) => setMessengerPageAccessToken(e.target.value)}
+                  placeholder={
+                    config.messaging?.messengerPageAccessTokenSet
+                      ? 'Stored securely (leave blank to keep)'
+                      : 'EAA...'
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Meta App Secret (Recommended for HMAC verify)
+                </label>
+                <input
+                  type="password"
+                  value={messengerAppSecret}
+                  onChange={(e) => setMessengerAppSecret(e.target.value)}
+                  placeholder={
+                    config.messaging?.messengerAppSecretSet
+                      ? 'Stored securely (leave blank to keep)'
+                      : 'Optional App Secret'
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Facebook Page ID (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={messengerPageId}
+                  onChange={(e) => setMessengerPageId(e.target.value)}
+                  placeholder="123456789012345"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
 
       {/* Section 5: MikroTik RouterOS Live Check + Zone-Based Technician Routing */}
@@ -1944,20 +2392,41 @@ export function ConfigForm({
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
             <div>
               <h3 className="text-base font-semibold text-slate-900">
-                Zone-Based Technician Routing
+                Zone-Based Technician Routing &amp; Field App Links
               </h3>
               <p className="mt-0.5 text-xs text-slate-500">
-                Route area complaints to the local technician&apos;s Telegram chat and call extension automatically.
+                Route area complaints to local technicians and copy passwordless mobile job-board links (save settings after adding a new zone).
               </p>
             </div>
-            <button
-              type="button"
-              onClick={addZoneRoute}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add Zone
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {techLinks.find((l) => l.ruleId === '__ALL__') && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    copyTechLink(
+                      techLinks.find((l) => l.ruleId === '__ALL__')!.relativeUrl,
+                      '__ALL__'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                >
+                  {copiedTechKey === '__ALL__' ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  Supervisor All-Zones Link
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={addZoneRoute}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Zone
+              </button>
+            </div>
           </div>
 
           {zoneRoutes.length === 0 ? (
@@ -1966,96 +2435,246 @@ export function ConfigForm({
             </p>
           ) : (
             <div className="space-y-3">
-              {zoneRoutes.map((rule) => (
-                <div
-                  key={rule.id}
-                  className="rounded-lg border border-slate-200 bg-slate-50/60 p-3 space-y-2"
-                >
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
-                    <input
-                      type="text"
-                      value={rule.zone}
-                      onChange={(e) =>
-                        updateZoneRoute(rule.id, 'zone', e.target.value)
-                      }
-                      placeholder="Zone / Area (e.g. Badda)"
-                      className="sm:col-span-4 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      value={rule.technicianName}
-                      onChange={(e) =>
-                        updateZoneRoute(rule.id, 'technicianName', e.target.value)
-                      }
-                      placeholder="Technician Name"
-                      className="sm:col-span-4 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      value={rule.phoneNumber}
-                      onChange={(e) =>
-                        updateZoneRoute(rule.id, 'phoneNumber', e.target.value)
-                      }
-                      placeholder="Phone (017...)"
-                      className="sm:col-span-3 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
-                    />
-                    <div className="sm:col-span-1 flex justify-end">
-                      <button
-                        type="button"
-                        onClick={() => removeZoneRoute(rule.id)}
-                        title="Remove zone rule"
-                        className="rounded-md p-1.5 text-slate-400 hover:bg-white hover:text-red-600 cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+              {zoneRoutes.map((rule) => {
+                const techLink = techLinks.find((l) => l.ruleId === rule.id);
+                return (
+                  <div
+                    key={rule.id}
+                    className="rounded-lg border border-slate-200 bg-slate-50/60 p-3 space-y-2"
+                  >
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                      <input
+                        type="text"
+                        value={rule.zone}
+                        onChange={(e) =>
+                          updateZoneRoute(rule.id, 'zone', e.target.value)
+                        }
+                        placeholder="Zone / Area (e.g. Badda)"
+                        className="sm:col-span-4 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={rule.technicianName}
+                        onChange={(e) =>
+                          updateZoneRoute(rule.id, 'technicianName', e.target.value)
+                        }
+                        placeholder="Technician Name"
+                        className="sm:col-span-4 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={rule.phoneNumber}
+                        onChange={(e) =>
+                          updateZoneRoute(rule.id, 'phoneNumber', e.target.value)
+                        }
+                        placeholder="Phone (017...)"
+                        className="sm:col-span-3 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                      />
+                      <div className="sm:col-span-1 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => removeZoneRoute(rule.id)}
+                          title="Remove zone rule"
+                          className="rounded-md p-1.5 text-slate-400 hover:bg-white hover:text-red-600 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        value={rule.transferExtension}
+                        onChange={(e) =>
+                          updateZoneRoute(
+                            rule.id,
+                            'transferExtension',
+                            e.target.value
+                          )
+                        }
+                        placeholder="SIP Transfer Ext (optional, e.g. 105)"
+                        className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={rule.telegramChatId}
+                        onChange={(e) =>
+                          updateZoneRoute(
+                            rule.id,
+                            'telegramChatId',
+                            e.target.value
+                          )
+                        }
+                        placeholder="Zone Telegram Chat ID (optional)"
+                        className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                      />
+                    </div>
+                    {techLink && (
+                      <div className="flex items-center justify-between gap-2 pt-1 text-[11px]">
+                        <span className="font-mono text-slate-500 truncate">
+                          Tech App: {techLink.relativeUrl}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => copyTechLink(techLink.relativeUrl, rule.id)}
+                          className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0"
+                        >
+                          {copiedTechKey === rule.id ? (
+                            <Check className="h-3 w-3 text-emerald-600" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          Copy Tech App Link
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <input
-                      type="text"
-                      value={rule.transferExtension}
-                      onChange={(e) =>
-                        updateZoneRoute(
-                          rule.id,
-                          'transferExtension',
-                          e.target.value
-                        )
-                      }
-                      placeholder="SIP Transfer Ext (optional, e.g. 105)"
-                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      value={rule.telegramChatId}
-                      onChange={(e) =>
-                        updateZoneRoute(
-                          rule.id,
-                          'telegramChatId',
-                          e.target.value
-                        )
-                      }
-                      placeholder="Zone Telegram Chat ID (optional)"
-                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
-                    />
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>
       </div>
 
-      {/* Section 6: Auto POP / OLT Outage Detector */}
+      {/* Section 5B: Configurable SIP DTMF IVR Menu & Hold Chime */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900">
+              Configurable SIP DTMF IVR Menu &amp; Hold Chime
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Customize incoming keypad prompts (1, 2, 3, 4, 0) for Direct Server voice mode and enable gentle hold chimes while bridging to human agents.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={ivrHoldMusicEnabled}
+                onChange={(e) => setIvrHoldMusicEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+              />
+              Play Hold Chime While Transferring
+            </label>
+            <label className="flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={ivrEnabled}
+                onChange={(e) => setIvrEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+              />
+              Enable Keypad IVR
+            </label>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Bengali Welcome IVR Greeting
+            </label>
+            <textarea
+              rows={2}
+              value={ivrGreetingBn}
+              onChange={(e) => setIvrGreetingBn(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              English Welcome IVR Greeting
+            </label>
+            <textarea
+              rows={2}
+              value={ivrGreetingEn}
+              onChange={(e) => setIvrGreetingEn(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-700">
+              Keypad Digit Mapping
+            </span>
+            <button
+              type="button"
+              onClick={addIvrOption}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Digit
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            {ivrOptions.map((opt, idx) => (
+              <div
+                key={`${opt.digit}_${idx}`}
+                className="grid grid-cols-12 gap-2 items-center rounded-lg border border-slate-200 bg-slate-50/70 p-2.5"
+              >
+                <input
+                  type="text"
+                  maxLength={1}
+                  value={opt.digit}
+                  onChange={(e) =>
+                    updateIvrOption(idx, { digit: e.target.value.slice(0, 1) })
+                  }
+                  className="col-span-2 sm:col-span-1 rounded-md border border-slate-200 bg-white px-2 py-1.5 text-center font-mono text-xs font-bold text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={opt.label}
+                  onChange={(e) => updateIvrOption(idx, { label: e.target.value })}
+                  placeholder="Option label"
+                  className="col-span-10 sm:col-span-5 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
+                <select
+                  value={opt.action}
+                  onChange={(e) =>
+                    updateIvrOption(idx, {
+                      action: e.target.value as IvrActionType,
+                    })
+                  }
+                  className="col-span-10 sm:col-span-5 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-slate-900 focus:outline-none"
+                >
+                  <option value="check_bill">Check Customer Bill &amp; Expiry</option>
+                  <option value="tech_support">Technical Support / ONU Diagnostic</option>
+                  <option value="new_connection">New Connection &amp; Fiber Packages</option>
+                  <option value="send_bkash_wa">Speak &amp; Send bKash/Nagad WhatsApp Info</option>
+                  <option value="transfer_operator">Transfer to Default Agent Ext</option>
+                  <option value="transfer_sales">Transfer to Sales Ext</option>
+                  <option value="transfer_tech">Transfer to Tech / NOC Ext</option>
+                  <option value="transfer_billing">Transfer to Billing Ext</option>
+                </select>
+                <div className="col-span-2 sm:col-span-1 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => removeIvrOption(idx)}
+                    className="rounded p-1.5 text-slate-400 hover:bg-white hover:text-red-600 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* Section 6: Auto POP / OLT Outage Detector & Proactive Low-Signal Care */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
           <div className="flex items-center gap-2">
             <Radar className="h-4 w-4 text-amber-600" />
             <div>
               <h3 className="text-base font-semibold text-slate-900">
-                Auto POP / OLT Outage Detector (Fiber Cut Monitor)
+                Auto POP / OLT Outage Detector &amp; Proactive Low-Signal Care
               </h3>
               <p className="mt-0.5 text-xs text-slate-500">
-                Automatically detects sudden zone-wide offline or LOS spikes after SmartISP syncs, alerts Telegram, and optionally enables Outage Notice.
+                Detects zone-wide fiber cuts AND individually monitors weak ONU optical power / single-customer LOS after SmartISP syncs.
               </p>
             </div>
           </div>
@@ -2130,6 +2749,43 @@ export function ConfigForm({
               className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
             />
             Auto-broadcast WhatsApp Outage Alert to affected zone customers
+          </label>
+        </div>
+
+        <div className="border-t border-slate-200 pt-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <label className="flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={proactiveLowSignalEnabled}
+                onChange={(e) => setProactiveLowSignalEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+              />
+              Enable Proactive Low-Signal &amp; Individual LOS Care (24h deduped)
+            </label>
+            <div className="flex items-center gap-2">
+              <label className="text-xs font-medium text-slate-600">
+                Weak RX Threshold (dBm):
+              </label>
+              <input
+                type="number"
+                min={-40}
+                max={-18}
+                step={0.5}
+                value={lowSignalThresholdDbm}
+                onChange={(e) => setLowSignalThresholdDbm(e.target.value)}
+                className="w-24 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+          </div>
+          <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer pl-6">
+            <input
+              type="checkbox"
+              checked={autoMessageLowSignal}
+              onChange={(e) => setAutoMessageLowSignal(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+            />
+            Automatically notify customer via WhatsApp when weak optical signal / LOS is spotted (before customer calls)
           </label>
         </div>
       </section>
