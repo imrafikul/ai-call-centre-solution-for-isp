@@ -15,6 +15,7 @@ import {
   Unplug,
 } from 'lucide-react';
 import type {
+  AiEngineMode,
   BargeInSensitivity,
   LanguageMode,
   PublicAgentConfig,
@@ -96,6 +97,9 @@ export function ConfigForm({
   const [voiceName, setVoiceName] = useState(config.voiceName);
   const [languageMode, setLanguageMode] = useState<LanguageMode>(
     config.languageMode
+  );
+  const [aiEngineMode, setAiEngineMode] = useState<AiEngineMode>(
+    config.aiEngineMode || 'auto'
   );
   const [transferExtension, setTransferExtension] = useState(
     config.transferExtension
@@ -272,6 +276,7 @@ export function ConfigForm({
     setRtpPortRangeEnd(String(config.rtpPortRangeEnd));
     setVoiceName(config.voiceName);
     setLanguageMode(config.languageMode);
+    setAiEngineMode(config.aiEngineMode || 'auto');
     setTransferExtension(config.transferExtension);
     setSalesExtension(config.departmentExtensions?.sales || '');
     setTechnicalExtension(config.departmentExtensions?.technical || '');
@@ -357,6 +362,7 @@ export function ConfigForm({
         rtpPortRangeEnd: Number(rtpPortRangeEnd) || 10100,
         voiceName,
         languageMode,
+        aiEngineMode,
         transferExtension: transferExtension.trim() || '101',
         departmentExtensions: {
           sales: salesExtension.trim(),
@@ -1078,6 +1084,35 @@ export function ConfigForm({
                   </button>
                 ))}
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                Call &amp; Message Engine Mode
+              </label>
+              <select
+                value={aiEngineMode}
+                onChange={(e) =>
+                  setAiEngineMode(e.target.value as AiEngineMode)
+                }
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+              >
+                <option value="auto">
+                  Auto (Gemini Live + Direct Server Fallback)
+                </option>
+                <option value="direct_server">
+                  Direct Server Only (Zero Gemini API — Trained Rules + DTMF + Local Voice)
+                </option>
+                <option value="gemini_live">
+                  Gemini Live API Only
+                </option>
+              </select>
+              <p className="mt-1 text-[11px] text-slate-500">
+                {aiEngineMode === 'direct_server' ||
+                (aiEngineMode === 'auto' && !config.geminiApiKeyConfigured)
+                  ? 'Direct Server Mode active: server handles incoming/outbound calls & WhatsApp using your AI Trainer Q&A rules, SmartISP, and keypad without Gemini API.'
+                  : 'Uses Gemini Live when API keys are available, and seamlessly switches to Direct Server Mode if keys are missing or exhausted.'}
+              </p>
             </div>
 
             <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">

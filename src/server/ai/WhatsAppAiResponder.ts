@@ -7,6 +7,11 @@ import {
   reportKeySuccess,
   type CandidateGeminiKey,
 } from './GeminiKeyPool.ts';
+import {
+  convertBanglaDigitsToEnglish,
+  generateLocalBrainReply,
+  type LocalCustomerContext,
+} from './LocalBrainEngine.ts';
 
 export interface WhatsAppCustomerContext {
   found: boolean;
@@ -73,20 +78,22 @@ function appendConversationTurn(
   }
 }
 
-export function extractQueryHintsFromText(text: string): string[] {
+export function extractQueryHintsFromText(rawText: string): string[] {
+  const text = convertBanglaDigitsToEnglish(rawText);
   const hints: string[] = [];
   const phoneMatch = text.match(/(?:\+?88)?01[3-9]\d{8}/);
   if (phoneMatch) hints.push(phoneMatch[0]);
 
   const userMatch = text.match(
-    /(?:user(?:name)?|id|pppoe|acct|ac)\s*[:=#-]?\s*([a-zA-Z0-9._-]{3,32})/i
+    /(?:user(?:name)?|id|pppoe|acct|ac|ইউজারনেম|আইডি)\s*[:=#-]?\s*([a-zA-Z0-9._-]{3,32})/i
   );
   if (userMatch?.[1]) hints.push(userMatch[1]);
 
   return hints;
 }
 
-export function extractTrxIdFromText(text: string): string | undefined {
+export function extractTrxIdFromText(rawText: string): string | undefined {
+  const text = convertBanglaDigitsToEnglish(rawText);
   const explicit = text.match(
     /(?:trx\s*id|trxid|txnid|transaction\s*id|ref)\s*[:=#-]?\s*([A-Z0-9]{7,16})/i
   );
@@ -220,10 +227,10 @@ export async function generateWhatsAppAiReply(params: {
 
   const languageRule =
     config.languageMode === 'bn'
-      ? 'Reply in polite natural Bengali (বাংলা).'
+      ? 'Reply in polite, natural Bangladeshi Bengali (বাংলাদেশি স্বাভাবিক ও ভদ্র কথ্য বাংলা).'
       : config.languageMode === 'en'
         ? 'Reply in polite concise English.'
-        : 'Match the customer language naturally (Bengali, Banglish, or English). Use Bengali script for Bengali queries, English for English, or clear Banglish/Bengali when appropriate.';
+        : 'Default to polite, natural Bangladeshi Bengali script (বাংলা) for both Bengali and Banglish messages (e.g. "vai net slow" -> reply in natural Bengali). Reply in English only when the customer writes in full English.';
 
   const allowMikrotikAutoHeal = Boolean(
     config.mikrotik?.enabled && config.mikrotik?.allowAiControl && customerContext?.found && customerContext.username
@@ -265,9 +272,12 @@ export async function generateWhatsAppAiReply(params: {
       ]
     : prompt;
 
-  const candidates = orderCandidateKeys(keyPool, undefined, {
-    rotateHealthy: true,
-  }).slice(0, 3);
+  const useDirectServerOnly = config.aiEngineMode === 'direct_server';
+  const candidates = useDirectServerOnly
+    ? []
+    : orderCandidateKeys(keyPool, undefined, {
+        rotateHealthy: true,
+      }).slice(0, 3);
 
   for (const candidate of candidates) {
     try {
@@ -384,55 +394,38 @@ export async function generateWhatsAppAiReply(params: {
     }
   }
 
-  // Deterministic self-service fallback if all AI keys fail or none are configured
-  const biz = config.trainerProfile?.businessName?.trim() || 'ISP Support';
-  let fallbackReply = '';
-  let createTicket = false;
-  let ticketCategory = 'technical_support';
+  // Direct Server Mode & Zero-API Trained Brain fallback (uses AI Trainer rules, packages, coverage, live status, TrxID & MikroTik)
+  const localPlan = generateLocalBrainReply({
+    config,
+    userText: messageText,
+    customerContext: customerContext as LocalCustomerContext | null,
+    callerLabel: pushName || senderPhone,
+  });
 
-  if (detectedTrx) {
-    fallbackReply = `ধন্যবাদ! আপনার পেমেন্ট TrxID (${detectedTrx}) পাওয়া গেছে। আমাদের বিলিং টিম যাচাই করে শীঘ্রই আপডেট জানিয়ে দেবে। — ${biz}`;
-    createTicket = true;
-    ticketCategory = 'payment_verification';
-  } else if (/প্যাকেজ|package|price|plan|mbps|রেট/i.test(messageText)) {
-    const activePkgs = (config.ispPackages || []).filter((p) => p.active);
-    if (activePkgs.length > 0) {
-      fallbackReply =
-        `${biz} ইন্টারনেট প্যাকেজসমূহ:\n` +
-        activePkgs
-          .slice(0, 8)
-          .map((p) => `• ${p.name}: ${p.speedMbps} Mbps — ৳${p.monthlyPrice}/মাস`)
-          .join('\n') +
-        `\nনতুন সংযোগের জন্য আপনার এলাকা ও নাম্বার জানান।`;
-    } else {
-      fallbackReply = `${biz}-এ স্বাগতম! প্যাকেজ ও নতুন সংযোগের তথ্যের জন্য আপনার এলাকা লিখুন, আমাদের টিম শীঘ্রই জানাবে।`;
-    }
-  } else if (customerContext?.found && /বিল|bill|due|status|net|লাইন|check|মেয়াদ/i.test(messageText)) {
-    fallbackReply =
-      `অ্যাকাউন্ট তথ্য (${customerContext.username}):\n` +
-      `• অবস্থা: ${customerContext.billingStatus || '-'} (লাইন: ${customerContext.onlineStatus}, ONU: ${customerContext.onuStatus})\n` +
-      `• বকেয়া/বিল: ${customerContext.dueAmount || '-'}\n` +
-      `• মেয়াদ: ${customerContext.expiredDate || '-'}` +
-      (config.messaging?.bkashMerchantNumber
-        ? `\nbKash: ${config.messaging.bkashMerchantNumber}`
-        : '');
-  } else if (/লাল\s*বাতি|নেট\s*নাই|নেট\s*চলছে\s*না|slow|los|complaint|problem|সমস্যা/i.test(messageText)) {
-    fallbackReply = `দুঃখিত সমস্যার জন্য। আপনার মেসেজটি আমাদের টেকনিক্যাল সাপোর্ট টিমের কাছে টিকেট হিসেবে পাঠানো হয়েছে — শীঘ্রই টেকনিশিয়ান যোগাযোগ করবে।`;
-    createTicket = true;
-    ticketCategory = 'technical_support';
-  } else if (config.outageNotice?.enabled) {
-    fallbackReply = `${config.outageNotice.area ? `${config.outageNotice.area} এলাকায় ` : ''}${config.outageNotice.message}${config.outageNotice.eta ? ` (সম্ভাব্য সমাধান: ${config.outageNotice.eta})` : ''}।`;
-  } else {
-    fallbackReply = `আসসালামু আলাইকুম, ${biz}-এ যোগাযোগ করার জন্য ধন্যবাদ! আপনার PPPoE ইউজারনেম বা কী সহায়তা লাগবে (বিল, লাইন চেক, নতুন প্যাকেজ, বা সাপোর্ট) তা লিখুন।`;
-  }
-
-  appendConversationTurn(convKey, 'agent', fallbackReply);
+  appendConversationTurn(convKey, 'agent', localPlan.replyText);
   return {
-    replyText: fallbackReply,
-    createTicket,
-    ticketCategory,
-    ticketSeverity: createTicket ? 'high' : 'low',
-    ticketSummary: `WhatsApp message from ${pushName || senderPhone}: ${messageText.slice(0, 260)}`,
-    ...(detectedTrx ? { trxIdSubmitted: detectedTrx } : {}),
+    replyText: localPlan.replyText,
+    createTicket: localPlan.createTicket,
+    ticketCategory: localPlan.ticketCategory,
+    ticketSeverity: localPlan.ticketSeverity,
+    ticketSummary: localPlan.ticketSummary,
+    ...(localPlan.trxIdSubmitted
+      ? { trxIdSubmitted: localPlan.trxIdSubmitted }
+      : {}),
+    ...(localPlan.detectedAmount
+      ? { detectedAmount: localPlan.detectedAmount }
+      : {}),
+    ...(localPlan.detectedProvider
+      ? { detectedProvider: localPlan.detectedProvider }
+      : {}),
+    ...(localPlan.mikrotikAction
+      ? { mikrotikAction: localPlan.mikrotikAction }
+      : {}),
+    ...(localPlan.detectedCustomerName
+      ? { detectedCustomerName: localPlan.detectedCustomerName }
+      : {}),
+    ...(localPlan.detectedAddress
+      ? { detectedAddress: localPlan.detectedAddress }
+      : {}),
   };
 }

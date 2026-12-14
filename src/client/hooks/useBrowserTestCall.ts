@@ -4,8 +4,44 @@ interface WakeLockSentinelLike {
   release: () => Promise<void>;
 }
 
-export function useBrowserTestCall(sendWs: (payload: unknown) => void) {
+interface BrowserTestCallOptions {
+  languageMode?: 'bilingual' | 'bn' | 'en';
+  enableSpeechRecognition?: boolean;
+  allowMiclessFallback?: boolean;
+}
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  0: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+export function useBrowserTestCall(
+  sendWs: (payload: unknown) => void,
+  options?: BrowserTestCallOptions
+) {
   const [isTesting, setIsTesting] = useState(false);
+  const [micActive, setMicActive] = useState(false);
+  const [micNotice, setMicNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const inputCtxRef = useRef<AudioContext | null>(null);
@@ -16,6 +52,79 @@ export function useBrowserTestCall(sendWs: (payload: unknown) => void) {
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const isTestingRef = useRef(false);
+  const sendWsRef = useRef(sendWs);
+  sendWsRef.current = sendWs;
+
+  const enableSpeechRecognition = Boolean(options?.enableSpeechRecognition);
+  const allowMiclessFallback = Boolean(
+    options?.allowMiclessFallback ?? options?.enableSpeechRecognition
+  );
+  const speechLang = options?.languageMode === 'en' ? 'en-US' : 'bn-BD';
+
+  // Run browser Web Speech API transcription when Direct Server Mode is active and mic is permitted
+  useEffect(() => {
+    if (!isTesting || !enableSpeechRecognition || !micActive) return;
+    const win = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionLike;
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+    };
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechRec) return;
+
+    let stopped = false;
+    let restartTimer: ReturnType<typeof setTimeout> | null = null;
+    const recognition = new SpeechRec();
+    recognition.continuous = true;
+    recognition.interimResults = false;
+    recognition.lang = speechLang;
+
+    recognition.onresult = (event) => {
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const res = event.results[i];
+        if (!res?.isFinal) continue;
+        const transcript = res[0]?.transcript?.trim();
+        if (transcript && isTestingRef.current) {
+          sendWsRef.current({ type: 'test:text', text: transcript });
+        }
+      }
+    };
+
+    recognition.onerror = () => {
+      // Ignore transient no-speech / network recognition errors
+    };
+
+    recognition.onend = () => {
+      if (!stopped && isTestingRef.current) {
+        restartTimer = setTimeout(() => {
+          if (stopped || !isTestingRef.current) return;
+          try {
+            recognition.start();
+          } catch {
+            // ignore already-started errors
+          }
+        }, 300);
+      }
+    };
+
+    try {
+      recognition.start();
+    } catch {
+      // ignore if unsupported or blocked
+    }
+
+    return () => {
+      stopped = true;
+      if (restartTimer) clearTimeout(restartTimer);
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      try {
+        recognition.stop();
+      } catch {
+        // ignore
+      }
+    };
+  }, [isTesting, enableSpeechRecognition, micActive, speechLang]);
 
   const requestWakeLock = useCallback(async () => {
     try {
@@ -61,6 +170,8 @@ export function useBrowserTestCall(sendWs: (payload: unknown) => void) {
     (notifyServer = true) => {
       isTestingRef.current = false;
       setIsTesting(false);
+      setMicActive(false);
+      setMicNotice(null);
       releaseWakeLock();
 
       if (notifyServer) {
@@ -108,30 +219,68 @@ export function useBrowserTestCall(sendWs: (payload: unknown) => void) {
 
   const startTestCall = useCallback(async (contactId?: string) => {
     setError(null);
+    setMicNotice(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          sampleRate: 16000,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      streamRef.current = stream;
-
-      const inputCtx = new AudioContext({ sampleRate: 16000 });
       const outputCtx = new AudioContext({ sampleRate: 24000 });
-      if (inputCtx.state === 'suspended') await inputCtx.resume();
       if (outputCtx.state === 'suspended') await outputCtx.resume();
-      inputCtxRef.current = inputCtx;
       outputCtxRef.current = outputCtx;
       nextStartTimeRef.current = outputCtx.currentTime;
+
+      let stream: MediaStream | null = null;
+      let micErrorMsg: string | null = null;
+
+      if (!navigator.mediaDevices?.getUserMedia) {
+        micErrorMsg = 'Browser microphone API is unavailable in this view.';
+      } else {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              channelCount: 1,
+              sampleRate: 16000,
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+        } catch (micErr) {
+          micErrorMsg =
+            micErr instanceof Error
+              ? micErr.message
+              : 'Microphone permission denied';
+        }
+      }
+
+      if (!stream) {
+        if (allowMiclessFallback) {
+          setMicActive(false);
+          setMicNotice(
+            `Mic blocked (${micErrorMsg || 'Permission denied'}) — Test Call started in Speaker + Keypad/Text mode. You can type caller messages or press DTMF buttons below, or allow Microphone in Chrome site settings.`
+          );
+          isTestingRef.current = true;
+          setIsTesting(true);
+          void requestWakeLock();
+          sendWs(
+            contactId
+              ? { type: 'test:start', contactId }
+              : { type: 'test:start' }
+          );
+          return;
+        }
+        throw new Error(
+          `Microphone access blocked (${micErrorMsg || 'Permission denied'}). Allow Microphone permission in browser site settings, or switch AI Engine to Direct Server Mode to test without a microphone.`
+        );
+      }
+
+      streamRef.current = stream;
+      const inputCtx = new AudioContext({ sampleRate: 16000 });
+      if (inputCtx.state === 'suspended') await inputCtx.resume();
+      inputCtxRef.current = inputCtx;
 
       const source = inputCtx.createMediaStreamSource(stream);
       const processor = inputCtx.createScriptProcessor(2048, 1, 1);
       processorRef.current = processor;
 
+      setMicActive(true);
       isTestingRef.current = true;
       setIsTesting(true);
       void requestWakeLock();
@@ -157,7 +306,7 @@ export function useBrowserTestCall(sendWs: (payload: unknown) => void) {
       setError(msg);
       stopTestCall(false);
     }
-  }, [requestWakeLock, sendWs, stopTestCall]);
+  }, [allowMiclessFallback, requestWakeLock, sendWs, stopTestCall]);
 
   const playPcm24kBase64 = useCallback((b64: string) => {
     const ctx = outputCtxRef.current;
@@ -223,6 +372,8 @@ export function useBrowserTestCall(sendWs: (payload: unknown) => void) {
 
   return {
     isTesting,
+    micActive,
+    micNotice,
     testError: error,
     setTestError: setError,
     startTestCall,

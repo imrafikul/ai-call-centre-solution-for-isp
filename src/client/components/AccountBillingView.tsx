@@ -5,7 +5,6 @@ import {
   Check,
   KeyRound,
   Loader2,
-  Lock,
   LogOut,
   Power,
   RotateCcw,
@@ -96,6 +95,9 @@ export function AccountBillingView({
       const token = await getIdToken();
       if (!token) throw new Error('Authentication session expired.');
 
+      const hasNewSecret = personalToken.trim().length > 0;
+      const effectiveUsePersonalApi = personalEnabled || hasNewSecret;
+
       const res = await fetch('/api/account/personal-api', {
         method: 'POST',
         credentials: 'include',
@@ -105,10 +107,10 @@ export function AccountBillingView({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          usePersonalApi: personalEnabled,
+          usePersonalApi: effectiveUsePersonalApi,
           personalApiLabel: personalLabel,
           webhookUrl: webhookUrl.trim(),
-          ...(personalToken.trim()
+          ...(hasNewSecret
             ? {
                 personalSecret: personalToken.trim(),
                 keyLabel: newKeyLabel.trim() || undefined,
@@ -124,6 +126,9 @@ export function AccountBillingView({
 
       const updatedStatus = (await res.json()) as PersonalApiServerStatus;
       onPersonalApiChanged(updatedStatus);
+      if (effectiveUsePersonalApi && !personalEnabled) {
+        setPersonalEnabled(true);
+      }
       setPersonalToken('');
       setNewKeyLabel('');
       setApiNotice(
@@ -260,7 +265,7 @@ export function AccountBillingView({
             Account, License &amp; Personal API
           </h2>
           <p className="mt-1 text-sm text-slate-500">
-            Manage your 1-month free trial, activate license keys, and configure admin-authorized personal API connections.
+            Manage your trial/license, add personal API keys, or automatically use the shared system failover pool.
           </p>
         </div>
         {onSignOut && (
@@ -314,21 +319,18 @@ export function AccountBillingView({
 
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500">
-            Personal API Permission
+            API Key Pool Access
           </div>
-          <div className="mt-1.5 text-sm font-semibold text-slate-900">
-            {account.allowPersonalApi ? (
-              <span className="text-emerald-700">Granted by Admin</span>
-            ) : (
-              <span className="text-slate-600">Standard Managed</span>
-            )}
+          <div className="mt-1.5 text-sm font-semibold text-emerald-700">
+            Open for Everyone
           </div>
           <div className="mt-0.5 text-xs text-slate-500">
-            {account.allowPersonalApi
-              ? personalApiStatus.usePersonalApi
-                ? 'Using personal connection'
-                : 'Available to connect below'
-              : 'Request admin access to connect personal API'}
+            {(personalApiStatus.activeKeyCount ?? 0) > 0 &&
+            personalApiStatus.usePersonalApi
+              ? `Using ${personalApiStatus.activeKeyCount} personal key(s) + shared backup`
+              : (personalApiStatus.sharedHealthyKeyCount ?? 0) > 0
+                ? `Auto-using ${personalApiStatus.sharedHealthyKeyCount} shared key(s)`
+                : 'Add personal keys below or use shared backup'}
           </div>
         </div>
       </div>
@@ -396,40 +398,30 @@ export function AccountBillingView({
           )}
         </section>
 
-        {/* Personal API Connector (Admin-Gated) */}
+        {/* Personal API Connector (Open to All Accounts) */}
         <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
           <div className="border-b border-slate-100 pb-4">
             <h3 className="text-base font-semibold text-slate-900">
-              Personal API Connection
+              Personal &amp; Shared API Pool
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              Connect your own external provider credential or CRM webhook when authorized by an administrator.
+              Anyone can add personal API keys. Valid keys work automatically across all accounts as failover, and keys failing over 2 days (48h) auto-remove.
             </p>
           </div>
 
-          {!account.allowPersonalApi ? (
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-6 text-center space-y-2">
-              <Lock className="h-5 w-5 text-slate-400 mx-auto" />
-              <p className="text-sm font-medium text-slate-900">
-                Admin Authorization Required
-              </p>
-              <p className="text-xs text-slate-500 leading-relaxed max-w-sm mx-auto">
-                Your workspace currently uses the platform-managed voice engine. Ask your administrator to enable Personal API Access for{' '}
-                <span className="font-mono text-slate-700">{account.email}</span>{' '}
-                in the Admin Panel.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-4">
+          <div className="space-y-4">
               <form onSubmit={handleSavePersonalApi} className="space-y-4">
-                <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50/50 px-3.5 py-2.5 text-xs text-emerald-800">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/50 px-3.5 py-2.5 text-xs text-emerald-800">
                   <span className="inline-flex items-center gap-1.5 font-medium">
-                    <ShieldCheck className="h-4 w-4" />
-                    Unlimited Auto-Failover Pool Enabled
+                    <ShieldCheck className="h-4 w-4 shrink-0" />
+                    Auto-Failover Pool Active
                   </span>
                   <span className="font-mono">
                     {personalApiStatus.healthyKeyCount ?? 0}/
-                    {personalApiStatus.activeKeyCount ?? 0} ready
+                    {personalApiStatus.activeKeyCount ?? 0} personal
+                    {(personalApiStatus.sharedActiveKeyCount ?? 0) > 0
+                      ? ` · ${personalApiStatus.sharedHealthyKeyCount ?? 0}/${personalApiStatus.sharedActiveKeyCount} shared ready`
+                      : ''}
                   </span>
                 </div>
 
@@ -595,6 +587,17 @@ export function AccountBillingView({
                               {' · '}
                               {item.successCount} ok / {item.failureCount} fail
                             </p>
+                            {item.failingSince && (
+                              <p
+                                className="mt-0.5 text-[11px] text-amber-700 truncate"
+                                title={item.lastError || undefined}
+                              >
+                                Failing since {formatBstDate(item.failingSince)}
+                                {item.autoRemoveAt
+                                  ? ' · auto-removes after 48h failure'
+                                  : ''}
+                              </p>
+                            )}
                           </div>
                           <div className="flex shrink-0 items-center gap-1">
                             <button
@@ -653,7 +656,6 @@ export function AccountBillingView({
                 </div>
               )}
             </div>
-          )}
         </section>
       </div>
     </div>

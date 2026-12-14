@@ -317,23 +317,6 @@ export function AdminPanelView({
     );
   };
 
-  const handleTogglePersonalApi = async (target: UserAccount) => {
-    setBusyUid(target.uid);
-    setErrorMsg(null);
-    try {
-      const token = await getIdToken();
-      const nextAllow = !target.allowPersonalApi;
-      const updated = await adminUpdateUserAccess(token, target.uid, {
-        allowPersonalApi: nextAllow,
-      });
-      setUsers((prev) => prev.map((u) => (u.uid === target.uid ? updated : u)));
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed updating user.');
-    } finally {
-      setBusyUid(null);
-    }
-  };
-
   const handleExtend30Days = async (target: UserAccount) => {
     setBusyUid(target.uid);
     setErrorMsg(null);
@@ -471,7 +454,7 @@ export function AdminPanelView({
               Unlimited Gemini API Failover Pool &amp; Webhook
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              Add unlimited encrypted Gemini API keys (single or bulk). If any key fails or hits its quota limit, calls seamlessly switch to the next healthy key with zero downtime.
+              Add unlimited encrypted Gemini API keys (single or bulk). Valid keys automatically serve everyone as failover, and keys failing continuously for over 2 days (48h) auto-remove.
             </p>
           </div>
           {targetApiStatus && (
@@ -1002,19 +985,10 @@ export function AdminPanelView({
                       {formatBstDate(u.licenseExpiresAt)}
                     </td>
                     <td className="px-4 py-3">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleTogglePersonalApi(u)}
-                        className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                          u.allowPersonalApi
-                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
-                            : 'bg-slate-100 text-slate-600 border border-slate-200 hover:bg-slate-200'
-                        }`}
-                      >
+                      <span className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">
                         <KeyRound className="h-3 w-3" />
-                        {u.allowPersonalApi ? 'Granted' : 'Restricted'}
-                      </button>
+                        Open for All
+                      </span>
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap">
                       {isResetting ? (

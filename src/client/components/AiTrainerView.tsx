@@ -9,15 +9,30 @@ import {
   Package,
   Plus,
   Search,
+  Send,
   Trash2,
 } from 'lucide-react';
 import type {
+  AiEngineMode,
   AiTrainerProfile,
   AiTrainingItem,
   IspPackageItem,
   TrainerCategory,
   TrainerSpeakingStyle,
 } from '../../shared/types.ts';
+import { BENGALI_ISP_TRAINING_PRESETS } from '../../shared/bengaliPresets.ts';
+
+interface TrainedReplyTestResult {
+  replyText: string;
+  matchedRuleQuestion?: string;
+  matchSource: string;
+  createTicket: boolean;
+  ticketCategory: string;
+  transferRequested?: boolean;
+  transferDepartment?: string;
+  trxIdSubmitted?: string;
+  mikrotikAction?: string;
+}
 
 interface AiTrainerViewProps {
   profile: AiTrainerProfile;
@@ -26,6 +41,9 @@ interface AiTrainerViewProps {
   coverageAreas: string[];
   isTesting: boolean;
   accountExpired: boolean;
+  aiEngineMode?: AiEngineMode;
+  geminiApiKeyConfigured?: boolean;
+  authFetch?: (url: string, init?: RequestInit) => Promise<Response>;
   onSaveProfile: (profile: AiTrainerProfile) => Promise<void>;
   onUpsertItem: (item: AiTrainingItem) => Promise<void>;
   onDeleteItem: (itemId: string) => Promise<void>;
@@ -75,48 +93,7 @@ const SPEAKING_STYLES: Array<{
   },
 ];
 
-const QUICK_PRESETS: Array<{
-  label: string;
-  category: TrainerCategory;
-  question: string;
-  answer: string;
-}> = [
-  {
-    label: 'bKash / Bill Payment',
-    category: 'billing',
-    question: 'বিল কিভাবে পরিশোধ করবো? বিকাশ বা নগদ নাম্বার কত?',
-    answer:
-      'কাস্টমারকে বলবে: আমাদের বিকাশ মার্চেন্ট নম্বর 017XXXXXXXX-এ Payment অপশন থেকে রেফারেন্সে আপনার ইউজারনেম দিয়ে বিল পরিশোধ করতে পারবেন। পেমেন্ট করার ৫ মিনিটের মধ্যে লাইন অটো চালু হয়ে যাবে।',
-  },
-  {
-    label: 'Internet Slow / Line Down',
-    category: 'support',
-    question: 'নেট চলছে না / ইন্টারনেট খুব স্লো / লাল বাতি জ্বলছে',
-    answer:
-      'প্রথমে বিনয়ের সাথে ইউজারনেম এবং রাউটার/ONU-তে লাল বাতি (LOS) জ্বলছে কিনা জিজ্ঞেস করবে। এরপর রাউটার ১ মিনিট বন্ধ করে আবার চালু করতে বলবে। তাতেও ঠিক না হলে report_customer_complaint টুল দিয়ে কমপ্লেইন লগ করে বলবে টেকনিশিয়ান দ্রুত যোগাযোগ করবে।',
-  },
-  {
-    label: 'Packages & Pricing',
-    category: 'sales',
-    question: 'নতুন লাইন নিতে চাই / ইন্টারনেট প্যাকেজ ও দাম কত?',
-    answer:
-      'আমাদের প্যাকেজগুলো সুন্দর করে বলবে: ১০ Mbps ৫০০ টাকা, ১৫ Mbps ৭০০ টাকা, ২০ Mbps ১০০০ টাকা প্রতি মাসে। সংযোগ চার্জ ৫০০ টাকা। নতুন লাইন নিতে চাইলে নাম, ঠিকানা ও মোবাইল নম্বর নিয়ে সাথে সাথে notify_team_telegram টুল দিয়ে সেলস টিমকে জানাবে।',
-  },
-  {
-    label: 'Office Hours & Location',
-    category: 'general',
-    question: 'আপনাদের অফিস কোথায়? কখন খোলা থাকে?',
-    answer:
-      'বলবে: আমাদের অফিস সকাল ৯টা থেকে রাত ১০টা পর্যন্ত প্রতিদিন খোলা থাকে, আর কল সাপোর্ট ২৪ ঘণ্টা চালু আছে। অফিসের ঠিকানা: বাড্ডা, ঢাকা।',
-  },
-  {
-    label: 'Talk to Human Agent',
-    category: 'policy',
-    question: 'আমি মানুষের সাথে / ম্যানেজারের সাথে কথা বলতে চাই',
-    answer:
-      'বিনয়ের সাথে বলবে: অবশ্যই, আমি এখনই আপনাকে আমাদের সাপোর্ট প্রতিনিধির সাথে কানেক্ট করে দিচ্ছি, দয়া করে একটু লাইনে থাকুন — এরপর সাথে সাথে transfer_to_human টুল কল করবে।',
-  },
-];
+const QUICK_PRESETS = BENGALI_ISP_TRAINING_PRESETS.slice(0, 6);
 
 function createTrainingId(): string {
   const rand = Math.random().toString(36).slice(2, 8);
@@ -130,6 +107,9 @@ export function AiTrainerView({
   coverageAreas,
   isTesting,
   accountExpired,
+  aiEngineMode = 'auto',
+  geminiApiKeyConfigured = false,
+  authFetch,
   onSaveProfile,
   onUpsertItem,
   onDeleteItem,
@@ -146,6 +126,15 @@ export function AiTrainerView({
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const [itemError, setItemError] = useState<string | null>(null);
   const [itemSuccess, setItemSuccess] = useState<string | null>(null);
+
+  // Zero-API Trained Reply Simulator state
+  const [simQuery, setSimQuery] = useState('');
+  const [simHint, setSimHint] = useState('');
+  const [simBusy, setSimBusy] = useState(false);
+  const [simError, setSimError] = useState<string | null>(null);
+  const [simResult, setSimResult] = useState<TrainedReplyTestResult | null>(
+    null
+  );
 
   // List filter & search state
   const [searchQuery, setSearchQuery] = useState('');
@@ -297,19 +286,33 @@ export function AiTrainerView({
     setItemError(null);
     try {
       const nowIso = new Date().toISOString();
-      const starters: AiTrainingItem[] = QUICK_PRESETS.slice(0, 3).map(
-        (preset, idx) => ({
-          id: `qa_starter_${Date.now().toString(36)}_${idx}`,
-          question: preset.question,
-          answer: preset.answer,
-          category: preset.category,
-          enabled: true,
-          updatedAt: nowIso,
-        })
+      const existingIds = new Set(items.map((i) => i.id));
+      const existingQuestions = new Set(
+        items.map((i) => i.question.trim().toLowerCase())
       );
+      const missingPresets = BENGALI_ISP_TRAINING_PRESETS.filter(
+        (preset) =>
+          !existingIds.has(`qa_${preset.idSuffix}`) &&
+          !existingQuestions.has(preset.question.trim().toLowerCase())
+      );
+
+      if (missingPresets.length === 0) {
+        setItemSuccess('সবগুলো বাংলা ISP ট্রেনিং নিয়ম আগেই যোগ করা আছে।');
+        setTimeout(() => setItemSuccess(null), 4000);
+        return;
+      }
+
+      const starters: AiTrainingItem[] = missingPresets.map((preset) => ({
+        id: `qa_${preset.idSuffix}`,
+        question: preset.question,
+        answer: preset.answer,
+        category: preset.category,
+        enabled: true,
+        updatedAt: nowIso,
+      }));
       await onBulkAddItems(starters);
       setItemSuccess(
-        'Added 3 editable starter rules — edit your bKash number & package prices anytime.'
+        `বাংলা ISP ট্রেনিং প্যাক থেকে ${starters.length}টি নতুন নিয়ম যোগ হয়েছে — যেকোনো নিয়ম Edit করে কাস্টমাইজ করতে পারবেন।`
       );
       setTimeout(() => setItemSuccess(null), 5000);
     } catch (err) {
@@ -500,6 +503,40 @@ export function AiTrainerView({
     }
   };
 
+  const handleTestTrainedReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = simQuery.trim();
+    if (!clean || !authFetch) return;
+    setSimBusy(true);
+    setSimError(null);
+    try {
+      const res = await authFetch('/api/trainer/test-reply', {
+        method: 'POST',
+        body: JSON.stringify({
+          queryText: clean,
+          ...(simHint.trim() ? { customerHint: simHint.trim() } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          (data as { error?: string }).error || 'Failed testing trained reply.'
+        );
+      }
+      setSimResult(data as TrainedReplyTestResult);
+    } catch (err) {
+      setSimError(
+        err instanceof Error ? err.message : 'Failed testing trained reply.'
+      );
+    } finally {
+      setSimBusy(false);
+    }
+  };
+
+  const isDirectServerActive =
+    aiEngineMode === 'direct_server' ||
+    (aiEngineMode === 'auto' && !geminiApiKeyConfigured);
+
   return (
     <div className="space-y-8 max-w-5xl">
       {/* Page Header */}
@@ -508,8 +545,8 @@ export function AiTrainerView({
           <h2 className="text-xl font-semibold text-slate-900">AI Trainer</h2>
           <p className="text-sm text-slate-500 max-w-2xl">
             No prompt engineering needed — just write what callers ask and what
-            the AI should answer or do. The AI understands Bengali, English, and
-            Banglish variations automatically on every call.
+            the AI should answer or do. The server understands Bengali, English,
+            and Banglish variations automatically on calls and WhatsApp.
           </p>
         </div>
 
@@ -536,6 +573,17 @@ export function AiTrainerView({
           )}
         </button>
       </div>
+
+      {isDirectServerActive && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-5 py-3.5 text-xs text-emerald-950">
+          <span className="font-semibold">
+            Direct Server Engine Active (Zero Gemini API Required):
+          </span>{' '}
+          All incoming/outbound SIP calls, keypad menus (DTMF), and WhatsApp
+          messages are handled directly by your server using your trained Q&amp;A
+          rules, packages, coverage areas, and SmartISP/MikroTik checks below.
+        </div>
+      )}
 
       {/* Section 1: Quick Q&A & Instruction Composer */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
@@ -682,6 +730,100 @@ export function AiTrainerView({
         </form>
       </section>
 
+      {/* Zero-API Trained Reply Simulator */}
+      {authFetch && (
+        <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Test Trained Reply (Zero-API Server Simulator)
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Type any Bangla, Banglish, or English customer message to test
+                how the direct server responds using your rules without Gemini API.
+              </p>
+            </div>
+          </div>
+
+          <form
+            onSubmit={handleTestTrainedReply}
+            className="grid grid-cols-1 gap-2.5 sm:grid-cols-12"
+          >
+            <input
+              type="text"
+              value={simQuery}
+              onChange={(e) => setSimQuery(e.target.value)}
+              placeholder="e.g. Amar net slow / বিকাশ নাম্বার কত? / মিরপুর ১০ এ নতুন লাইন নেবো"
+              className="sm:col-span-7 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+            <input
+              type="text"
+              value={simHint}
+              onChange={(e) => setSimHint(e.target.value)}
+              placeholder="Optional phone or PPPoE user"
+              className="sm:col-span-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={simBusy || !simQuery.trim()}
+              className="sm:col-span-2 inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              {simBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              Test Reply
+            </button>
+          </form>
+
+          {simError && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-700">
+              {simError}
+            </div>
+          )}
+
+          {simResult && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-2">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-slate-600">
+                <span className="rounded bg-white border border-slate-200 px-2 py-0.5 font-mono text-slate-800">
+                  Source: {simResult.matchSource}
+                </span>
+                {simResult.matchedRuleQuestion && (
+                  <span className="text-emerald-700">
+                    Matched Rule: &ldquo;{simResult.matchedRuleQuestion.slice(0, 70)}&rdquo;
+                  </span>
+                )}
+                {simResult.createTicket && (
+                  <span className="text-amber-700">
+                    Ticket: {simResult.ticketCategory}
+                  </span>
+                )}
+                {simResult.trxIdSubmitted && (
+                  <span className="font-mono text-emerald-700">
+                    TrxID: {simResult.trxIdSubmitted}
+                  </span>
+                )}
+                {simResult.transferRequested && (
+                  <span className="text-indigo-700">
+                    Transfer: {simResult.transferDepartment || 'default'}
+                  </span>
+                )}
+                {simResult.mikrotikAction &&
+                  simResult.mikrotikAction !== 'none' && (
+                    <span className="text-purple-700">
+                      MikroTik: {simResult.mikrotikAction}
+                    </span>
+                  )}
+              </div>
+              <p className="text-sm text-slate-900 whitespace-pre-line leading-relaxed">
+                {simResult.replyText}
+              </p>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Section 2: Trained Q&A Knowledge List */}
       <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-6 py-4">
@@ -690,6 +832,14 @@ export function AiTrainerView({
           </h3>
 
           <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={savingItem}
+              onClick={() => void handleLoadStarterPack()}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              + বাংলা ISP প্যাক লোড ({BENGALI_ISP_TRAINING_PRESETS.length} নিয়ম)
+            </button>
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
               <input
@@ -726,8 +876,8 @@ export function AiTrainerView({
               No Q&amp;A training rules added yet
             </p>
             <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-              Add your first question &amp; answer above, or load 3 editable ISP
-              starter examples to get started right away.
+              Add your first question &amp; answer above, or load the full
+              Bangladeshi Bengali ISP pack ({BENGALI_ISP_TRAINING_PRESETS.length} rules) right away.
             </p>
             <button
               type="button"
@@ -735,7 +885,7 @@ export function AiTrainerView({
               onClick={() => void handleLoadStarterPack()}
               className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
             >
-              Load 3 Starter Q&amp;A Examples
+              Load Full Bangla ISP Pack ({BENGALI_ISP_TRAINING_PRESETS.length} Rules)
             </button>
           </div>
         ) : filteredItems.length === 0 ? (

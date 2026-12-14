@@ -2,9 +2,13 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { resolveServerEnvGeminiKeys } from '../ai/GeminiKeyPool.ts';
-import { getDecryptedTenantKeyPool } from './tenantSecrets.ts';
+import {
+  getDecryptedTenantKeyPool,
+  hasAnyUsablePoolKey,
+} from './tenantSecrets.ts';
 import type {
   AgentConfig,
+  AiEngineMode,
   AiTrainerProfile,
   AiTrainingItem,
   CallHistoryRecord,
@@ -21,6 +25,10 @@ import type {
   TrainerSpeakingStyle,
   ZoneRouteRule,
 } from '../../shared/types.ts';
+import {
+  DEFAULT_BENGALI_FALLBACK,
+  buildDefaultBengaliTrainingItems,
+} from '../../shared/bengaliPresets.ts';
 import { normalizeTelegramChatId } from '../notifications/telegram.ts';
 import {
   getDefaultMessagingConfig,
@@ -43,11 +51,11 @@ export const AVAILABLE_VOICES = [
   { id: 'Fenrir', name: 'Fenrir', tone: 'Deep, steady male voice' },
 ];
 
-export const DEFAULT_SYSTEM_PROMPT = `You are a polite, helpful customer support voice assistant answering live phone calls.
-- Speak naturally in Bengali (বাংলা) or English, matching whichever language the caller uses (and handle Banglish smoothly).
-- Keep your spoken responses concise, clear, and conversational (1 to 3 short sentences at a time), because this is a real-time phone call.
+export const DEFAULT_SYSTEM_PROMPT = `You are a polite, helpful Bangladeshi ISP customer support voice assistant answering live phone calls.
+- Speak naturally in warm, everyday Bangladeshi Bengali (বাংলাদেশি স্বতঃস্ফূর্ত ও ভদ্র কথ্য বাংলা — যেমন: "আসসালামু আলাইকুম", "জি", "ভাইয়া/স্যার", "বিকাশ", "নগদ", "রাউটার", "লাল বাতি/লস", "ইউজারনেম") whenever the caller speaks Bengali or Banglish. Switch to English only if the caller speaks full English.
+- Avoid stiff, overly formal, or bookish translation Bengali; keep spoken responses crisp and natural (1 to 3 short sentences at a time).
 - Never read out markdown symbols, asterisks, bullet points, or URLs.
-- If the caller asks to speak with a human agent, supervisor, or technical specialist, immediately call the transfer_to_human tool and tell the caller you are transferring them now.`;
+- If the caller asks to speak with a human agent, supervisor, or technical specialist, immediately call the transfer_to_human tool and tell the caller in Bengali that you are transferring them now.`;
 
 export function assertValidTenantUid(uid: string): string {
   const clean = String(uid || '').trim();
@@ -300,11 +308,11 @@ export function sanitizeSmartIspConfig(
 export function getDefaultTrainerProfile(): AiTrainerProfile {
   return {
     businessName: '',
-    agentPersona: 'Polite customer support voice assistant',
+    agentPersona: 'ভদ্র ও সহায়ক বাংলাদেশি আইএসপি কাস্টমার সাপোর্ট অ্যাসিস্ট্যান্ট',
     speakingStyle: 'polite_short',
-    fallbackInstruction:
-      'If a caller asks something not covered in the training list, politely say you will check with the support team or offer to transfer them to a human representative.',
-    generalRules: '',
+    fallbackInstruction: DEFAULT_BENGALI_FALLBACK,
+    generalRules:
+      'সবসময় আসসালামু আলাইকুম দিয়ে ভদ্র ও সহজ বাংলাদেশি বাংলায় কথা বলবে। বাংলা বা বাংলিশে প্রশ্ন করলে সবসময় স্বাভাবিক বাংলাতেই উত্তর দেবে।',
   };
 }
 
@@ -659,12 +667,13 @@ function getDefaultConfig(): AgentConfig {
     registerExpiresSec: 120,
     voiceName: 'Kore',
     languageMode: 'bilingual',
+    aiEngineMode: 'auto',
     transferExtension: '101',
     transferMode: 'bridge',
     departmentExtensions: getDefaultDepartmentExtensions(),
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
     trainerProfile: getDefaultTrainerProfile(),
-    trainingItems: [],
+    trainingItems: buildDefaultBengaliTrainingItems(),
     bargeInSensitivity: 'medium',
     tokenSaverEnabled: true,
     silenceHangupSec: 30,
@@ -732,6 +741,11 @@ export function loadConfig(uid: string): AgentConfig {
         parsed.languageMode === 'bn' || parsed.languageMode === 'en'
           ? parsed.languageMode
           : 'bilingual',
+      aiEngineMode:
+        parsed.aiEngineMode === 'direct_server' ||
+        parsed.aiEngineMode === 'gemini_live'
+          ? (parsed.aiEngineMode as AiEngineMode)
+          : 'auto',
       bargeInSensitivity:
         parsed.bargeInSensitivity === 'low' ||
         parsed.bargeInSensitivity === 'high'
@@ -878,6 +892,12 @@ export function saveConfig(
       incoming.languageMode === 'bn' || incoming.languageMode === 'en'
         ? incoming.languageMode
         : 'bilingual',
+    aiEngineMode:
+      incoming.aiEngineMode === 'direct_server' ||
+      incoming.aiEngineMode === 'gemini_live' ||
+      incoming.aiEngineMode === 'auto'
+        ? incoming.aiEngineMode
+        : current.aiEngineMode || 'auto',
     transferExtension: String(
       incoming.transferExtension ?? current.transferExtension
     ).trim(),
@@ -1037,9 +1057,10 @@ export function toPublicConfig(config: AgentConfig): PublicAgentConfig {
     ),
     geminiApiKeyConfigured: Boolean(
       resolveServerEnvGeminiKeys().length > 0 ||
+        hasAnyUsablePoolKey() ||
         (() => {
           const platformPool = getDecryptedTenantKeyPool('__platform__', 'platform');
-          return platformPool.usePersonalApi && platformPool.keys.length > 0;
+          return platformPool.keys.length > 0;
         })()
     ),
     smartIsp: {

@@ -19,6 +19,7 @@ export interface RtpSessionOptions {
   telephoneEventPt: number | null;
   onAudio16k: (pcm16k: Int16Array, rmsEnergy: number) => void;
   onAudio8k?: (pcm8k: Int16Array) => void;
+  onDtmfDigit?: (digit: string) => void;
   onSymmetricNatLatched?: (newEndpoint: string) => void;
   onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
 }
@@ -36,6 +37,7 @@ export class RtpSession {
   private telephoneEventPt: number | null;
   private readonly onAudio16k: (pcm16k: Int16Array, rmsEnergy: number) => void;
   private onAudio8k?: (pcm8k: Int16Array) => void;
+  private readonly onDtmfDigit?: (digit: string) => void;
   private readonly onSymmetricNatLatched?: (newEndpoint: string) => void;
   private readonly onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
 
@@ -57,6 +59,8 @@ export class RtpSession {
   private rxPackets = 0;
   private txPackets = 0;
   private pinholeTimers: NodeJS.Timeout[] = [];
+  private lastDtmfTimestamp = -1;
+  private lastDtmfEmittedAt = 0;
 
   constructor(options: RtpSessionOptions) {
     this.options = options;
@@ -67,6 +71,7 @@ export class RtpSession {
     this.telephoneEventPt = options.telephoneEventPt;
     this.onAudio16k = options.onAudio16k;
     this.onAudio8k = options.onAudio8k;
+    this.onDtmfDigit = options.onDtmfDigit;
     this.onSymmetricNatLatched = options.onSymmetricNatLatched;
     this.onLog = options.onLog;
 
@@ -299,8 +304,32 @@ export class RtpSession {
       this.symmetricLatched = true;
     }
 
-    // Ignore RFC 2833/4733 DTMF telephone-event packets
+    // Parse RFC 2833/4733 DTMF telephone-event packets
     if (this.telephoneEventPt !== null && pt === this.telephoneEventPt) {
+      if (end - offset >= 4 && this.onDtmfDigit) {
+        const eventCode = packet[offset];
+        const endFlag = (packet[offset + 1] & 0x80) !== 0;
+        const rtpTs = packet.readUInt32BE(4);
+        const now = Date.now();
+        if (
+          endFlag &&
+          (rtpTs !== this.lastDtmfTimestamp || now - this.lastDtmfEmittedAt > 250)
+        ) {
+          this.lastDtmfTimestamp = rtpTs;
+          this.lastDtmfEmittedAt = now;
+          const digit =
+            eventCode >= 0 && eventCode <= 9
+              ? String(eventCode)
+              : eventCode === 10
+                ? '*'
+                : eventCode === 11
+                  ? '#'
+                  : null;
+          if (digit) {
+            this.onDtmfDigit(digit);
+          }
+        }
+      }
       return;
     }
 

@@ -7,10 +7,14 @@ import type {
   PersonalApiServerStatus,
 } from '../../shared/types.ts';
 import {
+  deleteKeyHealth,
   getKeyHealthSnapshot,
   hashApiKey,
+  isKeyAuthCoolingDown,
+  isKeyEligibleForAutoRemoval,
   maskApiKey,
   parseRawApiKeyList,
+  registerAutoRemoveCallback,
   resetKeyHealth,
   resolveServerEnvGeminiKeys,
   type CandidateGeminiKey,
@@ -38,6 +42,9 @@ interface StoredTenantSecret {
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const SECRETS_PATH = path.join(DATA_DIR, 'tenant_secrets.json');
 const MASTER_KEY_PATH = path.join(DATA_DIR, '.master.key');
+
+let isPruning = false;
+let prunerStarted = false;
 
 function ensureDataDir(): void {
   if (!fs.existsSync(DATA_DIR)) {
@@ -138,9 +145,89 @@ function loadAllSecrets(): Record<string, StoredTenantSecret> {
 
 function saveAllSecrets(map: Record<string, StoredTenantSecret>): void {
   ensureDataDir();
-  fs.writeFileSync(SECRETS_PATH, JSON.stringify(map, null, 2), {
+  const tmpPath = `${SECRETS_PATH}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(map, null, 2), {
     mode: 0o600,
   });
+  fs.renameSync(tmpPath, SECRETS_PATH);
+}
+
+/**
+ * Automatically deletes any stored API key that has continuously failed for > 2 days (48 hours).
+ */
+export function pruneExpiredFailingKeys(onlyKeyHash?: string): number {
+  if (isPruning) return 0;
+  isPruning = true;
+  try {
+    const all = loadAllSecrets();
+    const removedHashes = new Set<string>();
+    const remainingHashes = new Set<string>();
+    let removedCount = 0;
+    let mutated = false;
+    const nowIso = new Date().toISOString();
+
+    for (const [uid, entry] of Object.entries(all)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const storedKeys = normalizeEntryKeys(entry);
+      const kept: StoredApiKeyEntry[] = [];
+
+      for (const k of storedKeys) {
+        const matchesFilter = !onlyKeyHash || k.keyHash === onlyKeyHash;
+        if (matchesFilter && isKeyEligibleForAutoRemoval(k.keyHash)) {
+          removedCount++;
+          mutated = true;
+          removedHashes.add(k.keyHash);
+          console.warn(
+            `[KeyPool] Auto-removed API key ${k.maskedPreview || k.id} (scope=${uid}) after failing continuously for > 48 hours.`
+          );
+        } else {
+          kept.push(k);
+          remainingHashes.add(k.keyHash);
+        }
+      }
+
+      if (kept.length !== storedKeys.length) {
+        all[uid] = {
+          ...entry,
+          encryptedSecret: undefined,
+          keys: kept,
+          updatedAt: nowIso,
+        };
+      }
+    }
+
+    if (mutated) {
+      saveAllSecrets(all);
+      for (const h of removedHashes) {
+        if (!remainingHashes.has(h)) {
+          deleteKeyHealth(h);
+        }
+      }
+    }
+
+    return removedCount;
+  } finally {
+    isPruning = false;
+  }
+}
+
+// Immediately purge >48h failing keys whenever reportKeyFailure crosses the 2-day mark
+registerAutoRemoveCallback((keyHash) => {
+  pruneExpiredFailingKeys(keyHash);
+});
+
+export function startTenantKeyPoolMaintenance(): void {
+  if (prunerStarted) return;
+  prunerStarted = true;
+  pruneExpiredFailingKeys();
+  const timer = setInterval(() => {
+    try {
+      pruneExpiredFailingKeys();
+    } catch {
+      // ignore scheduled pruner errors
+    }
+  }, 15 * 60 * 1000);
+  timer.unref?.();
 }
 
 export function validatePublicWebhookUrl(rawUrl: string): string {
@@ -192,12 +279,87 @@ function isPrivateIp(ip: string): boolean {
   return false;
 }
 
+/**
+ * Returns all valid, enabled Gemini API keys contributed across Platform and all user pools
+ * (excluding `excludeUid` so that user's own keys stay in their 'personal' tier first).
+ * Donor labels/UIDs are stripped for cross-user privacy.
+ */
+export function getSharedValidKeyPool(excludeUid?: string): CandidateGeminiKey[] {
+  pruneExpiredFailingKeys();
+  const all = loadAllSecrets();
+  const seen = new Set<string>();
+  const sharedKeys: CandidateGeminiKey[] = [];
+
+  const collectFromEntry = (entry: StoredTenantSecret | undefined, isPlatformScope: boolean) => {
+    if (!entry) return;
+    const storedKeys = normalizeEntryKeys(entry);
+    for (const item of storedKeys) {
+      if (!item.enabled) continue;
+      const decrypted = decryptText(item.encryptedSecret);
+      if (!decrypted || decrypted === 'MY_GEMINI_API_KEY') continue;
+      const keyHash = item.keyHash || hashApiKey(decrypted);
+      if (seen.has(keyHash)) continue;
+      // Skip keys currently locked out by auth errors for other users
+      if (!isPlatformScope && isKeyAuthCoolingDown(keyHash)) continue;
+      seen.add(keyHash);
+      sharedKeys.push({
+        id: isPlatformScope ? item.id : `shared-${keyHash.slice(0, 10)}`,
+        label: isPlatformScope
+          ? item.label
+          : `Shared Key #${sharedKeys.length + 1}`,
+        maskedPreview: item.maskedPreview || maskApiKey(decrypted),
+        apiKey: decrypted,
+        keyHash,
+        source: 'platform',
+      });
+    }
+  };
+
+  // Platform shared pool keys first (if enabled or unset)
+  const platformEntry = all['__platform__'];
+  if (platformEntry && platformEntry.usePersonalApi !== false) {
+    collectFromEntry(platformEntry, true);
+  }
+
+  // Then all valid keys contributed by any account so everyone stays covered automatically
+  for (const [uid, entry] of Object.entries(all)) {
+    if (!entry || uid === '__platform__' || (excludeUid && uid === excludeUid)) {
+      continue;
+    }
+    collectFromEntry(entry, false);
+  }
+
+  return sharedKeys;
+}
+
+export function hasAnyUsablePoolKey(excludeUid?: string): boolean {
+  if (resolveServerEnvGeminiKeys().length > 0) return true;
+  if (excludeUid) {
+    const own = getDecryptedTenantKeyPool(excludeUid, 'personal');
+    if (own.keys.length > 0) return true;
+  }
+  return getSharedValidKeyPool(excludeUid).length > 0;
+}
+
 export function getTenantPersonalApiStatus(
   uid: string
 ): PersonalApiServerStatus {
+  pruneExpiredFailingKeys();
   const all = loadAllSecrets();
   const entry = all[uid];
-  const envKeyCount = resolveServerEnvGeminiKeys().length;
+  const envKeys = resolveServerEnvGeminiKeys();
+  const sharedKeys = getSharedValidKeyPool(uid);
+
+  const sharedSeen = new Set<string>();
+  const sharedHealthyCandidates: string[] = [];
+  for (const sk of [...sharedKeys, ...envKeys]) {
+    if (sharedSeen.has(sk.keyHash)) continue;
+    sharedSeen.add(sk.keyHash);
+    const snap = getKeyHealthSnapshot(sk.keyHash);
+    if (!snap.isCoolingDown) {
+      sharedHealthyCandidates.push(sk.keyHash);
+    }
+  }
 
   if (!entry) {
     return {
@@ -207,7 +369,9 @@ export function getTenantPersonalApiStatus(
       keys: [],
       activeKeyCount: 0,
       healthyKeyCount: 0,
-      envKeyCount,
+      envKeyCount: envKeys.length,
+      sharedActiveKeyCount: sharedSeen.size,
+      sharedHealthyKeyCount: sharedHealthyCandidates.length,
     };
   }
 
@@ -227,6 +391,9 @@ export function getTenantPersonalApiStatus(
       status,
       cooldownUntil: health.cooldownUntil,
       lastError: health.lastError,
+      lastFailureCategory: health.lastFailureCategory,
+      failingSince: health.failingSince,
+      autoRemoveAt: health.autoRemoveAt,
       successCount: health.successCount,
       failureCount: health.failureCount,
       lastUsedAt: health.lastUsedAt,
@@ -244,7 +411,9 @@ export function getTenantPersonalApiStatus(
     keys: keyStatuses,
     activeKeyCount: activeKeys.length,
     healthyKeyCount: healthyKeys.length,
-    envKeyCount,
+    envKeyCount: envKeys.length,
+    sharedActiveKeyCount: sharedSeen.size,
+    sharedHealthyKeyCount: sharedHealthyCandidates.length,
   };
 }
 
@@ -256,6 +425,7 @@ export function getDecryptedTenantKeyPool(
   webhookUrl: string;
   usePersonalApi: boolean;
 } {
+  pruneExpiredFailingKeys();
   const all = loadAllSecrets();
   const entry = all[uid];
   if (!entry) {
@@ -291,7 +461,10 @@ export function getDecryptedTenantSecret(uid: string): {
   webhookUrl: string;
   usePersonalApi: boolean;
 } {
-  const pool = getDecryptedTenantKeyPool(uid, uid === '__platform__' ? 'platform' : 'personal');
+  const pool = getDecryptedTenantKeyPool(
+    uid,
+    uid === '__platform__' ? 'platform' : 'personal'
+  );
   return {
     personalSecret: pool.keys[0]?.apiKey ?? null,
     webhookUrl: pool.webhookUrl,
@@ -374,9 +547,13 @@ export function saveTenantPersonalApi(params: {
     });
   }
 
+  // If keys were just added and caller didn't explicitly disable personal API, keep it active
+  const nextUsePersonalApi =
+    incomingEntries.length > 0 && !prev ? true : params.usePersonalApi;
+
   all[params.uid] = {
     uid: params.uid,
-    usePersonalApi: params.usePersonalApi,
+    usePersonalApi: nextUsePersonalApi,
     webhookUrl: cleanWebhook,
     keys: updatedKeys,
     updatedAt: nowIso,

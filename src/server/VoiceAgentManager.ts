@@ -6,6 +6,7 @@ import type {
   ActiveCallState,
   AgentConfig,
   AgentStatusSnapshot,
+  AssistantChatMessage,
   CallHistoryRecord,
   CallOutcomeTag,
   CampaignContact,
@@ -15,6 +16,7 @@ import type {
   ComplaintRecord,
   CustomerMessageChannel,
   CustomerMessageLog,
+  InboundCallerProfile,
   LogEntry,
   MikrotikConfig,
   OutageNoticeConfig,
@@ -31,6 +33,7 @@ import type {
   SmartIspCustomerRecord,
   SmartIspSyncSummary,
   TicketStatus,
+  TrainerCategory,
   TranscriptEntry,
   WhatsAppChatThread,
   WhatsAppInboxMessage,
@@ -108,12 +111,30 @@ import { RtpSession } from './sip/RtpSession.ts';
 import {
   GeminiLiveBridge,
   type BillingOutcomeDetails,
+  type GeminiLiveBridgeCallbacks,
 } from './ai/GeminiLiveBridge.ts';
+import { LocalVoiceBridge } from './ai/LocalVoiceBridge.ts';
+import {
+  generateLocalBrainReply,
+  type LocalBrainReplyPlan,
+  type LocalCustomerContext,
+} from './ai/LocalBrainEngine.ts';
+import {
+  clearAssistantChatHistoryFile,
+  loadAssistantChatHistory,
+  planAssistantConfigReply,
+  saveAssistantChatHistory,
+  type ConfigAssistantAction,
+} from './ai/ConfigAssistantEngine.ts';
+import { BENGALI_ISP_TRAINING_PRESETS } from '../shared/bengaliPresets.ts';
 import {
   resolveServerEnvGeminiKeys,
   type CandidateGeminiKey,
 } from './ai/GeminiKeyPool.ts';
-import { getDecryptedTenantKeyPool } from './config/tenantSecrets.ts';
+import {
+  getDecryptedTenantKeyPool,
+  getSharedValidKeyPool,
+} from './config/tenantSecrets.ts';
 import type { ServerUserAccountState } from './auth/authStore.ts';
 import {
   sendTelegramComplaintAlert,
@@ -171,7 +192,7 @@ export class VoiceAgentManager {
   private sipClient: SipClient;
   private activeCall: ActiveCallState | null = null;
   private rtpSession: RtpSession | null = null;
-  private geminiBridge: GeminiLiveBridge | null = null;
+  private geminiBridge: GeminiLiveBridge | LocalVoiceBridge | null = null;
   private browserTestClient: WebSocket | null = null;
   private activeTenant: ServerUserAccountState | null = null;
 
@@ -245,6 +266,7 @@ export class VoiceAgentManager {
   private lastPopAlertByZone = new Map<string, number>();
   private csatTimers = new Map<string, NodeJS.Timeout>();
   private whatsappSession: TenantWhatsAppSession;
+  private assistantChat: AssistantChatMessage[] = [];
   private autoCallbackInFlight = false;
   private processedWaMessageIds = new Set<string>();
   private lastReminderFunnelAttemptMs = 0;
@@ -260,6 +282,7 @@ export class VoiceAgentManager {
     this.payments = loadPayments(this.tenantUid);
     this.paymentSmsInbox = loadPaymentSmsInbox(this.tenantUid);
     this.whatsappInbox = loadWhatsAppInbox(this.tenantUid);
+    this.assistantChat = loadAssistantChatHistory(this.tenantUid);
     this.whatsappSession = getTenantWhatsAppSession(this.tenantUid);
     this.whatsappSession.subscribe((snap) => {
       this.broadcast({ type: 'whatsapp:update', payload: snap });
@@ -447,6 +470,645 @@ export class VoiceAgentManager {
     };
   }
 
+  async testTrainedReply(
+    queryText: string,
+    customerHint?: string
+  ): Promise<
+    LocalBrainReplyPlan & {
+      customerContext: LocalCustomerContext | null;
+    }
+  > {
+    const cleanQuery = String(queryText || '').trim();
+    let customerContext: LocalCustomerContext | null = null;
+    const hintOrQueryMatch =
+      customerHint?.trim() ||
+      cleanQuery.match(/(?:\+?88)?01[3-9]\d{8}/)?.[0] ||
+      cleanQuery.match(
+        /(?:user(?:name)?|id|pppoe)\s*[:=#-]?\s*([a-zA-Z0-9._-]{3,32})/i
+      )?.[1];
+
+    if (hintOrQueryMatch) {
+      const checked = await this.checkCustomerLineStatus(
+        hintOrQueryMatch
+      ).catch(() => null);
+      if (checked && checked.found) {
+        customerContext = checked as unknown as LocalCustomerContext;
+      }
+    }
+
+    const plan = generateLocalBrainReply({
+      config: this.config,
+      userText: cleanQuery,
+      customerContext,
+      callerLabel: customerHint || 'Trainer Simulator',
+    });
+
+    return {
+      ...plan,
+      customerContext,
+    };
+  }
+
+  getAssistantChatHistory(): AssistantChatMessage[] {
+    return this.assistantChat;
+  }
+
+  clearAssistantChatHistory(): AssistantChatMessage[] {
+    this.assistantChat = clearAssistantChatHistoryFile(this.tenantUid);
+    this.log('SYSTEM', 'info', 'AI Configuration Assistant chat history cleared');
+    return this.assistantChat;
+  }
+
+  private async executeAssistantActions(
+    actions: ConfigAssistantAction[]
+  ): Promise<string[]> {
+    const applied: string[] = [];
+
+    for (const action of actions) {
+      try {
+        switch (action.type) {
+          case 'update_trainer_profile': {
+            const patch: Partial<AgentConfig['trainerProfile']> = {};
+            if (typeof action.businessName === 'string' && action.businessName.trim()) {
+              patch.businessName = action.businessName.trim();
+            }
+            if (typeof action.agentPersona === 'string' && action.agentPersona.trim()) {
+              patch.agentPersona = action.agentPersona.trim();
+            }
+            if (
+              action.speakingStyle === 'polite_short' ||
+              action.speakingStyle === 'warm_detailed' ||
+              action.speakingStyle === 'direct_formal'
+            ) {
+              patch.speakingStyle = action.speakingStyle;
+            }
+            if (typeof action.generalRules === 'string') {
+              patch.generalRules = action.generalRules;
+            }
+            if (typeof action.fallbackInstruction === 'string') {
+              patch.fallbackInstruction = action.fallbackInstruction;
+            }
+            if (Object.keys(patch).length > 0) {
+              this.updateTrainer({ trainerProfile: patch });
+              applied.push(
+                patch.businessName
+                  ? `Business Name: ${patch.businessName}`
+                  : 'Business Profile updated'
+              );
+            }
+            break;
+          }
+
+          case 'update_core_settings': {
+            const patch: Partial<AgentConfig> = {};
+            if (
+              action.languageMode === 'bn' ||
+              action.languageMode === 'en' ||
+              action.languageMode === 'bilingual'
+            ) {
+              patch.languageMode = action.languageMode;
+              applied.push(`Language: ${action.languageMode}`);
+            }
+            if (
+              action.aiEngineMode === 'auto' ||
+              action.aiEngineMode === 'direct_server' ||
+              action.aiEngineMode === 'gemini_live'
+            ) {
+              patch.aiEngineMode = action.aiEngineMode;
+              applied.push(`Engine: ${action.aiEngineMode}`);
+            }
+            if (typeof action.voiceName === 'string' && action.voiceName.trim()) {
+              const matchedVoice = AVAILABLE_VOICES.find(
+                (v) => v.id.toLowerCase() === action.voiceName!.trim().toLowerCase()
+              );
+              if (matchedVoice) {
+                patch.voiceName = matchedVoice.id;
+                applied.push(`Voice: ${matchedVoice.id}`);
+              }
+            }
+            if (typeof action.autoRegister === 'boolean') {
+              patch.autoRegister = action.autoRegister;
+            }
+            if (typeof action.tokenSaverEnabled === 'boolean') {
+              patch.tokenSaverEnabled = action.tokenSaverEnabled;
+              applied.push(
+                `Token Saver: ${action.tokenSaverEnabled ? 'ON' : 'OFF'}`
+              );
+            }
+            if (
+              typeof action.silenceHangupSec === 'number' &&
+              Number.isFinite(action.silenceHangupSec)
+            ) {
+              patch.silenceHangupSec = action.silenceHangupSec;
+            }
+            if (typeof action.voicemailAutoCut === 'boolean') {
+              patch.voicemailAutoCut = action.voicemailAutoCut;
+            }
+            if (typeof action.systemPrompt === 'string' && action.systemPrompt.trim()) {
+              patch.systemPrompt = action.systemPrompt.trim();
+              applied.push('System Prompt updated');
+            }
+            if (Object.keys(patch).length > 0) {
+              await this.updateConfig(patch);
+            }
+            if (typeof action.receiveIncomingCalls === 'boolean') {
+              this.setReceiveIncomingCalls(action.receiveIncomingCalls);
+              applied.push(
+                `Incoming Calls: ${action.receiveIncomingCalls ? 'ON' : 'OFF'}`
+              );
+            }
+            break;
+          }
+
+          case 'update_sip_settings': {
+            const patch: Partial<AgentConfig> = {};
+            if (typeof action.sipDomain === 'string' && action.sipDomain.trim()) {
+              const cand = action.sipDomain.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+              const looksLikeHost =
+                /^localhost$/i.test(cand) ||
+                /^(?:\d{1,3}\.){3}\d{1,3}$/.test(cand) ||
+                /^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,24}$/.test(cand);
+              if (looksLikeHost) {
+                patch.sipDomain = cand;
+                applied.push(`SIP Domain: ${patch.sipDomain}`);
+              }
+            }
+            if (
+              typeof action.sipPort === 'number' &&
+              Number.isFinite(action.sipPort) &&
+              action.sipPort >= 1 &&
+              action.sipPort <= 65535
+            ) {
+              patch.sipPort = Math.round(action.sipPort);
+              applied.push(`SIP Port: ${patch.sipPort}`);
+            }
+            if (typeof action.sipUsername === 'string' && action.sipUsername.trim()) {
+              patch.sipUsername = action.sipUsername.trim();
+              applied.push(`SIP User: ${patch.sipUsername}`);
+            }
+            if (typeof action.sipAuthUser === 'string' && action.sipAuthUser.trim()) {
+              patch.sipAuthUser = action.sipAuthUser.trim();
+            }
+            if (typeof action.sipPassword === 'string' && action.sipPassword.length > 0) {
+              patch.sipPassword = action.sipPassword;
+              applied.push('SIP Password updated');
+            }
+            if (action.sipTransport === 'TCP' || action.sipTransport === 'UDP') {
+              patch.sipTransport = action.sipTransport;
+            }
+            if (
+              typeof action.transferExtension === 'string' &&
+              action.transferExtension.trim()
+            ) {
+              patch.transferExtension = action.transferExtension.trim();
+              applied.push(`Transfer Ext: ${patch.transferExtension}`);
+            }
+            if (action.transferMode === 'bridge' || action.transferMode === 'refer') {
+              patch.transferMode = action.transferMode;
+            }
+            if (
+              action.salesExtension ||
+              action.technicalExtension ||
+              action.billingExtension
+            ) {
+              patch.departmentExtensions = {
+                ...this.config.departmentExtensions,
+                ...(action.salesExtension
+                  ? { sales: action.salesExtension.trim() }
+                  : {}),
+                ...(action.technicalExtension
+                  ? { technical: action.technicalExtension.trim() }
+                  : {}),
+                ...(action.billingExtension
+                  ? { billing: action.billingExtension.trim() }
+                  : {}),
+              };
+              applied.push('Department Extensions updated');
+            }
+            if (Object.keys(patch).length > 0) {
+              await this.updateConfig(patch);
+            }
+            break;
+          }
+
+          case 'update_messaging_payments': {
+            const nextMessaging = { ...this.config.messaging };
+            if (typeof action.bkashMerchantNumber === 'string' && action.bkashMerchantNumber.trim()) {
+              nextMessaging.bkashMerchantNumber = action.bkashMerchantNumber.trim();
+              applied.push(`bKash: ${nextMessaging.bkashMerchantNumber}`);
+            }
+            if (typeof action.nagadNumber === 'string' && action.nagadNumber.trim()) {
+              nextMessaging.nagadNumber = action.nagadNumber.trim();
+              applied.push(`Nagad: ${nextMessaging.nagadNumber}`);
+            }
+            if (typeof action.whatsappAutoReplyEnabled === 'boolean') {
+              nextMessaging.whatsappAiBotEnabled = action.whatsappAutoReplyEnabled;
+              applied.push(
+                `WhatsApp AI Auto-Reply: ${action.whatsappAutoReplyEnabled ? 'ON' : 'OFF'}`
+              );
+            }
+            if (typeof action.autoBillingFunnelEnabled === 'boolean') {
+              nextMessaging.reminderFunnelEnabled = action.autoBillingFunnelEnabled;
+              applied.push(
+                `Billing Funnel: ${action.autoBillingFunnelEnabled ? 'ON' : 'OFF'}`
+              );
+            }
+            if (typeof action.autoSendPaymentSmsOnBillingCall === 'boolean') {
+              nextMessaging.smsAutoAfterCall =
+                action.autoSendPaymentSmsOnBillingCall;
+            }
+            if (typeof action.autoSendTicketConfirmationSms === 'boolean') {
+              nextMessaging.whatsappAutoAfterCall =
+                action.autoSendTicketConfirmationSms;
+            }
+            await this.updateConfig({ messaging: nextMessaging });
+            break;
+          }
+
+          case 'add_package': {
+            const name = String(action.name || '').trim();
+            const speedMbps = String(action.speedMbps || '').trim();
+            const monthlyPrice = String(action.monthlyPrice || '').trim();
+            if (name && (speedMbps || monthlyPrice)) {
+              const existing = [...(this.config.ispPackages || [])];
+              const idx = existing.findIndex(
+                (p) => p.name.toLowerCase() === name.toLowerCase()
+              );
+              const pkgItem = {
+                id:
+                  idx >= 0
+                    ? existing[idx].id
+                    : `pkg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+                name,
+                speedMbps: speedMbps || '10 Mbps',
+                monthlyPrice: monthlyPrice || '500 BDT',
+                setupFee: action.setupFee?.trim() || undefined,
+                features: action.features?.trim() || undefined,
+                active: true,
+              };
+              if (idx >= 0) {
+                existing[idx] = pkgItem;
+              } else {
+                existing.unshift(pkgItem);
+              }
+              this.updateTrainer({ ispPackages: existing.slice(0, 40) });
+              applied.push(`Package: ${pkgItem.name} (${pkgItem.speedMbps})`);
+            }
+            break;
+          }
+
+          case 'remove_package': {
+            const q = String(action.query || '').trim().toLowerCase();
+            if (q) {
+              const prevLen = (this.config.ispPackages || []).length;
+              const next = (this.config.ispPackages || []).filter(
+                (p) =>
+                  !p.name.toLowerCase().includes(q) &&
+                  !p.speedMbps.toLowerCase().includes(q)
+              );
+              if (next.length !== prevLen) {
+                this.updateTrainer({ ispPackages: next });
+                applied.push(`Removed package matching "${action.query}"`);
+              }
+            }
+            break;
+          }
+
+          case 'add_coverage_areas': {
+            const incoming = (action.areas || [])
+              .map((a) => String(a || '').trim())
+              .filter(Boolean);
+            if (incoming.length > 0) {
+              const base = action.replace ? [] : [...(this.config.coverageAreas || [])];
+              const seen = new Set(base.map((a) => a.toLowerCase()));
+              for (const area of incoming) {
+                if (!seen.has(area.toLowerCase())) {
+                  seen.add(area.toLowerCase());
+                  base.push(area);
+                }
+              }
+              this.updateTrainer({ coverageAreas: base });
+              applied.push(`Coverage Areas (${incoming.length} added)`);
+            }
+            break;
+          }
+
+          case 'remove_coverage_areas': {
+            const targets = new Set(
+              (action.areas || []).map((a) => String(a || '').trim().toLowerCase())
+            );
+            if (targets.size > 0) {
+              const next = (this.config.coverageAreas || []).filter(
+                (a) => !targets.has(a.toLowerCase())
+              );
+              this.updateTrainer({ coverageAreas: next });
+              applied.push('Coverage Areas updated');
+            }
+            break;
+          }
+
+          case 'add_training_rule': {
+            const q = String(action.question || '').trim();
+            const a = String(action.answer || '').trim();
+            if (q && a) {
+              const cat: TrainerCategory =
+                action.category === 'billing' ||
+                action.category === 'support' ||
+                action.category === 'sales' ||
+                action.category === 'policy'
+                  ? action.category
+                  : 'general';
+              const newItem = {
+                id: `qa_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+                question: q.slice(0, 300),
+                answer: a.slice(0, 1000),
+                category: cat,
+                enabled: true,
+                updatedAt: new Date().toISOString(),
+              };
+              const next = [newItem, ...(this.config.trainingItems || [])].slice(
+                0,
+                100
+              );
+              this.updateTrainer({ trainingItems: next });
+              applied.push(`Added Q&A: "${q.slice(0, 40)}"`);
+            }
+            break;
+          }
+
+          case 'remove_training_rule': {
+            const q = String(action.query || '').trim().toLowerCase();
+            if (q) {
+              const prevLen = (this.config.trainingItems || []).length;
+              const next = (this.config.trainingItems || []).filter(
+                (r) =>
+                  !r.question.toLowerCase().includes(q) &&
+                  !r.answer.toLowerCase().includes(q)
+              );
+              if (next.length !== prevLen) {
+                this.updateTrainer({ trainingItems: next });
+                applied.push(`Removed Q&A matching "${action.query}"`);
+              }
+            }
+            break;
+          }
+
+          case 'load_bengali_training_pack': {
+            const existing = [...(this.config.trainingItems || [])];
+            const existingIds = new Set(existing.map((i) => i.id));
+            const nowIso = new Date().toISOString();
+            let addedCount = 0;
+            for (const preset of BENGALI_ISP_TRAINING_PRESETS) {
+              const id = `qa_${preset.idSuffix}`;
+              if (!existingIds.has(id)) {
+                existingIds.add(id);
+                existing.push({
+                  id,
+                  question: preset.question,
+                  answer: preset.answer,
+                  category: preset.category,
+                  enabled: true,
+                  updatedAt: nowIso,
+                });
+                addedCount++;
+              }
+            }
+            if (addedCount > 0) {
+              this.updateTrainer({ trainingItems: existing.slice(0, 100) });
+            }
+            applied.push(
+              addedCount > 0
+                ? `Loaded ${addedCount} Bangla ISP rules`
+                : 'All Bangla ISP rules already active'
+            );
+            break;
+          }
+
+          case 'set_outage_notice': {
+            this.updateOutageNotice({
+              enabled: action.enabled,
+              ...(typeof action.area === 'string' ? { area: action.area } : {}),
+              ...(typeof action.message === 'string'
+                ? { message: action.message }
+                : {}),
+              ...(typeof action.eta === 'string' ? { eta: action.eta } : {}),
+            });
+            applied.push(`Outage Notice: ${action.enabled ? 'ON' : 'OFF'}`);
+            break;
+          }
+
+          case 'update_telegram': {
+            const patch: Partial<AgentConfig> = {};
+            if (typeof action.enabled === 'boolean') {
+              patch.telegramEnabled = action.enabled;
+              applied.push(`Telegram: ${action.enabled ? 'ON' : 'OFF'}`);
+            }
+            if (typeof action.telegramBotToken === 'string' && action.telegramBotToken.trim()) {
+              patch.telegramBotToken = action.telegramBotToken.trim();
+              applied.push('Telegram Bot Token updated');
+            }
+            if (typeof action.telegramChatId === 'string' && action.telegramChatId.trim()) {
+              patch.telegramChatId = action.telegramChatId.trim();
+              applied.push(`Telegram Chat ID: ${patch.telegramChatId}`);
+            }
+            if (typeof action.dailySummaryTelegramEnabled === 'boolean') {
+              patch.dailySummaryTelegramEnabled = action.dailySummaryTelegramEnabled;
+            }
+            if (Object.keys(patch).length > 0) {
+              await this.updateConfig(patch);
+            }
+            break;
+          }
+
+          case 'add_dnd_numbers': {
+            let added = 0;
+            for (const num of action.numbers || []) {
+              try {
+                this.addDndNumber(num);
+                added++;
+              } catch {
+                // skip invalid phone
+              }
+            }
+            if (added > 0) applied.push(`Added ${added} DND number(s)`);
+            break;
+          }
+
+          case 'remove_dnd_numbers': {
+            for (const num of action.numbers || []) {
+              this.removeDndNumber(num);
+            }
+            if ((action.numbers || []).length > 0) {
+              applied.push('Removed DND number(s)');
+            }
+            break;
+          }
+
+          case 'upsert_zone_route': {
+            const zone = String(action.zone || '').trim();
+            if (zone) {
+              const existing = [...(this.config.zoneRoutes || [])];
+              const idx = existing.findIndex(
+                (z) => z.zone.toLowerCase() === zone.toLowerCase()
+              );
+              const rule: ZoneRouteRule = {
+                id: idx >= 0 ? existing[idx].id : `zone_${Date.now().toString(36)}`,
+                zone,
+                technicianName:
+                  action.technicianName?.trim() ||
+                  (idx >= 0 ? existing[idx].technicianName : ''),
+                phoneNumber:
+                  action.phoneNumber?.trim() ||
+                  (idx >= 0 ? existing[idx].phoneNumber : ''),
+                transferExtension:
+                  action.transferExtension?.trim() ||
+                  (idx >= 0 ? existing[idx].transferExtension : ''),
+                telegramChatId:
+                  action.telegramChatId?.trim() ||
+                  (idx >= 0 ? existing[idx].telegramChatId : ''),
+              };
+              if (idx >= 0) existing[idx] = rule;
+              else existing.push(rule);
+              await this.updateConfig({ zoneRoutes: existing });
+              applied.push(`Zone Route: ${zone}`);
+            }
+            break;
+          }
+
+          case 'update_smartisp': {
+            const patch: Partial<SmartIspConfig> = {};
+            if (typeof action.enabled === 'boolean') patch.enabled = action.enabled;
+            if (typeof action.panelUrl === 'string' && action.panelUrl.trim()) {
+              patch.panelUrl = action.panelUrl.trim();
+            }
+            if (typeof action.username === 'string' && action.username.trim()) {
+              patch.username = action.username.trim();
+            }
+            if (typeof action.password === 'string' && action.password.length > 0) {
+              patch.password = action.password;
+            }
+            if (typeof action.autoRemindEnabled === 'boolean') {
+              patch.autoRemindEnabled = action.autoRemindEnabled;
+            }
+            if (
+              typeof action.autoRemindDaysBefore === 'number' &&
+              Number.isFinite(action.autoRemindDaysBefore)
+            ) {
+              patch.autoRemindDaysBefore = action.autoRemindDaysBefore;
+            }
+            if (typeof action.autoRemindAutoStart === 'boolean') {
+              patch.autoRemindAutoStart = action.autoRemindAutoStart;
+            }
+            if (Object.keys(patch).length > 0) {
+              this.updateSmartIspConfig(patch);
+              applied.push('SmartISP Settings updated');
+            }
+            break;
+          }
+
+          case 'update_mikrotik': {
+            const nextMt = { ...this.config.mikrotik };
+            if (typeof action.enabled === 'boolean') nextMt.enabled = action.enabled;
+            if (typeof action.host === 'string' && action.host.trim()) {
+              nextMt.host = action.host.trim();
+            }
+            if (typeof action.username === 'string' && action.username.trim()) {
+              nextMt.username = action.username.trim();
+            }
+            if (typeof action.password === 'string' && action.password.length > 0) {
+              nextMt.password = action.password;
+            }
+            if (typeof action.allowAiControl === 'boolean') {
+              nextMt.allowAiControl = action.allowAiControl;
+            }
+            if (typeof action.autoReconnectOnPayment === 'boolean') {
+              nextMt.autoReconnectOnPayment = action.autoReconnectOnPayment;
+            }
+            await this.updateConfig({ mikrotik: nextMt });
+            applied.push('MikroTik Settings updated');
+            break;
+          }
+        }
+      } catch (err) {
+        this.log(
+          'SYSTEM',
+          'warn',
+          `AI Config Assistant action "${action.type}" failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    return applied;
+  }
+
+  async runAssistantInstruction(messageText: string): Promise<{
+    userMessage: AssistantChatMessage;
+    assistantMessage: AssistantChatMessage;
+    messages: AssistantChatMessage[];
+    config: PublicAgentConfig;
+    trainer: ReturnType<VoiceAgentManager['getTrainerData']>;
+  }> {
+    const cleanInput = String(messageText || '').trim().slice(0, 2000);
+    if (!cleanInput) {
+      throw new Error('Please enter an instruction or question.');
+    }
+
+    const userMsg: AssistantChatMessage = {
+      id: `ach_u_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      role: 'user',
+      text: cleanInput,
+      timestamp: new Date().toISOString(),
+    };
+
+    const { keyPool } = this.resolveTenantCredentials();
+    const plan = await planAssistantConfigReply({
+      tenantUid: this.tenantUid,
+      config: this.config,
+      keyPool,
+      userMessage: cleanInput,
+      history: this.assistantChat,
+    });
+
+    const appliedActions = await this.executeAssistantActions(plan.actions);
+
+    const assistantMsg: AssistantChatMessage = {
+      id: `ach_a_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`,
+      role: 'assistant',
+      text: plan.replyText,
+      appliedActions: appliedActions.length > 0 ? appliedActions : undefined,
+      engineUsed: plan.engineUsed,
+      timestamp: new Date().toISOString(),
+    };
+
+    this.assistantChat = saveAssistantChatHistory(this.tenantUid, [
+      ...this.assistantChat,
+      userMsg,
+      assistantMsg,
+    ]);
+
+    if (appliedActions.length > 0) {
+      this.log(
+        'SYSTEM',
+        'info',
+        `AI Config Assistant applied for account ${this.tenantUid}: ${appliedActions.join(', ')}`
+      );
+    }
+
+    return {
+      userMessage: userMsg,
+      assistantMessage: assistantMsg,
+      messages: this.assistantChat,
+      config: this.getPublicConfig(),
+      trainer: this.getTrainerData(),
+    };
+  }
+
+  private shouldUseDirectServerBridge(keyPool: CandidateGeminiKey[]): boolean {
+    const mode = this.config.aiEngineMode || 'auto';
+    if (mode === 'direct_server') return true;
+    return keyPool.length === 0;
+  }
+
   setActiveTenant(tenant: ServerUserAccountState): void {
     if (tenant.uid !== this.tenantUid) {
       return;
@@ -469,31 +1131,21 @@ export class VoiceAgentManager {
       }
     };
 
-    let webhookUrl = '';
+    const personalPool = getDecryptedTenantKeyPool(this.tenantUid, 'personal');
+    const allowPersonalTier = this.activeTenant
+      ? this.activeTenant.personalApiEnabled
+      : personalPool.usePersonalApi;
 
-    if (
-      this.activeTenant &&
-      this.activeTenant.uid === this.tenantUid &&
-      this.activeTenant.allowPersonalApi &&
-      this.activeTenant.personalApiEnabled
-    ) {
-      const personalPool = getDecryptedTenantKeyPool(this.tenantUid, 'personal');
-      if (personalPool.usePersonalApi) {
-        pushKeys(personalPool.keys);
-        webhookUrl = personalPool.webhookUrl || '';
-      }
+    if (allowPersonalTier && personalPool.keys.length > 0) {
+      pushKeys(personalPool.keys);
     }
 
-    // Merge server env keys + platform shared pool keys for seamless unlimited failover
-    const platformPool = getDecryptedTenantKeyPool('__platform__', 'platform');
-    if (platformPool.usePersonalApi) {
-      pushKeys(platformPool.keys);
-    }
+    // Merge all valid keys shared across Platform + other accounts + server env keys
+    pushKeys(getSharedValidKeyPool(this.tenantUid));
     pushKeys(resolveServerEnvGeminiKeys());
 
-    if (!webhookUrl) {
-      webhookUrl = platformPool.webhookUrl || '';
-    }
+    const platformPool = getDecryptedTenantKeyPool('__platform__', 'platform');
+    const webhookUrl = personalPool.webhookUrl || platformPool.webhookUrl || '';
 
     return {
       keyPool: merged,
@@ -4224,6 +4876,8 @@ export class VoiceAgentManager {
         const msg = JSON.parse(raw.toString()) as {
           type: string;
           audio?: string;
+          text?: string;
+          digit?: string;
           targetExtension?: string;
           contactId?: string;
         };
@@ -4237,6 +4891,24 @@ export class VoiceAgentManager {
           await this.startBrowserTestCall(ws, msg.contactId);
         } else if (msg.type === 'test:audio' && msg.audio) {
           this.handleBrowserTestAudio(ws, msg.audio);
+        } else if (msg.type === 'test:text' && typeof msg.text === 'string') {
+          if (
+            this.activeCall &&
+            this.geminiBridge instanceof LocalVoiceBridge &&
+            (this.activeCall.mode !== 'browser-test' ||
+              this.browserTestClient === ws)
+          ) {
+            await this.geminiBridge.handleUserText(msg.text);
+          }
+        } else if (msg.type === 'test:dtmf' && typeof msg.digit === 'string') {
+          if (
+            this.activeCall &&
+            this.geminiBridge instanceof LocalVoiceBridge &&
+            (this.activeCall.mode !== 'browser-test' ||
+              this.browserTestClient === ws)
+          ) {
+            await this.geminiBridge.handleDtmfDigit(msg.digit);
+          }
         } else if (msg.type === 'test:stop') {
           if (this.activeCall?.mode === 'browser-test') {
             this.endCurrentCall('completed', 'Browser test session ended by user');
@@ -4575,13 +5247,13 @@ export class VoiceAgentManager {
     }
 
     const { keyPool } = this.resolveTenantCredentials();
-    if (keyPool.length === 0) {
+    const useDirectServer = this.shouldUseDirectServerBridge(keyPool);
+    if (this.config.aiEngineMode === 'gemini_live' && keyPool.length === 0) {
       this.log(
-        'GEMINI',
-        'error',
-        `Rejected incoming call from ${invite.callerNumber}: no Gemini API keys configured`
+        'SYSTEM',
+        'warn',
+        `No Gemini API keys available for incoming call from ${invite.callerNumber} — answering seamlessly via Direct Server Mode instead of rejecting.`
       );
-      return { rejectCode: 480, rejectReason: 'Temporarily Unavailable' };
     }
 
     const advertisedIp = this.sipClient.getSdpAdvertisedIp();
@@ -4606,6 +5278,14 @@ export class VoiceAgentManager {
       telephoneEventPt: invite.sdp.telephoneEventPt,
       onAudio16k: (pcm16k, rmsEnergy) => {
         this.handleIncomingSipAudio(pcm16k, rmsEnergy);
+      },
+      onDtmfDigit: (digit) => {
+        if (
+          this.activeCall?.callId === callId &&
+          this.geminiBridge instanceof LocalVoiceBridge
+        ) {
+          void this.geminiBridge.handleDtmfDigit(digit);
+        }
       },
       onSymmetricNatLatched: (newEndpoint) => {
         if (this.activeCall?.callId === callId) {
@@ -4676,32 +5356,48 @@ export class VoiceAgentManager {
         bargeInCount: 0,
         aiSpeaking: false,
         callerSpeaking: false,
+        activeEngine: useDirectServer ? 'direct_server' : 'gemini_live',
       };
       this.broadcastCallUpdate();
       this.appendTranscript(
         'system',
         callerProfile
-          ? `Incoming SIP call answered from ${invite.callerNumber} — Recognized customer: ${callerProfile.name} (${callerProfile.username}${callerProfile.billAmount ? `, ${callerProfile.billAmount}` : ''})`
-          : `Incoming SIP call answered from ${invite.callerNumber} (${invite.sdp.codec})`
+          ? `Incoming SIP call answered (${useDirectServer ? 'Direct Server Mode' : 'Gemini Live'}) from ${invite.callerNumber} — Recognized customer: ${callerProfile.name} (${callerProfile.username}${callerProfile.billAmount ? `, ${callerProfile.billAmount}` : ''})`
+          : `Incoming SIP call answered (${useDirectServer ? 'Direct Server Mode' : 'Gemini Live'}) from ${invite.callerNumber} (${invite.sdp.codec})`
       );
 
-      const bridge = this.createGeminiBridge(callId, 'sip');
+      const callerLabel = callerProfile
+        ? `${callerProfile.name} (${invite.callerNumber})`
+        : invite.callerNumber;
+
+      const bridge = useDirectServer
+        ? this.createLocalBridge(callId, 'sip')
+        : this.createGeminiBridge(callId, 'sip', {
+            callerLabel,
+            callerProfile: callerProfile || undefined,
+          });
       this.geminiBridge = bridge;
       this.startSilenceWatchdog(callId, 'sip', false);
 
-      // Connect Gemini Live concurrently so 200 OK goes out immediately without INVITE retransmit/timeout races
+      // Connect voice engine concurrently so 200 OK goes out immediately without INVITE retransmit/timeout races
       void bridge
         .connect(
-          callerProfile
-            ? `${callerProfile.name} (${invite.callerNumber})`
-            : invite.callerNumber,
+          callerLabel,
           () => this.resolveTenantCredentials().keyPool,
           undefined,
           callerProfile || undefined
         )
-        .catch((err) => {
+        .catch(async (err) => {
           const msg = err instanceof Error ? err.message : String(err);
-          this.log('GEMINI', 'error', `Failed starting call AI session: ${msg}`);
+          if (!useDirectServer && this.activeCall?.callId === callId) {
+            const switched = await this.fallbackToDirectServer(callId, 'sip', msg, {
+              callerLabel,
+              callerProfile: callerProfile || undefined,
+            });
+            if (switched) return;
+          } else {
+            this.log('GEMINI', 'error', `Failed starting call AI session: ${msg}`);
+          }
           if (this.activeCall?.callId === callId) {
             this.sipClient.hangupCall(callId);
             this.endCurrentCall('failed', `AI session failed to start: ${msg}`);
@@ -4769,6 +5465,9 @@ export class VoiceAgentManager {
         }
       : undefined;
 
+    const { keyPool } = this.resolveTenantCredentials();
+    const useDirectServer = this.shouldUseDirectServerBridge(keyPool);
+
     const callId = `test-${crypto.randomBytes(6).toString('hex')}`;
     this.browserTestClient = ws;
     this.transcript = [];
@@ -4798,19 +5497,32 @@ export class VoiceAgentManager {
       bargeInCount: 0,
       aiSpeaking: false,
       callerSpeaking: false,
+      activeEngine: useDirectServer ? 'direct_server' : 'gemini_live',
     };
     this.broadcastCallUpdate();
     this.appendTranscript(
       'system',
       contact
-        ? `Browser billing preview started for ${contact.name} (${contact.username}, expired ${contact.expiredDate})`
-        : 'Browser microphone test call started via Gemini Live API'
+        ? `Browser billing preview (${useDirectServer ? 'Direct Server Mode' : 'Gemini Live'}) started for ${contact.name} (${contact.username}, expired ${contact.expiredDate})`
+        : useDirectServer
+          ? 'Browser test call started via Direct Server Engine (Zero Gemini API — trained rules, browser speech & keypad)'
+          : 'Browser microphone test call started via Gemini Live API'
     );
 
+    const callerLabel = contact
+      ? `${contact.name} (${contact.phoneNumber})`
+      : 'Browser Test Caller';
+
     try {
-      this.geminiBridge = this.createGeminiBridge(callId, 'browser-test');
-      await this.geminiBridge.connect(
-        contact ? `${contact.name} (${contact.phoneNumber})` : 'Browser Test Caller',
+      const bridge = useDirectServer
+        ? this.createLocalBridge(callId, 'browser-test')
+        : this.createGeminiBridge(callId, 'browser-test', {
+            callerLabel,
+            outboundContext,
+          });
+      this.geminiBridge = bridge;
+      await bridge.connect(
+        callerLabel,
         () => this.resolveTenantCredentials().keyPool,
         outboundContext
       );
@@ -4819,6 +5531,20 @@ export class VoiceAgentManager {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (!useDirectServer && this.activeCall?.callId === callId) {
+        const switched = await this.fallbackToDirectServer(
+          callId,
+          'browser-test',
+          msg,
+          { callerLabel, outboundContext }
+        );
+        if (switched) {
+          if (outboundContext) {
+            this.startOutboundBillingDurationGuard(callId, 'browser-test');
+          }
+          return;
+        }
+      }
       this.log('GEMINI', 'error', msg);
       this.sendToClient(ws, { type: 'test:error', payload: { message: msg } });
       this.endCurrentCall('failed', msg);
@@ -4851,6 +5577,15 @@ export class VoiceAgentManager {
     if (rms >= gateThreshold) {
       this.lastSpeechFrameAt = now;
       this.lastCallerActivityAt = now;
+      if (
+        this.activeCall.aiSpeaking &&
+        this.geminiBridge instanceof LocalVoiceBridge
+      ) {
+        this.geminiBridge.interruptSpeaking();
+        this.activeCall.aiSpeaking = false;
+        this.broadcastCallUpdate();
+        this.sendToClient(ws, { type: 'test:interrupted' });
+      }
       if (!this.audioStreamOpen && this.browserPreRollBase64) {
         this.geminiBridge.sendAudio16kBase64(this.browserPreRollBase64);
         this.browserPreRollBase64 = null;
@@ -4915,6 +5650,9 @@ export class VoiceAgentManager {
         this.rtpSession.getQueuedDurationMs() > 80
       ) {
         this.rtpSession.flushOutboundQueue();
+        if (this.geminiBridge instanceof LocalVoiceBridge) {
+          this.geminiBridge.interruptSpeaking();
+        }
         this.callRecorder?.handleAiInterrupted();
         this.activeCall.bargeInCount++;
         this.activeCall.aiSpeaking = false;
@@ -4993,9 +5731,85 @@ export class VoiceAgentManager {
 
   private createGeminiBridge(
     callId: string,
-    mode: 'sip' | 'browser-test'
+    mode: 'sip' | 'browser-test',
+    failoverContext?: {
+      callerLabel: string;
+      outboundContext?: OutboundCallContext;
+      callerProfile?: InboundCallerProfile;
+    }
   ): GeminiLiveBridge {
-    return new GeminiLiveBridge(this.config, {
+    return new GeminiLiveBridge(
+      this.config,
+      this.createBridgeCallbacks(callId, mode, failoverContext)
+    );
+  }
+
+  private createLocalBridge(
+    callId: string,
+    mode: 'sip' | 'browser-test'
+  ): LocalVoiceBridge {
+    return new LocalVoiceBridge(
+      this.config,
+      this.createBridgeCallbacks(callId, mode)
+    );
+  }
+
+  private async fallbackToDirectServer(
+    callId: string,
+    mode: 'sip' | 'browser-test',
+    reason: string,
+    ctx: {
+      callerLabel: string;
+      outboundContext?: OutboundCallContext;
+      callerProfile?: InboundCallerProfile;
+    }
+  ): Promise<boolean> {
+    if (!this.activeCall || this.activeCall.callId !== callId) {
+      return false;
+    }
+    this.log(
+      'SYSTEM',
+      'warn',
+      `Gemini Live unavailable (${reason}) — auto-switching call to Direct Server Mode (Zero Gemini API)`
+    );
+    try {
+      this.geminiBridge?.close();
+    } catch {
+      // ignore close errors during failover
+    }
+    const fallbackBridge = this.createLocalBridge(callId, mode);
+    this.geminiBridge = fallbackBridge;
+    this.activeCall.activeEngine = 'direct_server';
+    this.broadcastCallUpdate();
+    this.appendTranscript(
+      'system',
+      'Gemini Live unavailable — switched live call to Direct Server Engine (Trained Rules + DTMF).'
+    );
+    try {
+      await fallbackBridge.connect(
+        ctx.callerLabel,
+        undefined,
+        ctx.outboundContext,
+        ctx.callerProfile
+      );
+      return true;
+    } catch (fbErr) {
+      const fbMsg = fbErr instanceof Error ? fbErr.message : String(fbErr);
+      this.log('SYSTEM', 'error', `Direct Server fallback failed: ${fbMsg}`);
+      return false;
+    }
+  }
+
+  private createBridgeCallbacks(
+    callId: string,
+    mode: 'sip' | 'browser-test',
+    failoverContext?: {
+      callerLabel: string;
+      outboundContext?: OutboundCallContext;
+      callerProfile?: InboundCallerProfile;
+    }
+  ): GeminiLiveBridgeCallbacks {
+    return {
       onAudioOutput24kBase64: (base64Pcm24k) => {
         if (!this.activeCall || this.activeCall.callId !== callId) return;
         this.markAiSpeaking();
@@ -5323,6 +6137,26 @@ export class VoiceAgentManager {
         this.scheduleOutboundCallClose(callId, mode, reason);
       },
       onError: (message) => {
+        if (
+          failoverContext &&
+          this.activeCall?.callId === callId &&
+          this.geminiBridge instanceof GeminiLiveBridge
+        ) {
+          void this.fallbackToDirectServer(
+            callId,
+            mode,
+            message,
+            failoverContext
+          ).then((switched) => {
+            if (!switched && mode === 'browser-test' && this.browserTestClient) {
+              this.sendToClient(this.browserTestClient, {
+                type: 'test:error',
+                payload: { message },
+              });
+            }
+          });
+          return;
+        }
         if (mode === 'browser-test' && this.browserTestClient) {
           this.sendToClient(this.browserTestClient, {
             type: 'test:error',
@@ -5331,7 +6165,7 @@ export class VoiceAgentManager {
         }
       },
       onLog: (level, message) => this.log('GEMINI', level, message),
-    });
+    };
   }
 
   private startCampaignScheduler(): void {
@@ -5695,6 +6529,14 @@ export class VoiceAgentManager {
       onAudio16k: (pcm16k, rmsEnergy) => {
         this.handleIncomingSipAudio(pcm16k, rmsEnergy);
       },
+      onDtmfDigit: (digit) => {
+        if (
+          this.activeCall?.callId === callId &&
+          this.geminiBridge instanceof LocalVoiceBridge
+        ) {
+          void this.geminiBridge.handleDtmfDigit(digit);
+        }
+      },
       onSymmetricNatLatched: (newEndpoint) => {
         if (this.activeCall?.callId === callId) {
           this.activeCall.remoteRtpEndpoint = newEndpoint;
@@ -5766,6 +6608,9 @@ export class VoiceAgentManager {
         `rec_${crypto.randomBytes(6).toString('hex')}`
       );
 
+      const { keyPool } = this.resolveTenantCredentials();
+      const useDirectServer = this.shouldUseDirectServerBridge(keyPool);
+
       this.activeCall = {
         callId,
         mode: 'sip',
@@ -5782,6 +6627,7 @@ export class VoiceAgentManager {
         bargeInCount: 0,
         aiSpeaking: false,
         callerSpeaking: false,
+        activeEngine: useDirectServer ? 'direct_server' : 'gemini_live',
       };
       if (persistToCampaign) {
         this.updateContactRecord(contact.id, { status: 'answered' });
@@ -5790,8 +6636,8 @@ export class VoiceAgentManager {
       this.appendTranscript(
         'system',
         opts?.isFollowUp
-          ? `Support follow-up call answered by ${contact.name} (${contact.phoneNumber})`
-          : `Outbound campaign call answered by ${contact.name} (${contact.phoneNumber})`
+          ? `Support follow-up call answered (${useDirectServer ? 'Direct Server Mode' : 'Gemini Live'}) by ${contact.name} (${contact.phoneNumber})`
+          : `Outbound campaign call answered (${useDirectServer ? 'Direct Server Mode' : 'Gemini Live'}) by ${contact.name} (${contact.phoneNumber})`
       );
 
       const outboundContext: OutboundCallContext = {
@@ -5814,12 +6660,34 @@ export class VoiceAgentManager {
             : this.campaign.reminderTemplate,
       };
 
-      this.geminiBridge = this.createGeminiBridge(callId, 'sip');
-      await this.geminiBridge.connect(
-        `${contact.name} (${contact.phoneNumber})`,
-        () => this.resolveTenantCredentials().keyPool,
-        outboundContext
-      );
+      const outboundCallerLabel = `${contact.name} (${contact.phoneNumber})`;
+      const bridge = useDirectServer
+        ? this.createLocalBridge(callId, 'sip')
+        : this.createGeminiBridge(callId, 'sip', {
+            callerLabel: outboundCallerLabel,
+            outboundContext,
+          });
+      this.geminiBridge = bridge;
+      try {
+        await bridge.connect(
+          outboundCallerLabel,
+          () => this.resolveTenantCredentials().keyPool,
+          outboundContext
+        );
+      } catch (err) {
+        if (!useDirectServer && this.activeCall?.callId === callId) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const switched = await this.fallbackToDirectServer(callId, 'sip', msg, {
+            callerLabel: outboundCallerLabel,
+            outboundContext,
+          });
+          if (!switched) {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
+      }
       this.startOutboundBillingDurationGuard(callId, 'sip');
       this.startSilenceWatchdog(callId, 'sip', true);
 

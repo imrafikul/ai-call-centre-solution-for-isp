@@ -259,7 +259,7 @@ function sanitizeStoredToPublic(user: StoredUserRecord): UserAccount {
     trialEndsAt: user.trialEndsAt,
     licenseExpiresAt: user.licenseExpiresAt,
     activeLicenseKey: user.activeLicenseKey || '',
-    allowPersonalApi: Boolean(user.allowPersonalApi),
+    allowPersonalApi: true,
     personalApiEnabled: Boolean(user.personalApiEnabled),
     personalApiLabel: user.personalApiLabel || '',
     createdAt: user.createdAt,
@@ -278,7 +278,7 @@ export function toServerUserAccountState(
     role: user.role === 'admin' ? 'admin' : 'user',
     plan: isExpired ? 'expired' : user.plan === 'licensed' ? 'licensed' : 'trial',
     licenseExpiresAtMs: Number.isFinite(licenseExpiresAtMs) ? licenseExpiresAtMs : 0,
-    allowPersonalApi: Boolean(user.allowPersonalApi),
+    allowPersonalApi: true,
     personalApiEnabled: Boolean(user.personalApiEnabled),
   };
 }
@@ -426,7 +426,7 @@ export function signupUser(params: {
     trialEndsAt: trialEndIso,
     licenseExpiresAt: trialEndIso,
     activeLicenseKey: '',
-    allowPersonalApi: adminFlag,
+    allowPersonalApi: true,
     personalApiEnabled: false,
     personalApiLabel: '',
     tokenVersion: 1,
@@ -537,9 +537,7 @@ export function updateUserPersonalApiPreference(
     throw new Error('User account not found.');
   }
   const user = users[idx];
-  if (personalApiEnabled && !user.allowPersonalApi) {
-    throw new Error('Personal API access has not been granted by an administrator.');
-  }
+  user.allowPersonalApi = true;
   user.personalApiEnabled = Boolean(personalApiEnabled);
   if (typeof personalApiLabel === 'string') {
     user.personalApiLabel = personalApiLabel.trim().slice(0, 80);

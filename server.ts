@@ -30,6 +30,7 @@ import {
   removeTenantApiKey,
   resetTenantKeyPoolHealth,
   saveTenantPersonalApi,
+  startTenantKeyPoolMaintenance,
   updateTenantApiKey,
 } from './src/server/config/tenantSecrets.ts';
 import {
@@ -525,14 +526,6 @@ async function bootstrap(): Promise<void> {
     (req: AuthenticatedRequest, res) => {
       try {
         const caller = req.authUser!;
-        if (!caller.allowPersonalApi) {
-          res.status(403).json({
-            error:
-              'Personal API access has not been granted by an administrator.',
-          });
-          return;
-        }
-
         const usePersonalApi = Boolean(req.body?.usePersonalApi);
         const updatedAccount = updateUserPersonalApiPreference(
           caller.uid,
@@ -583,13 +576,6 @@ async function bootstrap(): Promise<void> {
     requireAuth,
     (req: AuthenticatedRequest, res) => {
       try {
-        if (!req.authUser!.allowPersonalApi) {
-          res.status(403).json({
-            error:
-              'Personal API access has not been granted by an administrator.',
-          });
-          return;
-        }
         const keyId = String(req.params.keyId || '').trim();
         if (!/^[a-zA-Z0-9_\-]{1,64}$/.test(keyId)) {
           res.status(400).json({ error: 'Invalid API key ID.' });
@@ -626,13 +612,6 @@ async function bootstrap(): Promise<void> {
     requireAuth,
     (req: AuthenticatedRequest, res) => {
       try {
-        if (!req.authUser!.allowPersonalApi) {
-          res.status(403).json({
-            error:
-              'Personal API access has not been granted by an administrator.',
-          });
-          return;
-        }
         const keyId = String(req.params.keyId || '').trim();
         if (!/^[a-zA-Z0-9_\-]{1,64}$/.test(keyId)) {
           res.status(400).json({ error: 'Invalid API key ID.' });
@@ -653,13 +632,6 @@ async function bootstrap(): Promise<void> {
     requireAuth,
     (req: AuthenticatedRequest, res) => {
       try {
-        if (!req.authUser!.allowPersonalApi) {
-          res.status(403).json({
-            error:
-              'Personal API access has not been granted by an administrator.',
-          });
-          return;
-        }
         res.json(resetTenantKeyPoolHealth(req.authUser!.uid));
       } catch (err) {
         res.status(400).json({
@@ -1030,6 +1002,79 @@ async function bootstrap(): Promise<void> {
           err instanceof Error
             ? err.message
             : 'Failed to save AI Trainer instructions',
+      });
+    }
+  });
+
+  app.post('/api/trainer/test-reply', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const queryText = String(req.body?.queryText || '').trim();
+      if (!queryText) {
+        res.status(400).json({ error: 'Enter a test customer message or question.' });
+        return;
+      }
+      const customerHint =
+        typeof req.body?.customerHint === 'string'
+          ? req.body.customerHint.trim()
+          : undefined;
+      const result = await getTenantManager(req).testTrainedReply(
+        queryText,
+        customerHint
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed testing trained reply.',
+      });
+    }
+  });
+
+  app.get('/api/assistant/chat', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const messages = getTenantManager(req).getAssistantChatHistory();
+      res.json({ messages });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to load AI assistant chat history',
+      });
+    }
+  });
+
+  app.post('/api/assistant/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const message = String(req.body?.message || '').trim();
+      if (!message) {
+        res.status(400).json({ error: 'Please write an instruction first.' });
+        return;
+      }
+      const result = await getTenantManager(req).runAssistantInstruction(message);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to process AI configuration instruction',
+      });
+    }
+  });
+
+  app.delete('/api/assistant/chat', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const messages = getTenantManager(req).clearAssistantChatHistory();
+      res.json({ messages });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to clear AI assistant chat history',
       });
     }
   });
@@ -2328,6 +2373,7 @@ async function bootstrap(): Promise<void> {
     console.log(
       `AI SIP Voice Agent listening on ${hasPassenger ? 'Phusion Passenger' : isNumericPort ? `http://0.0.0.0:${listenPort}` : listenPort} (${isProd ? 'production' : 'development'})`
     );
+    startTenantKeyPoolMaintenance();
     tenantPool.initExistingTenantsOnStartup();
 
     // Built-in Zero-Third-Party Anti-Sleep Engine:

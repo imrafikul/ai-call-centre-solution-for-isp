@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import { GoogleGenAI } from '@google/genai';
 
 export interface CandidateGeminiKey {
@@ -12,7 +14,7 @@ export interface CandidateGeminiKey {
 
 export type GeminiFailureCategory = 'quota' | 'auth' | 'transient';
 
-interface KeyHealthRecord {
+export interface KeyHealthRecord {
   cooldownUntil: number;
   consecutiveFailures: number;
   totalFailures: number;
@@ -21,11 +23,109 @@ interface KeyHealthRecord {
   lastFailureCategory: GeminiFailureCategory | null;
   lastUsedAt: string | null;
   lastFailedAt: string | null;
+  failingSince: string | null;
 }
+
+// Auto-remove API keys that continue failing for more than 2 days (48 hours)
+export const KEY_AUTO_REMOVE_AFTER_MS = 48 * 60 * 60 * 1000;
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const KEY_HEALTH_PATH = path.join(DATA_DIR, 'gemini_key_health.json');
 
 const healthByHash = new Map<string, KeyHealthRecord>();
 const liveClientCache = new Map<string, GoogleGenAI>();
 const standardClientCache = new Map<string, GoogleGenAI>();
+const autoRemoveListeners = new Set<(keyHash: string) => void>();
+
+let healthLoaded = false;
+
+function ensureHealthDataDir(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+}
+
+export function reloadKeyHealthFromDisk(): void {
+  healthByHash.clear();
+  healthLoaded = true;
+  try {
+    ensureHealthDataDir();
+    if (!fs.existsSync(KEY_HEALTH_PATH)) return;
+    const raw = fs.readFileSync(KEY_HEALTH_PATH, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return;
+
+    for (const [keyHash, rec] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!keyHash || !rec || typeof rec !== 'object') continue;
+      const r = rec as Partial<KeyHealthRecord>;
+      healthByHash.set(keyHash, {
+        cooldownUntil:
+          typeof r.cooldownUntil === 'number' && Number.isFinite(r.cooldownUntil)
+            ? r.cooldownUntil
+            : 0,
+        consecutiveFailures:
+          typeof r.consecutiveFailures === 'number' && Number.isFinite(r.consecutiveFailures)
+            ? r.consecutiveFailures
+            : 0,
+        totalFailures:
+          typeof r.totalFailures === 'number' && Number.isFinite(r.totalFailures)
+            ? r.totalFailures
+            : 0,
+        totalSuccesses:
+          typeof r.totalSuccesses === 'number' && Number.isFinite(r.totalSuccesses)
+            ? r.totalSuccesses
+            : 0,
+        lastError: typeof r.lastError === 'string' ? r.lastError : null,
+        lastFailureCategory:
+          r.lastFailureCategory === 'quota' ||
+          r.lastFailureCategory === 'auth' ||
+          r.lastFailureCategory === 'transient'
+            ? r.lastFailureCategory
+            : null,
+        lastUsedAt: typeof r.lastUsedAt === 'string' ? r.lastUsedAt : null,
+        lastFailedAt: typeof r.lastFailedAt === 'string' ? r.lastFailedAt : null,
+        failingSince:
+          typeof r.failingSince === 'string'
+            ? r.failingSince
+            : typeof r.lastFailedAt === 'string' && (r.consecutiveFailures || 0) > 0
+              ? r.lastFailedAt
+              : null,
+      });
+    }
+  } catch {
+    // ignore corrupt/missing health file on startup
+  }
+}
+
+function ensureHealthLoaded(): void {
+  if (!healthLoaded) {
+    reloadKeyHealthFromDisk();
+  }
+}
+
+function persistKeyHealth(): void {
+  try {
+    ensureHealthDataDir();
+    const out: Record<string, KeyHealthRecord> = {};
+    for (const [k, v] of healthByHash.entries()) {
+      out[k] = v;
+    }
+    const tmpPath = `${KEY_HEALTH_PATH}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(out, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpPath, KEY_HEALTH_PATH);
+  } catch {
+    // best-effort persistence
+  }
+}
+
+export function registerAutoRemoveCallback(
+  listener: (keyHash: string) => void
+): () => void {
+  autoRemoveListeners.add(listener);
+  return () => {
+    autoRemoveListeners.delete(listener);
+  };
+}
 
 export function hashApiKey(secret: string): string {
   return crypto.createHash('sha256').update(secret.trim(), 'utf8').digest('hex');
@@ -172,6 +272,7 @@ export function classifyGeminiError(
 }
 
 function getOrCreateHealth(keyHash: string): KeyHealthRecord {
+  ensureHealthLoaded();
   let rec = healthByHash.get(keyHash);
   if (!rec) {
     rec = {
@@ -183,10 +284,38 @@ function getOrCreateHealth(keyHash: string): KeyHealthRecord {
       lastFailureCategory: null,
       lastUsedAt: null,
       lastFailedAt: null,
+      failingSince: null,
     };
     healthByHash.set(keyHash, rec);
   }
   return rec;
+}
+
+export function isKeyEligibleForAutoRemoval(
+  keyHash: string,
+  nowMs = Date.now()
+): boolean {
+  ensureHealthLoaded();
+  const rec = healthByHash.get(keyHash);
+  if (!rec || !rec.failingSince) return false;
+  const failingSinceMs = Date.parse(rec.failingSince);
+  if (!Number.isFinite(failingSinceMs)) return false;
+  if (nowMs - failingSinceMs <= KEY_AUTO_REMOVE_AFTER_MS) return false;
+  return rec.consecutiveFailures >= 2 || rec.lastFailureCategory === 'auth';
+}
+
+export function isKeyAuthCoolingDown(
+  keyHash: string,
+  nowMs = Date.now()
+): boolean {
+  ensureHealthLoaded();
+  const rec = healthByHash.get(keyHash);
+  if (!rec) return false;
+  return (
+    rec.lastFailureCategory === 'auth' &&
+    rec.consecutiveFailures > 0 &&
+    rec.cooldownUntil > nowMs
+  );
 }
 
 export function reportKeySuccess(keyHash: string): void {
@@ -196,20 +325,26 @@ export function reportKeySuccess(keyHash: string): void {
   rec.totalSuccesses += 1;
   rec.lastError = null;
   rec.lastFailureCategory = null;
+  rec.failingSince = null;
   rec.lastUsedAt = new Date().toISOString();
+  persistKeyHealth();
 }
 
 export function reportKeyFailure(
   keyHash: string,
   errorMessage: string,
   closeCode?: number
-): { category: GeminiFailureCategory; cooldownMs: number } {
+): { category: GeminiFailureCategory; cooldownMs: number; autoRemoved: boolean } {
   const rec = getOrCreateHealth(keyHash);
   const category = classifyGeminiError(errorMessage, closeCode);
+  const nowIso = new Date().toISOString();
+  if (!rec.failingSince) {
+    rec.failingSince = nowIso;
+  }
   rec.consecutiveFailures += 1;
   rec.totalFailures += 1;
   rec.lastFailureCategory = category;
-  rec.lastFailedAt = new Date().toISOString();
+  rec.lastFailedAt = nowIso;
   rec.lastError = (errorMessage || `Error code ${closeCode ?? 'unknown'}`).slice(
     0,
     240
@@ -229,10 +364,31 @@ export function reportKeyFailure(
   }
 
   rec.cooldownUntil = Date.now() + cooldownMs;
-  return { category, cooldownMs };
+  persistKeyHealth();
+
+  const shouldRemove = isKeyEligibleForAutoRemoval(keyHash);
+  if (shouldRemove) {
+    for (const listener of autoRemoveListeners) {
+      try {
+        listener(keyHash);
+      } catch {
+        // ignore listener failure
+      }
+    }
+  }
+
+  return { category, cooldownMs, autoRemoved: shouldRemove };
+}
+
+export function deleteKeyHealth(keyHash: string): void {
+  ensureHealthLoaded();
+  if (healthByHash.delete(keyHash)) {
+    persistKeyHealth();
+  }
 }
 
 export function resetKeyHealth(keyHash?: string): void {
+  ensureHealthLoaded();
   if (keyHash) {
     const rec = healthByHash.get(keyHash);
     if (rec) {
@@ -240,14 +396,22 @@ export function resetKeyHealth(keyHash?: string): void {
       rec.consecutiveFailures = 0;
       rec.lastError = null;
       rec.lastFailureCategory = null;
+      rec.failingSince = null;
+      persistKeyHealth();
     }
     return;
   }
+  let changed = false;
   for (const rec of healthByHash.values()) {
     rec.cooldownUntil = 0;
     rec.consecutiveFailures = 0;
     rec.lastError = null;
     rec.lastFailureCategory = null;
+    rec.failingSince = null;
+    changed = true;
+  }
+  if (changed) {
+    persistKeyHealth();
   }
 }
 
@@ -255,16 +419,23 @@ export function getKeyHealthSnapshot(keyHash: string): {
   isCoolingDown: boolean;
   cooldownUntil: string | null;
   lastError: string | null;
+  lastFailureCategory: GeminiFailureCategory | null;
+  failingSince: string | null;
+  autoRemoveAt: string | null;
   successCount: number;
   failureCount: number;
   lastUsedAt: string | null;
 } {
+  ensureHealthLoaded();
   const rec = healthByHash.get(keyHash);
   if (!rec) {
     return {
       isCoolingDown: false,
       cooldownUntil: null,
       lastError: null,
+      lastFailureCategory: null,
+      failingSince: null,
+      autoRemoveAt: null,
       successCount: 0,
       failureCount: 0,
       lastUsedAt: null,
@@ -272,10 +443,20 @@ export function getKeyHealthSnapshot(keyHash: string): {
   }
   const now = Date.now();
   const isCoolingDown = rec.cooldownUntil > now;
+  const failingSinceMs = rec.failingSince ? Date.parse(rec.failingSince) : NaN;
+  const showAutoRemoveAt =
+    Number.isFinite(failingSinceMs) &&
+    (rec.consecutiveFailures >= 2 || rec.lastFailureCategory === 'auth')
+      ? new Date(failingSinceMs + KEY_AUTO_REMOVE_AFTER_MS).toISOString()
+      : null;
+
   return {
     isCoolingDown,
     cooldownUntil: isCoolingDown ? new Date(rec.cooldownUntil).toISOString() : null,
     lastError: rec.lastError,
+    lastFailureCategory: rec.lastFailureCategory,
+    failingSince: rec.failingSince,
+    autoRemoveAt: showAutoRemoveAt,
     successCount: rec.totalSuccesses,
     failureCount: rec.totalFailures,
     lastUsedAt: rec.lastUsedAt,
@@ -293,6 +474,7 @@ export function orderCandidateKeys(
   excludeHashes?: Set<string>,
   options?: { rotateHealthy?: boolean }
 ): CandidateGeminiKey[] {
+  ensureHealthLoaded();
   const now = Date.now();
   const seen = new Set<string>();
   const healthyByTier: Record<'personal' | 'platform' | 'env', CandidateGeminiKey[]> = {

@@ -1,6 +1,7 @@
 export type SipTransport = 'UDP' | 'TCP';
 export type SipTransferMode = 'bridge' | 'refer';
 export type LanguageMode = 'bilingual' | 'bn' | 'en';
+export type AiEngineMode = 'auto' | 'direct_server' | 'gemini_live';
 export type BargeInSensitivity = 'low' | 'medium' | 'high';
 export type SipRegistrationState =
   | 'unconfigured'
@@ -318,6 +319,7 @@ export interface AgentConfig {
   registerExpiresSec: number;
   voiceName: string;
   languageMode: LanguageMode;
+  aiEngineMode?: AiEngineMode;
   transferExtension: string;
   transferMode: SipTransferMode;
   departmentExtensions: DepartmentExtensionsConfig;
@@ -423,6 +425,7 @@ export interface ActiveCallState {
   aiSpeaking: boolean;
   callerSpeaking: boolean;
   transferredTo?: string;
+  activeEngine?: 'gemini_live' | 'direct_server';
 }
 
 export interface TranscriptEntry {
@@ -686,6 +689,9 @@ export interface ApiKeyPoolItemStatus {
   status: 'healthy' | 'cooldown' | 'disabled';
   cooldownUntil: string | null;
   lastError: string | null;
+  lastFailureCategory?: 'quota' | 'auth' | 'transient' | null;
+  failingSince?: string | null;
+  autoRemoveAt?: string | null;
   successCount: number;
   failureCount: number;
   lastUsedAt: string | null;
@@ -700,4 +706,16 @@ export interface PersonalApiServerStatus {
   activeKeyCount?: number;
   healthyKeyCount?: number;
   envKeyCount?: number;
+  sharedActiveKeyCount?: number;
+  sharedHealthyKeyCount?: number;
 }
+
+export interface AssistantChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  appliedActions?: string[];
+  engineUsed?: 'gemini' | 'direct_server';
+  timestamp: string;
+}
+

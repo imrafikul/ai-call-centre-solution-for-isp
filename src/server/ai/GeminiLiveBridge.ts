@@ -681,10 +681,10 @@ export class GeminiLiveBridge {
               : '';
             greetingHint =
               this.config.languageMode === 'bn'
-                ? `The incoming call has just connected. Greet the caller warmly in Bengali (বাংলা) and ask how you can help.${nameNote}${outageNote}`
+                ? `The incoming call has just connected. Greet the caller warmly in natural Bangladeshi Bengali (আসসালামু আলাইকুম দিয়ে শুরু করে ভদ্রভাবে জিজ্ঞেস করুন কীভাবে সাহায্য করতে পারেন).${nameNote}${outageNote}`
                 : this.config.languageMode === 'en'
                   ? `The incoming call has just connected. Greet the caller warmly in English and ask how you can help.${nameNote}${outageNote}`
-                  : `The incoming call has just connected. Greet the caller warmly in Bengali and English (brief bilingual greeting) and ask how you can help.${nameNote}${outageNote}`;
+                  : `The incoming call has just connected. Start warmly in natural Bangladeshi Bengali ("আসসালামু আলাইকুম, স্বাগতম! কীভাবে সাহায্য করতে পারি?") and only switch to English if the caller speaks English.${nameNote}${outageNote}`;
           }
 
           this.session.sendClientContent({
@@ -1554,10 +1554,10 @@ function buildTelephonySystemPrompt(
   const tokenSaver = config.tokenSaverEnabled !== false;
   const languageDirective =
     config.languageMode === 'bn'
-      ? 'Language: Speak strictly in natural, polite Bengali (বাংলা).'
+      ? 'Language: Speak strictly in natural, polite Bangladeshi Bengali (বাংলাদেশি স্বাভাবিক কথ্য বাংলা — যেমন ঢাকা/বাংলাদেশি টোনে কথা বলুন, কঠিন বা অনুবাদসুলভ সাধু ভাষা এড়িয়ে চলুন).'
       : config.languageMode === 'en'
         ? 'Language: Speak strictly in clear, polite English.'
-        : 'Language: Bilingual Bengali (বাংলা) & English. Match the caller language (handle Banglish smoothly).';
+        : 'Language: Default to natural, polite Bangladeshi Bengali (বাংলাদেশি স্বাভাবিক কথ্য বাংলা). If the caller speaks Banglish (e.g. "net slow vai", "bil koto"), ALWAYS reply in natural Bangladeshi Bengali. Switch to English ONLY if the caller speaks full English.';
 
   const transferExt = config.transferExtension || '101';
   const depts = config.departmentExtensions || { sales: '', technical: '', billing: '' };

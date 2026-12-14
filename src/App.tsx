@@ -74,6 +74,7 @@ import { AiTrainerView } from './client/components/AiTrainerView.tsx';
 import { InsightsTicketsView } from './client/components/InsightsTicketsView.tsx';
 import { ProfileModal } from './client/components/ProfileModal.tsx';
 import { PublicBookingPage } from './client/components/PublicBookingPage.tsx';
+import { ConfigAssistantChat } from './client/components/ConfigAssistantChat.tsx';
 
 type NavTab =
   | 'monitor'
@@ -191,6 +192,7 @@ export default function App() {
   const [profileOpen, setProfileOpen] = useState(false);
   const [bstClockText, setBstClockText] = useState(() => getBstHeaderClock());
   const [whisperInput, setWhisperInput] = useState('');
+  const [callerSimInput, setCallerSimInput] = useState('');
   const [sendingWhisper, setSendingWhisper] = useState(false);
   const [whisperNotice, setWhisperNotice] = useState<{
     ok: boolean;
@@ -223,7 +225,8 @@ export default function App() {
   }, []);
 
   const wsRef = useRef<WebSocket | null>(null);
-  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const transcriptContainerRef = useRef<HTMLDivElement | null>(null);
+  const [autoScrollTranscript, setAutoScrollTranscript] = useState(false);
   const authTokenRef = useRef<string | null>(null);
   const activeUidRef = useRef<string | null>(null);
 
@@ -248,6 +251,7 @@ export default function App() {
     setDndNumbers([]);
     setSmartIspSync(null);
     setWhisperInput('');
+    setCallerSimInput('');
     setWhisperNotice(null);
     setQuickDialPhone('');
     setQuickDialName('');
@@ -420,15 +424,27 @@ export default function App() {
     }
   }, []);
 
+  const directServerModeUi = Boolean(
+    config?.aiEngineMode === 'direct_server' ||
+      (config?.aiEngineMode !== 'gemini_live' &&
+        !config?.geminiApiKeyConfigured) ||
+      activeCall?.activeEngine === 'direct_server'
+  );
+
   const {
     isTesting,
+    micNotice,
     testError,
     setTestError,
     startTestCall,
     stopTestCall,
     playPcm24kBase64,
     handleInterrupted,
-  } = useBrowserTestCall(sendWs);
+  } = useBrowserTestCall(sendWs, {
+    languageMode: config?.languageMode,
+    enableSpeechRecognition: directServerModeUi,
+    allowMiclessFallback: directServerModeUi,
+  });
 
   const playAudioRef = useRef(playPcm24kBase64);
   const interruptedRef = useRef(handleInterrupted);
@@ -668,8 +684,12 @@ export default function App() {
   }, [authReady, currentUid, publicBookingUid, setTestError]);
 
   useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [transcript]);
+    if (!autoScrollTranscript) return;
+    const container = transcriptContainerRef.current;
+    if (container) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }, [transcript, autoScrollTranscript]);
 
   const handleSaveConfig = async (payload: ConfigSavePayload) => {
     const res = await authFetch('/api/config', {
@@ -1370,6 +1390,12 @@ export default function App() {
             </div>
           )}
 
+          {micNotice && (
+            <div className="mb-6 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+              {micNotice}
+            </div>
+          )}
+
           {activeTab === 'monitor' && (
             <div className="space-y-6">
               {/* 4-Column Live Status Strip */}
@@ -1783,90 +1809,114 @@ export default function App() {
                         <span aria-hidden="true">·</span>
                         <span className="font-mono tabular-nums">
                           {activeCall
-                            ? `${activeCall.bargeInCount} barge-ins`
-                            : personalApiStatus.usePersonalApi &&
-                                account.allowPersonalApi
-                              ? 'Personal API mode'
-                              : '16kHz / 24kHz Gemini Live'}
+                            ? `${activeCall.bargeInCount} barge-ins · ${
+                                activeCall.activeEngine === 'direct_server'
+                                  ? 'Direct Server (Zero-API)'
+                                  : 'Gemini Live'
+                              }`
+                            : directServerModeUi
+                              ? 'Direct Server Mode (Zero-API)'
+                              : personalApiStatus.usePersonalApi &&
+                                  account.allowPersonalApi
+                                ? 'Personal API mode'
+                                : '16kHz / 24kHz Gemini Live'}
                         </span>
                       </div>
                     </div>
 
-                    {activeCall && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void handleTransfer()}
-                          disabled={
-                            activeCall.status === 'transferring' ||
-                            activeCall.status === 'bridged'
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                        >
-                          <PhoneForwarded className="h-3.5 w-3.5" />
-                          {activeCall.status === 'bridged'
-                            ? `Bridged (${activeCall.transferredTo || config?.transferExtension || '101'})`
-                            : activeCall.status === 'transferring'
-                              ? `Connecting (${activeCall.transferredTo || config?.transferExtension || '101'})...`
-                              : `Takeover (${config?.transferExtension || '101'})`}
-                        </button>
-                        {activeCall.status !== 'bridged' &&
-                          activeCall.status !== 'transferring' && (
-                            <>
-                              {config?.departmentExtensions?.sales && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void handleTransfer(
-                                      config.departmentExtensions.sales
-                                    )
-                                  }
-                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
-                                >
-                                  Sales ({config.departmentExtensions.sales})
-                                </button>
-                              )}
-                              {config?.departmentExtensions?.technical && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void handleTransfer(
-                                      config.departmentExtensions.technical
-                                    )
-                                  }
-                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
-                                >
-                                  Tech ({config.departmentExtensions.technical})
-                                </button>
-                              )}
-                              {config?.departmentExtensions?.billing && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void handleTransfer(
-                                      config.departmentExtensions.billing
-                                    )
-                                  }
-                                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
-                                >
-                                  Billing ({config.departmentExtensions.billing})
-                                </button>
-                              )}
-                            </>
-                          )}
-                        <button
-                          type="button"
-                          onClick={handleHangup}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700 cursor-pointer whitespace-nowrap"
-                        >
-                          <PhoneOff className="h-3.5 w-3.5" />
-                          Hang Up
-                        </button>
-                      </div>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setAutoScrollTranscript((prev) => !prev)}
+                        title="Keep transcript pinned or manually scrolled without jumping the page"
+                        className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                          autoScrollTranscript
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        Auto-scroll: {autoScrollTranscript ? 'ON' : 'OFF'}
+                      </button>
+
+                      {activeCall && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleTransfer()}
+                            disabled={
+                              activeCall.status === 'transferring' ||
+                              activeCall.status === 'bridged'
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                          >
+                            <PhoneForwarded className="h-3.5 w-3.5" />
+                            {activeCall.status === 'bridged'
+                              ? `Bridged (${activeCall.transferredTo || config?.transferExtension || '101'})`
+                              : activeCall.status === 'transferring'
+                                ? `Connecting (${activeCall.transferredTo || config?.transferExtension || '101'})...`
+                                : `Takeover (${config?.transferExtension || '101'})`}
+                          </button>
+                          {activeCall.status !== 'bridged' &&
+                            activeCall.status !== 'transferring' && (
+                              <>
+                                {config?.departmentExtensions?.sales && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleTransfer(
+                                        config.departmentExtensions.sales
+                                      )
+                                    }
+                                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                                  >
+                                    Sales ({config.departmentExtensions.sales})
+                                  </button>
+                                )}
+                                {config?.departmentExtensions?.technical && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleTransfer(
+                                        config.departmentExtensions.technical
+                                      )
+                                    }
+                                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                                  >
+                                    Tech ({config.departmentExtensions.technical})
+                                  </button>
+                                )}
+                                {config?.departmentExtensions?.billing && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleTransfer(
+                                        config.departmentExtensions.billing
+                                      )
+                                    }
+                                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                                  >
+                                    Billing ({config.departmentExtensions.billing})
+                                  </button>
+                                )}
+                              </>
+                            )}
+                          <button
+                            type="button"
+                            onClick={handleHangup}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700 cursor-pointer whitespace-nowrap"
+                          >
+                            <PhoneOff className="h-3.5 w-3.5" />
+                            Hang Up
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
+                  <div
+                    ref={transcriptContainerRef}
+                    className="flex-1 overflow-y-auto px-5 py-4 space-y-3"
+                  >
                     {transcript.length === 0 ? (
                       <div className="h-full flex flex-col items-center justify-center text-center px-6">
                         <Radio className="h-6 w-6 text-slate-300 mb-3" />
@@ -1922,8 +1972,64 @@ export default function App() {
                         </div>
                       ))
                     )}
-                    <div ref={transcriptEndRef} />
                   </div>
+
+                  {activeCall &&
+                    activeCall.status !== 'bridged' &&
+                    activeCall.mode === 'browser-test' &&
+                    activeCall.activeEngine === 'direct_server' && (
+                      <div className="border-t border-slate-200 bg-emerald-50/50 px-4 py-2 space-y-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-semibold text-emerald-900 mr-1">
+                            Caller DTMF / Speech Test:
+                          </span>
+                          {[
+                            { d: '1', label: '1 Bill' },
+                            { d: '2', label: '2 Support' },
+                            { d: '3', label: '3 Packages' },
+                            { d: '4', label: '4 Pay' },
+                            { d: '0', label: '0 Agent' },
+                          ].map((btn) => (
+                            <button
+                              key={btn.d}
+                              type="button"
+                              onClick={() =>
+                                sendWs({ type: 'test:dtmf', digit: btn.d })
+                              }
+                              className="rounded border border-emerald-200 bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-900 hover:bg-emerald-100 cursor-pointer"
+                            >
+                              {btn.label}
+                            </button>
+                          ))}
+                        </div>
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const text = callerSimInput.trim();
+                            if (!text) return;
+                            sendWs({ type: 'test:text', text });
+                            setCallerSimInput('');
+                          }}
+                          className="flex items-center gap-2"
+                        >
+                          <input
+                            type="text"
+                            value={callerSimInput}
+                            onChange={(e) => setCallerSimInput(e.target.value)}
+                            placeholder="Speak into mic OR type what caller asks (Bangla / Banglish / English)..."
+                            className="flex-1 min-w-0 rounded-lg border border-emerald-200 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-700 focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            disabled={!callerSimInput.trim()}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                            Send as Caller
+                          </button>
+                        </form>
+                      </div>
+                    )}
 
                   {activeCall && activeCall.status !== 'bridged' && (
                     <form
@@ -1936,7 +2042,11 @@ export default function App() {
                           type="text"
                           value={whisperInput}
                           onChange={(e) => setWhisperInput(e.target.value)}
-                          placeholder="Silent AI Whisper: e.g. 'Tell him 50% discount available if paid today'..."
+                          placeholder={
+                            activeCall.activeEngine === 'direct_server'
+                              ? 'Direct Server Voice: type a message to speak directly to the caller...'
+                              : "Silent AI Whisper: e.g. 'Tell him 50% discount available if paid today'..."
+                          }
                           className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
                         />
                         <button
@@ -1949,7 +2059,9 @@ export default function App() {
                           ) : (
                             <Send className="h-3.5 w-3.5" />
                           )}
-                          Whisper AI
+                          {activeCall.activeEngine === 'direct_server'
+                            ? 'Speak Live'
+                            : 'Whisper AI'}
                         </button>
                       </div>
                       {whisperNotice && (
@@ -2032,14 +2144,22 @@ export default function App() {
               coverageAreas={config.coverageAreas || []}
               isTesting={isTesting}
               accountExpired={account.plan === 'expired'}
+              aiEngineMode={config.aiEngineMode}
+              geminiApiKeyConfigured={config.geminiApiKeyConfigured}
+              authFetch={authFetch}
               onSaveProfile={handleSaveTrainerProfile}
               onUpsertItem={handleUpsertTrainingItem}
               onDeleteItem={handleDeleteTrainingItem}
               onBulkAddItems={handleBulkAddTrainingItems}
               onSaveCatalog={handleSaveCatalog}
-              onToggleTestVoice={() =>
-                isTesting ? stopTestCall(true) : void startTestCall()
-              }
+              onToggleTestVoice={() => {
+                if (isTesting) {
+                  stopTestCall(true);
+                } else {
+                  setActiveTab('monitor');
+                  void startTestCall();
+                }
+              }}
             />
           )}
 
@@ -2141,6 +2261,16 @@ export default function App() {
         account={account}
         onClose={() => setProfileOpen(false)}
         onSaveProfile={handleSaveProfile}
+      />
+
+      <ConfigAssistantChat
+        key={account.uid}
+        account={account}
+        authFetch={authFetch}
+        onConfigApplied={(updatedConfig) => {
+          setConfig(updatedConfig);
+          setReceiveIncomingCalls(updatedConfig.receiveIncomingCalls !== false);
+        }}
       />
     </div>
   );

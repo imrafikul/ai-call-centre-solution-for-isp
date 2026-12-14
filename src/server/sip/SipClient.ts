@@ -1,4 +1,5 @@
 import dgram from 'dgram';
+import dns from 'dns';
 import net from 'net';
 import os from 'os';
 import crypto from 'crypto';
@@ -167,6 +168,9 @@ export class SipClient {
   private watchdogTimer: NodeJS.Timeout | null = null;
   private lastWatchdogTickMs = Date.now();
   private running = false;
+  private resolvedSipIp: string | null = null;
+  private dnsFailureActive = false;
+  private lastDnsErrorKey: string | null = null;
 
   private dialogs = new Map<string, ActiveDialog>();
   private pendingIncomingInvites = new Map<
@@ -230,7 +234,40 @@ export class SipClient {
   }
 
   updateConfig(newConfig: AgentConfig): void {
+    if (newConfig.sipDomain !== this.config.sipDomain) {
+      this.resolvedSipIp = null;
+      this.dnsFailureActive = false;
+      this.lastDnsErrorKey = null;
+      this.reconnectAttempts = 0;
+    }
     this.config = newConfig;
+  }
+
+  private async resolveSipTarget(domain: string): Promise<string> {
+    const clean = domain.trim();
+    if (net.isIP(clean) !== 0) {
+      this.dnsFailureActive = false;
+      this.lastDnsErrorKey = null;
+      return clean;
+    }
+    try {
+      const res = await dns.promises.lookup(clean, { family: 4 });
+      this.dnsFailureActive = false;
+      this.lastDnsErrorKey = null;
+      return res.address;
+    } catch (err) {
+      this.dnsFailureActive = true;
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code || 'DNS_ERROR')
+          : 'DNS_ERROR';
+      const wrapped = new Error(
+        `Cannot resolve SIP domain "${clean}" (${code}). Check domain spelling in Configuration (e.g. .com vs .co).`
+      ) as Error & { isDnsError?: boolean; dnsCode?: string };
+      wrapped.isDnsError = true;
+      wrapped.dnsCode = code;
+      throw wrapped;
+    }
   }
 
   async start(newConfig?: AgentConfig): Promise<void> {
@@ -264,6 +301,8 @@ export class SipClient {
     );
 
     try {
+      this.resolvedSipIp = await this.resolveSipTarget(this.config.sipDomain);
+
       if (this.config.sipTransport === 'TCP') {
         await this.startTcpTransport();
       } else {
@@ -309,7 +348,18 @@ export class SipClient {
         this.runRegistrationWatchdog();
       }, 10_000);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const errObj = err as Error & { isDnsError?: boolean; dnsCode?: string };
+      const message = errObj?.message || String(err);
+      if (errObj?.isDnsError) {
+        const errorKey = `${this.config.sipDomain}:${errObj.dnsCode || 'DNS_ERROR'}`;
+        if (this.lastDnsErrorKey !== errorKey) {
+          this.lastDnsErrorKey = errorKey;
+          this.callbacks.onLog('SIP', 'info', message);
+        }
+        this.updateState('failed', message);
+        this.scheduleReconnect(60_000, true);
+        return;
+      }
       this.callbacks.onLog('SIP', 'error', `SIP transport start failed: ${message}`);
       this.updateState('failed', `Transport error: ${message}`);
       this.scheduleReconnect();
@@ -387,18 +437,20 @@ export class SipClient {
     }
   }
 
-  private scheduleReconnect(delayOverrideMs?: number): void {
+  private scheduleReconnect(delayOverrideMs?: number, silent = false): void {
     if (!this.running || this.reconnectTimer) return;
     const backoffMs =
       delayOverrideMs ??
       Math.min(20_000, 3000 * Math.pow(1.5, Math.min(this.reconnectAttempts, 5)));
     this.reconnectAttempts++;
     const delaySec = Math.round(backoffMs / 1000);
-    this.callbacks.onLog(
-      'SIP',
-      'warn',
-      `Scheduling automatic SIP re-registration in ${delaySec}s to keep extension online`
-    );
+    if (!silent) {
+      this.callbacks.onLog(
+        'SIP',
+        'info',
+        `Scheduling automatic SIP re-registration in ${delaySec}s to keep extension online`
+      );
+    }
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.running) return;
@@ -487,7 +539,10 @@ export class SipClient {
     }
 
     if (this.state === 'failed' && !this.reconnectTimer) {
-      this.scheduleReconnect(4000);
+      this.scheduleReconnect(
+        this.dnsFailureActive ? 60_000 : 4000,
+        this.dnsFailureActive
+      );
     }
   }
 
@@ -803,7 +858,7 @@ export class SipClient {
   private startTcpTransport(): Promise<void> {
     return new Promise((resolve, reject) => {
       const sock = net.createConnection({
-        host: this.config.sipDomain,
+        host: this.resolvedSipIp || this.config.sipDomain,
         port: this.config.sipPort,
       });
       this.tcpSocket = sock;
@@ -1092,9 +1147,13 @@ export class SipClient {
         } else {
           this.regRefreshPending = false;
           const msg = `No SIP response from ${domain}:${this.config.sipPort} (${transport}). Reconnecting automatically...`;
-          this.callbacks.onLog('SIP', 'error', msg);
+          this.callbacks.onLog(
+            'SIP',
+            this.reconnectAttempts === 0 ? 'warn' : 'info',
+            msg
+          );
           this.updateState('failed', msg);
-          this.scheduleReconnect();
+          this.scheduleReconnect(undefined, this.reconnectAttempts > 0);
         }
       }, 3500);
     }
@@ -2062,14 +2121,24 @@ export class SipClient {
   }
 
   private sendRaw(payload: string, ip: string, port: number): void {
+    const targetIp =
+      ip === this.config.sipDomain && this.resolvedSipIp
+        ? this.resolvedSipIp
+        : ip;
     if (this.config.sipTransport === 'TCP') {
       if (this.tcpSocket && !this.tcpSocket.destroyed) {
         this.tcpSocket.write(payload);
       }
     } else if (this.udpSocket) {
+      if (this.dnsFailureActive && net.isIP(targetIp) === 0) {
+        return;
+      }
       const buf = Buffer.from(payload, 'utf8');
-      this.udpSocket.send(buf, port, ip, (err) => {
+      this.udpSocket.send(buf, port, targetIp, (err) => {
         if (err && this.running) {
+          if (/ENOTFOUND|EAI_AGAIN/i.test(err.message) && this.dnsFailureActive) {
+            return;
+          }
           this.callbacks.onLog(
             'SIP',
             'warn',
