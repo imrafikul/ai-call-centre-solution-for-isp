@@ -64,7 +64,7 @@ export async function signupWithPassword(params: {
   email: string;
   password: string;
   displayName: string;
-  phoneNumber?: string;
+  phoneNumber: string;
 }): Promise<AuthSessionResponse> {
   const res = await fetch('/api/auth/signup', {
     method: 'POST',

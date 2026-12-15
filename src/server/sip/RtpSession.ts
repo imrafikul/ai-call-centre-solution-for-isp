@@ -58,6 +58,7 @@ export class RtpSession {
   private readonly options: RtpSessionOptions;
   private rxPackets = 0;
   private txPackets = 0;
+  private lastSendErrorLogMs = 0;
   private pinholeTimers: NodeJS.Timeout[] = [];
   private lastDtmfTimestamp = -1;
   private lastDtmfEmittedAt = 0;
@@ -454,11 +455,19 @@ export class RtpSession {
     this.rtpTimestamp = (this.rtpTimestamp + payload.length) >>> 0;
     this.txPackets++;
 
-    this.socket.send(packet, this.remotePort, this.remoteIp, (err) => {
-      if (err && !this.closed) {
-        this.onLog?.('warn', `RTP send error: ${err.message}`);
-      }
-    });
+    try {
+      this.socket.send(packet, this.remotePort, this.remoteIp, (err) => {
+        if (err && !this.closed) {
+          const now = Date.now();
+          if (now - this.lastSendErrorLogMs > 5000) {
+            this.lastSendErrorLogMs = now;
+            this.onLog?.('warn', `RTP send notice: ${err.message}`);
+          }
+        }
+      });
+    } catch {
+      // ignore if socket closed concurrently
+    }
   }
 
   private async bindPortInRange(): Promise<number> {

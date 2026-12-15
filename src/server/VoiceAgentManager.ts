@@ -376,7 +376,7 @@ export class VoiceAgentManager {
       onCallAck: (callId, ackSdp) => {
         if (this.activeCall?.callId === callId) {
           this.log('SIP', 'info', `Received ACK for call ${callId}`);
-          if (ackSdp && ackSdp.remotePort > 0 && this.rtpSession) {
+          if (ackSdp && ackSdp.remotePort > 0 && ackSdp.remoteIp !== '0.0.0.0' && this.rtpSession) {
             this.rtpSession.setRemoteEndpoint({
               remoteIp: ackSdp.remoteIp,
               remotePort: ackSdp.remotePort,
@@ -387,6 +387,29 @@ export class VoiceAgentManager {
             this.activeCall.remoteRtpEndpoint = `${ackSdp.remoteIp}:${ackSdp.remotePort}`;
             this.broadcastCallUpdate();
           }
+        }
+      },
+      onCallReInvite: (callId, reInviteSdp) => {
+        if (
+          this.activeCall?.callId === callId &&
+          reInviteSdp.remotePort > 0 &&
+          reInviteSdp.remoteIp !== '0.0.0.0' &&
+          this.rtpSession
+        ) {
+          this.rtpSession.setRemoteEndpoint({
+            remoteIp: reInviteSdp.remoteIp,
+            remotePort: reInviteSdp.remotePort,
+            codec: reInviteSdp.codec,
+            payloadType: reInviteSdp.payloadType,
+            telephoneEventPt: reInviteSdp.telephoneEventPt,
+          });
+          this.activeCall.remoteRtpEndpoint = `${reInviteSdp.remoteIp}:${reInviteSdp.remotePort}`;
+          this.broadcastCallUpdate();
+          this.log(
+            'SIP',
+            'info',
+            `Session refresh (re-INVITE/UPDATE) updated RTP endpoint -> ${this.activeCall.remoteRtpEndpoint}`
+          );
         }
       },
       onCallEnded: (callId, reason) => {
@@ -1223,7 +1246,11 @@ export class VoiceAgentManager {
       (prevSipKey !== nextSipKey ||
         (currentSipState !== 'registered' && currentSipState !== 'registering'))
     ) {
-      await this.sipClient.start(this.config);
+      if (this.sipClient.hasActiveCalls() || this.activeCall?.mode === 'sip') {
+        this.sipClient.requestGracefulRestart();
+      } else {
+        await this.sipClient.start(this.config);
+      }
     }
 
     return this.getPublicConfig();
@@ -1231,6 +1258,10 @@ export class VoiceAgentManager {
 
   async registerSip(): Promise<void> {
     this.log('SIP', 'info', 'Manual SIP registration triggered');
+    if (this.sipClient.hasActiveCalls() || this.activeCall?.mode === 'sip') {
+      this.sipClient.requestGracefulRestart();
+      return;
+    }
     await this.sipClient.start(this.config);
   }
 
@@ -8535,7 +8566,16 @@ export class VoiceAgentManager {
           break;
         }
 
-        const sipSnap = this.sipClient.getStatusSnapshot();
+        let sipSnap = this.sipClient.getStatusSnapshot();
+        if (sipSnap.sipState === 'registering') {
+          for (let waitIdx = 0; waitIdx < 6 && this.campaign.status === 'running'; waitIdx++) {
+            await this.sleepCampaignDelay(2);
+            sipSnap = this.sipClient.getStatusSnapshot();
+            if (sipSnap.sipState === 'registered' || sipSnap.sipState !== 'registering') {
+              break;
+            }
+          }
+        }
         if (sipSnap.sipState !== 'registered') {
           const nextStatus = this.campaign.schedule.enabled
             ? ('scheduled_hold' as const)
@@ -9296,7 +9336,8 @@ export class VoiceAgentManager {
         !this.activeCall ||
         this.activeCall.callId !== callId ||
         this.activeCall.status === 'transferring' ||
-        this.activeCall.status === 'bridged'
+        this.activeCall.status === 'bridged' ||
+        this.activeCall.humanTakeover
       ) {
         this.clearSilenceWatchdog();
         return;

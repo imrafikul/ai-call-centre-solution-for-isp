@@ -416,19 +416,30 @@ function validateUsername(username: string): string {
   return clean;
 }
 
+function validatePhoneNumber(phone: string): string {
+  const clean = String(phone || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+  const digits = clean.replace(/\D/g, '');
+  if (!/^[+0-9\s\-()]{8,40}$/.test(clean) || digits.length < 8 || digits.length > 15) {
+    throw new Error(
+      'Please enter a valid phone number (at least 8 digits, e.g. 017XXXXXXXX).'
+    );
+  }
+  return clean;
+}
+
 export function signupUser(params: {
   username: string;
   email: string;
   password: string;
   displayName: string;
-  phoneNumber?: string;
+  phoneNumber: string;
 }): { account: UserAccount; token: string } {
   ensureAuthStoreSeeded();
 
   const email = validateEmail(params.email);
   const username = validateUsername(params.username);
   const displayName = String(params.displayName || '').trim().slice(0, 120);
-  const phoneNumber = String(params.phoneNumber || '').trim().slice(0, 40);
+  const phoneNumber = validatePhoneNumber(params.phoneNumber);
   const password = String(params.password || '');
 
   if (displayName.length < 2) {
@@ -538,7 +549,14 @@ export function updateUserProfileAndPassword(
   }
 
   if (typeof updates.phoneNumber === 'string') {
-    user.phoneNumber = updates.phoneNumber.trim().slice(0, 40);
+    const trimmedPhone = updates.phoneNumber.trim();
+    if (trimmedPhone.length > 0) {
+      user.phoneNumber = validatePhoneNumber(trimmedPhone);
+    } else if (!user.phoneNumber) {
+      user.phoneNumber = '';
+    } else {
+      throw new Error('Phone number cannot be empty.');
+    }
   }
 
   let rotatedToken: string | undefined;

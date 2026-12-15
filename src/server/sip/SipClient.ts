@@ -63,6 +63,7 @@ export interface SipClientCallbacks {
     invite: IncomingInviteContext
   ) => Promise<IncomingCallHandlerResult>;
   onCallAck: (callId: string, ackSdp?: ParsedSdp) => void;
+  onCallReInvite?: (callId: string, reInviteSdp: ParsedSdp) => void;
   onCallEnded: (callId: string, reason: string) => void;
   onTransferResult: (callId: string, success: boolean, detail: string) => void;
   onLog: (
@@ -82,6 +83,9 @@ interface ActiveDialog {
   remotePort: number;
   answered: boolean;
   routeSet: string[];
+  codec?: 'PCMU' | 'PCMA';
+  payloadType?: number;
+  telephoneEventPt?: number | null;
   lastInviteCSeq?: string;
   last200OkRaw?: string;
   lastRtpPort?: number;
@@ -117,6 +121,7 @@ interface OutboundInviteState {
   toHeader: string;
   branch: string;
   localCSeq: number;
+  rtpPort: number;
   sdpOffer: string;
   authRetries: number;
   ringTimeoutTimer: NodeJS.Timeout | null;
@@ -134,6 +139,8 @@ export class SipClient {
 
   private localIp = '127.0.0.1';
   private localPort = 0;
+  private lastBoundUdpPort = 0;
+  private udpSocketHealthy = false;
   private natIp: string | null = null;
   private natPort: number | null = null;
   private stunIp: string | null = null;
@@ -156,15 +163,20 @@ export class SipClient {
   private regRetryCount = 0;
   private regRefreshPending = false;
   private regRefreshSentAtMs = 0;
+  private consecutiveRegisterFailures = 0;
   private stateEnteredAtMs = Date.now();
   private grantedExpiresSec = 120;
   private lastRegisterSuccessMs = 0;
+  private lastInboundSipMs = 0;
+  private lastNatReRegisterAtMs = 0;
   private keepAliveTimer: NodeJS.Timeout | null = null;
   private natCrlfTimer: NodeJS.Timeout | null = null;
   private awaitingOptionsReply = false;
+  private optionsEverReplied = false;
   private missedOptionsCount = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
+  private pendingTransportRestart = false;
   private watchdogTimer: NodeJS.Timeout | null = null;
   private lastWatchdogTickMs = Date.now();
   private running = false;
@@ -197,6 +209,29 @@ export class SipClient {
 
   hasDialog(callId: string): boolean {
     return this.dialogs.has(callId) || this.pendingIncomingInvites.has(callId);
+  }
+
+  hasActiveCalls(): boolean {
+    return (
+      this.dialogs.size > 0 ||
+      this.outboundCalls.size > 0 ||
+      this.pendingIncomingInvites.size > 0
+    );
+  }
+
+  requestGracefulRestart(): void {
+    if (!this.running) return;
+    if (this.hasActiveCalls()) {
+      this.pendingTransportRestart = true;
+      this.callbacks.onLog(
+        'SIP',
+        'info',
+        'Active SIP call in progress — deferring SIP transport reload until call finishes'
+      );
+      return;
+    }
+    this.pendingTransportRestart = false;
+    void this.start(this.config);
   }
 
   getAdvertisedIp(): string {
@@ -275,7 +310,24 @@ export class SipClient {
       this.config = newConfig;
     }
 
-    await this.stop(false);
+    // Never tear down sockets or dialogs while an active call is in progress
+    if (this.running && this.hasActiveCalls()) {
+      this.pendingTransportRestart = true;
+      this.callbacks.onLog(
+        'SIP',
+        'info',
+        'Preserving active SIP call — deferring transport reset until call completes'
+      );
+      return;
+    }
+
+    const preservePreviousRegIdentity =
+      this.running &&
+      this.config.sipTransport === 'UDP' &&
+      this.udpSocketHealthy &&
+      Boolean(this.udpSocket);
+
+    await this.stop(false, false);
 
     if (!this.config.sipDomain || !this.config.sipUsername) {
       this.updateState('unconfigured', 'Enter SIP Domain and Extension Username to register');
@@ -283,15 +335,21 @@ export class SipClient {
     }
 
     this.running = true;
-    this.regCallId = generateId();
-    this.regFromTag = generateTag();
-    this.regCSeq = 1;
+    this.pendingTransportRestart = false;
+    if (!preservePreviousRegIdentity) {
+      this.regCallId = generateId();
+      this.regFromTag = generateTag();
+      this.regCSeq = 1;
+    }
     this.regAuthRetries = 0;
+    this.regRetryCount = 0;
+    this.consecutiveRegisterFailures = 0;
     this.natIp = null;
     this.natPort = null;
     this.stunIp = null;
     this.symmetricNat = false;
     this.pbxRportConfirmed = false;
+    this.optionsEverReplied = false;
 
     this.localIp = detectLocalIp();
 
@@ -316,10 +374,10 @@ export class SipClient {
 
       this.sendRegister();
 
-      // Lightweight RFC 5626 CRLF NAT pinhole heartbeat every 10s so CGNAT/firewalls never close inbound SIP path
+      // Lightweight RFC 5626 CRLF NAT pinhole heartbeat every 15s so CGNAT/firewalls never close inbound SIP path
       this.natCrlfTimer = setInterval(() => {
         if (!this.running) return;
-        if (this.config.sipTransport === 'UDP' && this.udpSocket) {
+        if (this.config.sipTransport === 'UDP' && this.udpSocket && this.udpSocketHealthy) {
           this.sendRaw('\r\n\r\n', this.config.sipDomain, this.config.sipPort);
         } else if (
           this.config.sipTransport === 'TCP' &&
@@ -329,11 +387,11 @@ export class SipClient {
         ) {
           this.sendRaw('\r\n\r\n', this.config.sipDomain, this.config.sipPort);
         }
-      }, 10_000);
+      }, 15_000);
 
-      // Periodic SIP OPTIONS keep-alive (capped at <=18s to detect stale NAT mappings quickly)
+      // Respect configured keepAliveIntervalSec (15s..45s) instead of flooding PBX every 10-18s
       const keepAliveMs =
-        Math.max(10, Math.min(this.config.keepAliveIntervalSec, 18)) * 1000;
+        Math.max(15, Math.min(this.config.keepAliveIntervalSec || 25, 45)) * 1000;
       this.awaitingOptionsReply = false;
       this.missedOptionsCount = 0;
       this.keepAliveTimer = setInterval(() => {
@@ -342,7 +400,7 @@ export class SipClient {
         }
       }, keepAliveMs);
 
-      // Watchdog ensures SIP extension recovers immediately from NAT expiry, CPU stalls, or dead sockets
+      // Watchdog ensures SIP recovers gracefully in-place without dropping active calls
       this.lastWatchdogTickMs = Date.now();
       this.watchdogTimer = setInterval(() => {
         this.runRegistrationWatchdog();
@@ -366,9 +424,10 @@ export class SipClient {
     }
   }
 
-  async stop(emitStopped = true): Promise<void> {
+  async stop(emitStopped = true, sendUnregister = emitStopped): Promise<void> {
     this.running = false;
     this.regRefreshPending = false;
+    this.pendingTransportRestart = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -394,8 +453,12 @@ export class SipClient {
       this.natCrlfTimer = null;
     }
 
-    // Attempt graceful unregister (Expires: 0) if currently registered
-    if (this.state === 'registered' && (this.udpSocket || this.tcpSocket)) {
+    // Only send Expires: 0 unregister on explicit shutdown/stop, never during auto-reconnect
+    if (
+      sendUnregister &&
+      this.state === 'registered' &&
+      (this.udpSocket || this.tcpSocket)
+    ) {
       try {
         this.sendRegister(undefined, 0);
       } catch {
@@ -403,8 +466,20 @@ export class SipClient {
       }
     }
 
-    for (const callId of this.outboundCalls.keys()) {
-      this.cancelOutboundCall(callId);
+    for (const [callId, ob] of this.outboundCalls.entries()) {
+      if (ob.ringTimeoutTimer) {
+        clearTimeout(ob.ringTimeoutTimer);
+        ob.ringTimeoutTimer = null;
+      }
+      if (!ob.settled) {
+        this.cancelOutboundCall(callId);
+        ob.settled = true;
+        ob.resolve({
+          ok: false,
+          status: 'cancelled',
+          reason: 'SIP transport stopped',
+        });
+      }
     }
     this.outboundCalls.clear();
     this.dialogs.clear();
@@ -412,6 +487,7 @@ export class SipClient {
     this.lastRegisteredContactAddr = null;
 
     if (this.udpSocket) {
+      this.udpSocketHealthy = false;
       try {
         this.udpSocket.close();
       } catch {
@@ -433,27 +509,92 @@ export class SipClient {
     this.localPort = 0;
 
     if (emitStopped) {
+      this.lastBoundUdpPort = 0;
       this.updateState('stopped', 'SIP registration stopped');
     }
+  }
+
+  private maybeRunDeferredRestart(): void {
+    if (!this.pendingTransportRestart || !this.running) return;
+    if (this.hasActiveCalls()) return;
+    this.pendingTransportRestart = false;
+    this.callbacks.onLog(
+      'SIP',
+      'info',
+      'Active SIP call completed — applying deferred SIP transport update'
+    );
+    void this.start(this.config);
+  }
+
+  private async recoverRegistrationInPlace(reason: string): Promise<void> {
+    if (!this.running || !this.config.sipDomain || !this.config.sipUsername) return;
+
+    // On UDP with a healthy bound socket, re-register IN-PLACE without closing socket or changing port
+    if (this.config.sipTransport === 'UDP' && this.udpSocket && this.udpSocketHealthy) {
+      this.regRefreshPending = false;
+      if (this.regTimeoutTimer) {
+        clearTimeout(this.regTimeoutTimer);
+        this.regTimeoutTimer = null;
+      }
+      this.regAuthRetries = 0;
+      this.regRetryCount = 0;
+      try {
+        this.resolvedSipIp = await this.resolveSipTarget(this.config.sipDomain);
+      } catch {
+        // keep last resolved IP if transient DNS blip during active call
+      }
+      if (!this.config.publicIp && !this.pbxRportConfirmed) {
+        await this.refreshNatDiscovery();
+      }
+      if (!this.running) return;
+      this.callbacks.onLog('SIP', 'info', `${reason} (in-place on port ${this.localPort})`);
+      this.sendRegister();
+      return;
+    }
+
+    if (this.hasActiveCalls()) {
+      this.pendingTransportRestart = true;
+      this.callbacks.onLog(
+        'SIP',
+        'warn',
+        `${reason} — active call running, deferring transport reset until call ends`
+      );
+      return;
+    }
+
+    void this.start(this.config);
   }
 
   private scheduleReconnect(delayOverrideMs?: number, silent = false): void {
     if (!this.running || this.reconnectTimer) return;
     const backoffMs =
       delayOverrideMs ??
-      Math.min(20_000, 3000 * Math.pow(1.5, Math.min(this.reconnectAttempts, 5)));
+      Math.min(30_000, 3500 * Math.pow(1.5, Math.min(this.reconnectAttempts, 5)));
     this.reconnectAttempts++;
     const delaySec = Math.round(backoffMs / 1000);
     if (!silent) {
       this.callbacks.onLog(
         'SIP',
         'info',
-        `Scheduling automatic SIP re-registration in ${delaySec}s to keep extension online`
+        `Scheduling automatic SIP recovery in ${delaySec}s without closing bound port`
       );
     }
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.running) return;
+      if (
+        this.config.sipTransport === 'UDP' &&
+        this.udpSocket &&
+        this.udpSocketHealthy &&
+        !this.dnsFailureActive
+      ) {
+        void this.recoverRegistrationInPlace('Running scheduled in-place SIP re-REGISTER');
+        return;
+      }
+      if (this.hasActiveCalls()) {
+        this.pendingTransportRestart = true;
+        return;
+      }
       void this.start(this.config);
     }, backoffMs);
   }
@@ -465,31 +606,50 @@ export class SipClient {
     const tickGapMs = now - this.lastWatchdogTickMs;
     this.lastWatchdogTickMs = now;
 
-    // Detect dead TCP socket immediately
+    // Detect dead TCP socket immediately (defer teardown if call active)
     if (
       this.config.sipTransport === 'TCP' &&
       (!this.tcpSocket || this.tcpSocket.destroyed || !this.tcpSocket.writable)
     ) {
+      if (this.hasActiveCalls()) {
+        this.pendingTransportRestart = true;
+        return;
+      }
       this.callbacks.onLog(
         'SIP',
         'warn',
-        'Watchdog detected dead SIP TCP socket — reconnecting immediately'
+        'Watchdog detected dead SIP TCP socket — reconnecting cleanly'
       );
       void this.start(this.config);
       return;
     }
 
-    // Detect OS/container pause or CPU throttle gap (>22s between 10s ticks)
-    if (tickGapMs > 22_000) {
+    // Detect dead UDP socket (closed unexpectedly)
+    if (this.config.sipTransport === 'UDP' && (!this.udpSocket || !this.udpSocketHealthy)) {
+      if (this.hasActiveCalls()) {
+        this.pendingTransportRestart = true;
+        return;
+      }
+      this.callbacks.onLog(
+        'SIP',
+        'warn',
+        'Watchdog detected closed SIP UDP socket — restoring transport'
+      );
+      void this.start(this.config);
+      return;
+    }
+
+    // Detect OS/container pause or CPU throttle gap (>24s between 10s ticks)
+    if (tickGapMs > 24_000) {
       this.callbacks.onLog(
         'NAT',
         'warn',
-        `Detected ${Math.round(tickGapMs / 1000)}s timer stall — forcing fresh NAT probe & SIP REGISTER`
+        `Detected ${Math.round(tickGapMs / 1000)}s timer stall — refreshing SIP REGISTER in-place`
       );
       this.regRefreshPending = false;
       this.regAuthRetries = 0;
       this.regRetryCount = 0;
-      if (this.config.sipTransport === 'UDP' && !this.config.publicIp) {
+      if (this.config.sipTransport === 'UDP' && !this.config.publicIp && !this.pbxRportConfirmed) {
         void this.refreshNatDiscovery().then(() => {
           if (this.running) this.sendRegister();
         });
@@ -499,32 +659,22 @@ export class SipClient {
       return;
     }
 
-    // Recover if a REGISTER refresh got stuck pending without timeout cleanup
-    if (this.regRefreshPending && this.regRefreshSentAtMs > 0 && now - this.regRefreshSentAtMs > 15_000) {
-      this.callbacks.onLog(
-        'SIP',
-        'warn',
-        'Watchdog cleared stuck REGISTER refresh — reconnecting SIP transport'
-      );
+    // Recover stuck REGISTER in-place instead of tearing down socket/dialogs
+    if (this.regRefreshPending && this.regRefreshSentAtMs > 0 && now - this.regRefreshSentAtMs > 24_000) {
       this.regRefreshPending = false;
-      void this.start(this.config);
+      void this.recoverRegistrationInPlace('Watchdog cleared stuck REGISTER refresh');
       return;
     }
 
-    if (this.state === 'registering' && now - this.stateEnteredAtMs > 25_000) {
-      this.callbacks.onLog(
-        'SIP',
-        'warn',
-        'Watchdog detected stalled SIP registration — restarting transport'
-      );
-      void this.start(this.config);
+    if (this.state === 'registering' && now - this.stateEnteredAtMs > 30_000) {
+      void this.recoverRegistrationInPlace('Watchdog retrying stalled SIP registration');
       return;
     }
 
     if (this.state === 'registered' && !this.regRefreshPending) {
       const elapsedMs = now - this.lastRegisterSuccessMs;
       const renewThresholdMs =
-        Math.max(15, Math.min(50, Math.floor(this.grantedExpiresSec * 0.55))) * 1000;
+        Math.max(20, Math.min(55, Math.floor(this.grantedExpiresSec * 0.6))) * 1000;
       if (this.lastRegisterSuccessMs > 0 && elapsedMs >= renewThresholdMs) {
         this.callbacks.onLog(
           'SIP',
@@ -540,7 +690,7 @@ export class SipClient {
 
     if (this.state === 'failed' && !this.reconnectTimer) {
       this.scheduleReconnect(
-        this.dnsFailureActive ? 60_000 : 4000,
+        this.dnsFailureActive ? 60_000 : 5000,
         this.dnsFailureActive
       );
     }
@@ -574,6 +724,7 @@ export class SipClient {
     this.sendRaw(lines.join('\r\n'), dialog.remoteIp, dialog.remotePort);
     this.dialogs.delete(callId);
     this.callbacks.onLog('SIP', 'info', `Sent BYE for call ${callId}`);
+    this.maybeRunDeferredRestart();
   }
 
   transferCall(callId: string, targetExtension: string): boolean {
@@ -687,6 +838,7 @@ export class SipClient {
         toHeader,
         branch: generateBranch(),
         localCSeq: 1,
+        rtpPort: params.rtpPort,
         sdpOffer,
         authRetries: 0,
         ringTimeoutTimer: null,
@@ -758,6 +910,7 @@ export class SipClient {
           status: 'cancelled',
           reason: 'Call cancelled or no answer',
         });
+        this.maybeRunDeferredRestart();
       }
     }, 1800);
   }
@@ -781,7 +934,8 @@ export class SipClient {
       `Call-ID: ${ob.callId}`,
       `CSeq: ${ob.localCSeq} INVITE`,
       `Contact: <sip:${user}@${advertisedIp}:${advertisedPort};transport=${transport.toLowerCase()}>`,
-      `Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY`,
+      `Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY, UPDATE, INFO, PRACK`,
+      `Supported: timer, replaces`,
       `User-Agent: AI-SIP-Voice-Agent/1.0`,
     ];
 
@@ -806,6 +960,7 @@ export class SipClient {
     callId: string;
     cseqNum: number;
     branch: string;
+    routeSet?: string[];
     remoteIp: string;
     remotePort: number;
   }): void {
@@ -815,6 +970,7 @@ export class SipClient {
     const ackMsg = [
       `ACK ${params.targetUri} SIP/2.0`,
       `Via: SIP/2.0/${transport} ${advertisedIp}:${advertisedPort};branch=${params.branch};rport`,
+      ...(params.routeSet || []).map((r) => `Route: ${r}`),
       `Max-Forwards: 70`,
       `From: ${params.fromHeader}`,
       `To: ${params.toHeader}`,
@@ -829,30 +985,74 @@ export class SipClient {
     this.sendRaw(ackMsg, params.remoteIp, params.remotePort);
   }
 
-  private startUdpTransport(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const sock = dgram.createSocket('udp4');
-      this.udpSocket = sock;
+  private async startUdpTransport(): Promise<void> {
+    const bindWithPort = (preferredPort: number): Promise<void> =>
+      new Promise((resolve, reject) => {
+        const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+        let settled = false;
 
-      sock.once('error', (err) => {
-        reject(err);
+        const onStartupError = (err: Error) => {
+          if (!settled) {
+            settled = true;
+            try {
+              sock.close();
+            } catch {
+              // ignore
+            }
+            reject(err);
+          }
+        };
+
+        sock.once('error', onStartupError);
+
+        sock.on('message', (buf, rinfo) => {
+          this.handleRawPacket(buf.toString('utf8'), rinfo.address, rinfo.port);
+        });
+
+        sock.on('close', () => {
+          if (this.udpSocket === sock) {
+            this.udpSocketHealthy = false;
+            this.udpSocket = null;
+          }
+        });
+
+        sock.bind(preferredPort, '0.0.0.0', () => {
+          if (settled) return;
+          settled = true;
+          sock.removeListener('error', onStartupError);
+          // Permanent runtime error listener prevents unhandled UDP ICMP/ECONNREFUSED crashes
+          sock.on('error', (err) => {
+            if (!this.running) return;
+            this.callbacks.onLog(
+              'SIP',
+              'warn',
+              `SIP UDP socket notice: ${err.message}`
+            );
+          });
+
+          this.udpSocket = sock;
+          this.udpSocketHealthy = true;
+          const addr = sock.address();
+          this.localPort = typeof addr === 'object' ? addr.port : 5060;
+          this.lastBoundUdpPort = this.localPort;
+          this.callbacks.onLog(
+            'SIP',
+            'info',
+            `SIP UDP socket listening on ${this.localIp}:${this.localPort}`
+          );
+          resolve();
+        });
       });
 
-      sock.on('message', (buf, rinfo) => {
-        this.handleRawPacket(buf.toString('utf8'), rinfo.address, rinfo.port);
-      });
-
-      sock.bind(0, '0.0.0.0', () => {
-        const addr = sock.address();
-        this.localPort = typeof addr === 'object' ? addr.port : 5060;
-        this.callbacks.onLog(
-          'SIP',
-          'info',
-          `SIP UDP socket listening on ${this.localIp}:${this.localPort}`
-        );
-        resolve();
-      });
-    });
+    if (this.lastBoundUdpPort > 0) {
+      try {
+        await bindWithPort(this.lastBoundUdpPort);
+        return;
+      } catch {
+        // Preferred port unavailable — fall back cleanly to ephemeral port
+      }
+    }
+    await bindWithPort(0);
   }
 
   private startTcpTransport(): Promise<void> {
@@ -869,7 +1069,11 @@ export class SipClient {
           reject(err);
         } else {
           this.callbacks.onLog('SIP', 'error', `SIP TCP error: ${err.message}`);
-          this.updateState('failed', `TCP disconnected: ${err.message}`);
+          if (!this.hasActiveCalls()) {
+            this.updateState('failed', `TCP disconnected: ${err.message}`);
+          } else {
+            this.pendingTransportRestart = true;
+          }
           this.scheduleReconnect();
         }
       };
@@ -908,7 +1112,11 @@ export class SipClient {
 
       sock.on('close', () => {
         if (this.running) {
-          this.updateState('failed', 'SIP TCP connection closed by server');
+          if (!this.hasActiveCalls()) {
+            this.updateState('failed', 'SIP TCP connection closed by server');
+          } else {
+            this.pendingTransportRestart = true;
+          }
           this.scheduleReconnect();
         }
       });
@@ -1119,7 +1327,8 @@ export class SipClient {
       `CSeq: ${cseq} REGISTER`,
       `Contact: <sip:${user}@${advertisedIp}:${advertisedPort};transport=${transport.toLowerCase()}>;expires=${expires}`,
       `Expires: ${expires}`,
-      `Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY`,
+      `Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY, UPDATE, INFO, PRACK`,
+      `Supported: timer, replaces`,
       `User-Agent: AI-SIP-Voice-Agent/1.0`,
     ];
 
@@ -1136,17 +1345,36 @@ export class SipClient {
       if (this.regTimeoutTimer) clearTimeout(this.regTimeoutTimer);
       this.regTimeoutTimer = setTimeout(() => {
         if (!this.running || !this.regRefreshPending) return;
-        if (this.regRetryCount < 3) {
+        if (this.regRetryCount < 4) {
           this.regRetryCount++;
           this.callbacks.onLog(
             'SIP',
             'warn',
-            `REGISTER timeout — retrying (${this.regRetryCount}/3) to ${domain}:${this.config.sipPort}`
+            `REGISTER timeout — retrying (${this.regRetryCount}/4) to ${domain}:${this.config.sipPort}`
           );
-          this.sendRegister(authHeaderLine, expiresOverride);
+          // On last retry, send a fresh unauthenticated REGISTER so any stale nonce doesn't block challenge
+          this.sendRegister(this.regRetryCount >= 3 ? undefined : authHeaderLine, expiresOverride);
         } else {
           this.regRefreshPending = false;
-          const msg = `No SIP response from ${domain}:${this.config.sipPort} (${transport}). Reconnecting automatically...`;
+          this.consecutiveRegisterFailures++;
+          const withinGrantedLease =
+            this.state === 'registered' &&
+            this.lastRegisterSuccessMs > 0 &&
+            Date.now() - this.lastRegisterSuccessMs <
+              Math.max(45_000, this.grantedExpiresSec * 900);
+
+          // Do not flap to 'failed' or tear down active calls on a single transient refresh timeout
+          if (this.hasActiveCalls() || (withinGrantedLease && this.consecutiveRegisterFailures < 2)) {
+            this.callbacks.onLog(
+              'SIP',
+              'warn',
+              `REGISTER refresh timed out (${this.consecutiveRegisterFailures}) — keeping bound socket & active calls alive, retrying cleanly in 6s`
+            );
+            this.scheduleReconnect(6000, true);
+            return;
+          }
+
+          const msg = `No SIP response from ${domain}:${this.config.sipPort} (${transport}). Recovering automatically...`;
           this.callbacks.onLog(
             'SIP',
             this.reconnectAttempts === 0 ? 'warn' : 'info',
@@ -1155,32 +1383,48 @@ export class SipClient {
           this.updateState('failed', msg);
           this.scheduleReconnect(undefined, this.reconnectAttempts > 0);
         }
-      }, 3500);
+      }, 4500);
     }
   }
 
   private sendOptionsKeepAlive(): void {
     if (!this.config.sipDomain || !this.config.sipUsername) return;
 
+    const keepAliveMs =
+      Math.max(15, Math.min(this.config.keepAliveIntervalSec || 25, 45)) * 1000;
+    const msSinceInbound =
+      this.lastInboundSipMs > 0 ? Date.now() - this.lastInboundSipMs : Infinity;
+
+    // Any recent inbound SIP traffic proves the NAT pinhole and PBX path are healthy
     if (this.awaitingOptionsReply) {
-      this.missedOptionsCount++;
-      if (this.missedOptionsCount >= 2 && !this.regRefreshPending) {
+      if (msSinceInbound < keepAliveMs * 2.5) {
+        this.awaitingOptionsReply = false;
         this.missedOptionsCount = 0;
-        this.callbacks.onLog(
-          'NAT',
-          'warn',
-          'Missed consecutive OPTIONS keep-alive replies — refreshing SIP REGISTER'
-        );
-        this.regAuthRetries = 0;
-        this.regRetryCount = 0;
-        if (this.config.sipTransport === 'UDP' && !this.config.publicIp) {
-          void this.refreshNatDiscovery().then(() => {
-            if (this.running) this.sendRegister();
-          });
-        } else {
-          this.sendRegister();
+      } else {
+        this.missedOptionsCount++;
+        const missedThreshold = this.optionsEverReplied ? 3 : 4;
+        if (this.missedOptionsCount >= missedThreshold && !this.regRefreshPending) {
+          this.missedOptionsCount = 0;
+          this.callbacks.onLog(
+            'SIP',
+            'info',
+            'No recent inbound SIP signaling — sending proactive in-place REGISTER heartbeat'
+          );
+          this.regAuthRetries = 0;
+          this.regRetryCount = 0;
+          if (
+            this.config.sipTransport === 'UDP' &&
+            !this.config.publicIp &&
+            !this.pbxRportConfirmed
+          ) {
+            void this.refreshNatDiscovery().then(() => {
+              if (this.running) this.sendRegister();
+            });
+          } else {
+            this.sendRegister();
+          }
+          return;
         }
-        return;
       }
     }
 
@@ -1203,6 +1447,7 @@ export class SipClient {
       `Call-ID: ${generateId()}`,
       `CSeq: ${this.optionsCSeq++} OPTIONS`,
       `Contact: <sip:${user}@${advertisedIp}:${advertisedPort};transport=${transport.toLowerCase()}>`,
+      `Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY, UPDATE, INFO, PRACK`,
       `User-Agent: AI-SIP-Voice-Agent/1.0`,
       `Content-Length: 0`,
       '',
@@ -1220,6 +1465,8 @@ export class SipClient {
 
     const msg = parseSipMessage(raw);
     if (!msg) return;
+
+    this.lastInboundSipMs = Date.now();
 
     // Extract NAT rport / received from top Via header on responses
     if (msg.isResponse) {
@@ -1263,17 +1510,20 @@ export class SipClient {
         `SIP rport mapped external signaling address to ${this.natIp || this.localIp}:${this.natPort || this.localPort}`
       );
       const currentContactAddr = `${this.getAdvertisedIp()}:${this.getAdvertisedPort()}`;
+      const now = Date.now();
       if (
         this.running &&
         this.state === 'registered' &&
         !this.regRefreshPending &&
         this.lastRegisteredContactAddr &&
-        this.lastRegisteredContactAddr !== currentContactAddr
+        this.lastRegisteredContactAddr !== currentContactAddr &&
+        now - this.lastNatReRegisterAtMs > 15_000
       ) {
+        this.lastNatReRegisterAtMs = now;
         this.callbacks.onLog(
           'NAT',
           'info',
-          'External NAT mapping updated — refreshing REGISTER immediately'
+          'External NAT mapping updated — refreshing REGISTER in-place'
         );
         this.regAuthRetries = 0;
         this.regRetryCount = 0;
@@ -1301,7 +1551,9 @@ export class SipClient {
         this.regRefreshPending = false;
         this.regAuthRetries = 0;
         this.reconnectAttempts = 0;
+        this.consecutiveRegisterFailures = 0;
         this.missedOptionsCount = 0;
+        this.awaitingOptionsReply = false;
         this.lastRegisterAt = new Date().toISOString();
         this.lastRegisterSuccessMs = Date.now();
         const expiresHeader = getHeader(msg, 'expires');
@@ -1317,13 +1569,13 @@ export class SipClient {
         }
 
         this.grantedExpiresSec = grantedExpires;
-        // Refresh at 45% of granted expiry, capped at 45s max so NAT mappings stay anchored even when PBX grants 3600s
+        // Refresh at 50% of granted expiry, capped at 55s max so NAT mappings stay anchored without spamming PBX
         const refreshSec = Math.max(
-          15,
+          20,
           Math.min(
-            45,
-            Math.floor(grantedExpires * 0.45),
-            Math.max(15, grantedExpires - 15)
+            55,
+            Math.floor(grantedExpires * 0.5),
+            Math.max(20, grantedExpires - 15)
           )
         );
         if (this.registerTimer) clearTimeout(this.registerTimer);
@@ -1346,11 +1598,14 @@ export class SipClient {
         );
 
         const expectedContactAddr = `${this.getAdvertisedIp()}:${this.getAdvertisedPort()}`;
+        const now = Date.now();
         if (
           this.pbxRportConfirmed &&
           this.lastRegisteredContactAddr &&
-          this.lastRegisteredContactAddr !== expectedContactAddr
+          this.lastRegisteredContactAddr !== expectedContactAddr &&
+          now - this.lastNatReRegisterAtMs > 15_000
         ) {
+          this.lastNatReRegisterAtMs = now;
           this.callbacks.onLog(
             'NAT',
             'info',
@@ -1364,7 +1619,7 @@ export class SipClient {
       }
 
       if (code === 401 || code === 407) {
-        if (this.regAuthRetries >= 2) {
+        if (this.regAuthRetries >= 3) {
           this.regRefreshPending = false;
           this.updateState(
             'failed',
@@ -1404,6 +1659,16 @@ export class SipClient {
 
       if (code >= 400) {
         this.regRefreshPending = false;
+        this.consecutiveRegisterFailures++;
+        if (code === 423) {
+          const minExp = Number(getHeader(msg, 'min-expires') || 60);
+          if (Number.isFinite(minExp) && minExp > 0) {
+            this.grantedExpiresSec = Math.max(this.grantedExpiresSec, minExp);
+            this.callbacks.onLog('SIP', 'info', `PBX requested Min-Expires: ${minExp}s — retrying REGISTER`);
+            this.sendRegister(undefined, minExp);
+            return;
+          }
+        }
         this.updateState(
           'failed',
           `SIP ${code} ${msg.reasonPhrase || 'Registration rejected'}`
@@ -1420,6 +1685,7 @@ export class SipClient {
 
     if (cseq.includes('OPTIONS')) {
       this.awaitingOptionsReply = false;
+      this.optionsEverReplied = true;
       this.missedOptionsCount = 0;
       this.lastKeepAliveAt = new Date().toISOString();
       this.callbacks.onStatusChange(
@@ -1566,12 +1832,10 @@ export class SipClient {
         }
 
         const contactHeader = getHeader(msg, 'contact') || '';
-        const contactUriMatch = /<([^>]+)>/.exec(contactHeader);
-        const remoteTargetUri = contactUriMatch
-          ? contactUriMatch[1]
-          : ob.targetUri;
+        const remoteTargetUri = extractSipUri(contactHeader, ob.targetUri);
+        const routeSet = parseRecordRouteHeaders(msg.headers['record-route']).reverse();
 
-        // Send ACK with new transaction branch for 2xx response
+        // Send ACK with Route set and new transaction branch for 2xx response
         this.sendOutboundAck({
           targetUri: remoteTargetUri,
           fromHeader: ob.fromHeader,
@@ -1579,12 +1843,12 @@ export class SipClient {
           callId: ob.callId,
           cseqNum: ob.localCSeq,
           branch: generateBranch(),
+          routeSet,
           remoteIp,
           remotePort,
         });
 
         const parsedSdp = parseSdp(msg.body);
-        const routeSet = [...(msg.headers['record-route'] || [])].reverse();
         ob.settled = true;
         this.outboundCalls.delete(callId);
 
@@ -1599,6 +1863,7 @@ export class SipClient {
             remotePort,
             answered: true,
             routeSet,
+            lastRtpPort: ob.rtpPort,
           });
           this.hangupCall(callId);
           ob.resolve({
@@ -1619,6 +1884,10 @@ export class SipClient {
           remotePort,
           answered: true,
           routeSet,
+          codec: parsedSdp.codec,
+          payloadType: parsedSdp.payloadType,
+          telephoneEventPt: parsedSdp.telephoneEventPt,
+          lastRtpPort: ob.rtpPort,
         });
 
         this.callbacks.onLog(
@@ -1673,6 +1942,7 @@ export class SipClient {
           `Outbound call to ${ob.targetNumber} ended: ${reason}`
         );
         ob.resolve({ ok: false, status, reason });
+        this.maybeRunDeferredRestart();
         return;
       }
       return;
@@ -1709,7 +1979,8 @@ export class SipClient {
         [
           `Contact: <sip:${this.config.sipUsername}@${this.getAdvertisedIp()}:${this.getAdvertisedPort()};transport=${transport}>`,
           `Accept: application/sdp`,
-          `Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY`,
+          `Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY, UPDATE, INFO, PRACK`,
+          `Supported: timer, replaces`,
         ]
       );
       this.sendRaw(resp, remoteIp, remotePort);
@@ -1723,29 +1994,39 @@ export class SipClient {
       const contactHeader = getHeader(msg, 'contact') || '';
 
       const existingDialog = this.dialogs.get(callId);
-      if (existingDialog?.last200OkRaw) {
-        if (!existingDialog.lastInviteCSeq || existingDialog.lastInviteCSeq === cseqHeader) {
-          // Retransmitted initial INVITE — re-send cached 200 OK
+      if (existingDialog) {
+        if (existingDialog.last200OkRaw && existingDialog.lastInviteCSeq === cseqHeader) {
+          // Retransmitted initial INVITE or re-INVITE — re-send cached 200 OK
           this.sendRaw(existingDialog.last200OkRaw, remoteIp, remotePort);
           return;
         }
-        // In-dialog re-INVITE (different CSeq): respond cleanly with updated Via/CSeq & SDP
+        // In-dialog re-INVITE (works for both inbound & outbound calls — Session-Timers / media refresh)
         const reInviteSdp = msg.body.trim() ? parseSdp(msg.body) : null;
+        if (reInviteSdp && reInviteSdp.remotePort > 0 && reInviteSdp.remoteIp !== '0.0.0.0') {
+          this.callbacks.onCallReInvite?.(callId, reInviteSdp);
+        }
+        if (contactHeader) {
+          existingDialog.remoteTargetUri = extractSipUri(contactHeader, existingDialog.remoteTargetUri);
+        }
+        existingDialog.remoteIp = remoteIp;
+        existingDialog.remotePort = remotePort;
         const sdpIp = this.getSdpAdvertisedIp();
         const rtpPort = existingDialog.lastRtpPort || this.config.rtpPortRangeStart;
         const sdpBody = buildSdpAnswer({
           advertisedIp: sdpIp,
           rtpPort,
-          codec: reInviteSdp?.codec || 'PCMU',
-          payloadType: reInviteSdp?.payloadType ?? 0,
-          telephoneEventPt: reInviteSdp?.telephoneEventPt ?? 101,
+          codec: reInviteSdp?.codec || existingDialog.codec || 'PCMU',
+          payloadType: reInviteSdp?.payloadType ?? existingDialog.payloadType ?? 0,
+          telephoneEventPt: reInviteSdp?.telephoneEventPt ?? existingDialog.telephoneEventPt ?? 101,
           sessionId: String(Math.floor(Date.now() / 1000)),
         });
         const transport = this.config.sipTransport;
+        const sessionTimerHeaders = buildSessionTimerResponseHeaders(msg);
+        const reOkToHeader = toHeader.includes(';tag=') ? toHeader : existingDialog.fromHeader;
         const reOk = buildResponseWithToTag(
           viaHeaders,
           fromHeader,
-          existingDialog.fromHeader,
+          reOkToHeader,
           callId,
           cseqHeader,
           200,
@@ -1753,6 +2034,8 @@ export class SipClient {
           [
             `Contact: <sip:${this.config.sipUsername}@${this.getAdvertisedIp()}:${this.getAdvertisedPort()};transport=${transport.toLowerCase()}>`,
             `Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY, UPDATE, INFO, PRACK`,
+            `Supported: timer, replaces`,
+            ...sessionTimerHeaders,
             `Content-Type: application/sdp`,
           ],
           sdpBody
@@ -1944,6 +2227,7 @@ export class SipClient {
             sessionId,
           });
 
+      const sessionTimerHeaders = buildSessionTimerResponseHeaders(msg);
       const okResp = buildResponseWithToTag(
         viaHeaders,
         fromHeader,
@@ -1955,6 +2239,8 @@ export class SipClient {
         [
           `Contact: <sip:${this.config.sipUsername}@${sipAdvertisedIp}:${advertisedPort};transport=${transport.toLowerCase()}>`,
           `Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY, UPDATE, INFO, PRACK`,
+          `Supported: timer, replaces`,
+          ...sessionTimerHeaders,
           `Content-Type: application/sdp`,
         ],
         sdpAnswer
@@ -1962,7 +2248,7 @@ export class SipClient {
 
       this.dialogs.set(callId, {
         callId,
-        remoteTargetUri,
+        remoteTargetUri: extractSipUri(contactHeader, remoteTargetUri),
         // For server-initiated requests inside dialog (BYE/REFER), From is our local To, To is remote From
         fromHeader: taggedToHeader,
         toHeader: fromHeader,
@@ -1970,7 +2256,10 @@ export class SipClient {
         remoteIp,
         remotePort,
         answered: true,
-        routeSet: [...(msg.headers['record-route'] || [])],
+        routeSet: parseRecordRouteHeaders(msg.headers['record-route']),
+        codec: effectiveSdp.codec,
+        payloadType: effectiveSdp.payloadType,
+        telephoneEventPt: effectiveSdp.telephoneEventPt,
         lastInviteCSeq: cseqHeader,
         last200OkRaw: okResp,
         lastRtpPort: mediaResult.rtpPort,
@@ -2028,6 +2317,7 @@ export class SipClient {
 
       this.dialogs.delete(callId);
       this.callbacks.onCallEnded(callId, 'Caller cancelled before answer');
+      this.maybeRunDeferredRestart();
       return;
     }
 
@@ -2048,6 +2338,7 @@ export class SipClient {
       );
       this.dialogs.delete(callId);
       this.callbacks.onCallEnded(callId, 'Caller hung up (BYE)');
+      this.maybeRunDeferredRestart();
       return;
     }
 
@@ -2102,6 +2393,30 @@ export class SipClient {
       const taggedTo = toHdr.includes(';tag=')
         ? toHdr
         : dialog?.fromHeader || `${toHdr};tag=${generateTag()}`;
+      const extraHeaders: string[] = [];
+      let responseBody = '';
+
+      if (method === 'UPDATE') {
+        extraHeaders.push(`Supported: timer, replaces`, ...buildSessionTimerResponseHeaders(msg));
+        if (msg.body.trim()) {
+          const updateSdp = parseSdp(msg.body);
+          if (updateSdp) {
+            if (updateSdp.remotePort > 0 && updateSdp.remoteIp !== '0.0.0.0') {
+              this.callbacks.onCallReInvite?.(callId, updateSdp);
+            }
+            responseBody = buildSdpAnswer({
+              advertisedIp: this.getSdpAdvertisedIp(),
+              rtpPort: dialog?.lastRtpPort || this.config.rtpPortRangeStart,
+              codec: updateSdp.codec,
+              payloadType: updateSdp.payloadType,
+              telephoneEventPt: updateSdp.telephoneEventPt,
+              sessionId: String(Math.floor(Date.now() / 1000)),
+            });
+            extraHeaders.push('Content-Type: application/sdp');
+          }
+        }
+      }
+
       this.sendRaw(
         buildResponseWithToTag(
           viaHeaders,
@@ -2111,7 +2426,8 @@ export class SipClient {
           getHeader(msg, 'cseq') || '',
           200,
           'OK',
-          []
+          extraHeaders,
+          responseBody
         ),
         remoteIp,
         remotePort
@@ -2341,6 +2657,46 @@ function generateTag(): string {
 
 function generateId(): string {
   return `${crypto.randomBytes(10).toString('hex')}@ai-sip-agent`;
+}
+
+function parseRecordRouteHeaders(values: string[] | undefined): string[] {
+  if (!values || values.length === 0) return [];
+  const routes: string[] = [];
+  for (const rawLine of values) {
+    let current = '';
+    let inAngles = false;
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i];
+      if (ch === '<') inAngles = true;
+      else if (ch === '>') inAngles = false;
+      if (ch === ',' && !inAngles) {
+        const trimmed = current.trim();
+        if (trimmed) routes.push(trimmed);
+        current = '';
+      } else {
+        current += ch;
+      }
+    }
+    const trimmed = current.trim();
+    if (trimmed) routes.push(trimmed);
+  }
+  return routes;
+}
+
+function extractSipUri(headerValue: string, fallback: string): string {
+  if (!headerValue) return fallback;
+  const bracketed = /<([^>]+)>/.exec(headerValue);
+  if (bracketed?.[1]) return bracketed[1].trim();
+  const bare = /(sips?:[^\s;>]+)/i.exec(headerValue);
+  return bare?.[1]?.trim() || fallback;
+}
+
+function buildSessionTimerResponseHeaders(msg: SipMessage): string[] {
+  const se = getHeader(msg, 'session-expires') || getHeader(msg, 'x');
+  if (!se) return [];
+  const hasRefresher = /;refresher=/i.test(se);
+  const value = hasRefresher ? se.trim() : `${se.trim()};refresher=uac`;
+  return [`Session-Expires: ${value}`, `Require: timer`];
 }
 
 function detectLocalIp(): string {

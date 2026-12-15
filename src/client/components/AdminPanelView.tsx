@@ -10,10 +10,13 @@ import {
   Download,
   KeyRound,
   Loader2,
+  Mail,
+  Phone,
   Plus,
   Power,
   RefreshCw,
   RotateCcw,
+  Search,
   Server,
   Trash2,
   Upload,
@@ -56,6 +59,7 @@ export function AdminPanelView({
   const [resetPassUid, setResetPassUid] = useState<string | null>(null);
   const [resetPassValue, setResetPassValue] = useState('');
   const [userNotice, setUserNotice] = useState<string | null>(null);
+  const [userSearch, setUserSearch] = useState('');
 
   // Admin API Provisioning state
   const [targetAccountId, setTargetAccountId] = useState('__platform__');
@@ -661,7 +665,7 @@ export function AdminPanelView({
                 </option>
                 {users.map((u) => (
                   <option key={u.uid} value={u.uid}>
-                    {u.displayName} ({u.email})
+                    {u.displayName} ({u.email}{u.phoneNumber ? ` · ${u.phoneNumber}` : ''})
                   </option>
                 ))}
               </select>
@@ -1078,13 +1082,25 @@ export function AdminPanelView({
 
       {/* Registered Users & Personal API Access Controls */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
-        <div className="border-b border-slate-100 pb-4">
-          <h3 className="text-base font-semibold text-slate-900">
-            User Accounts &amp; Personal API Permissions
-          </h3>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Every registered account gets a 30-day free trial automatically. Manage Personal API access, extensions, roles, and password resets below.
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900">
+              User Accounts &amp; Personal API Permissions
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Registered account names, email addresses, phone numbers, roles, and password resets.
+            </p>
+          </div>
+          <div className="relative w-full sm:w-64">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              value={userSearch}
+              onChange={(e) => setUserSearch(e.target.value)}
+              placeholder="Search name, email, phone..."
+              className="w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
         </div>
 
         {userNotice && (
@@ -1097,16 +1113,37 @@ export function AdminPanelView({
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-slate-500">
-                <th className="px-4 py-3 font-medium">User</th>
+                <th className="px-4 py-3 font-medium">Name</th>
+                <th className="px-4 py-3 font-medium">Email</th>
+                <th className="px-4 py-3 font-medium">Phone Number</th>
                 <th className="px-4 py-3 font-medium">Role</th>
                 <th className="px-4 py-3 font-medium">Plan</th>
-                <th className="px-4 py-3 font-medium text-right">Expires</th>
                 <th className="px-4 py-3 font-medium">Personal API Access</th>
                 <th className="px-4 py-3 font-medium text-right">Quick Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {users.map((u) => {
+              {(() => {
+                const q = userSearch.trim().toLowerCase();
+                const filteredUsers = q
+                  ? users.filter(
+                      (u) =>
+                        (u.displayName || '').toLowerCase().includes(q) ||
+                        (u.username || '').toLowerCase().includes(q) ||
+                        (u.email || '').toLowerCase().includes(q) ||
+                        (u.phoneNumber || '').toLowerCase().includes(q)
+                    )
+                  : users;
+                if (filteredUsers.length === 0) {
+                  return (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                        No registered user matches your search.
+                      </td>
+                    </tr>
+                  );
+                }
+                return filteredUsers.map((u) => {
                 const isSelf = u.uid === currentAdmin.uid;
                 const busy = busyUid === u.uid;
                 const isResetting = resetPassUid === u.uid;
@@ -1114,14 +1151,32 @@ export function AdminPanelView({
                   <tr key={u.uid} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3">
                       <div className="font-medium text-slate-900">
-                        {u.displayName}{' '}
-                        {u.username && (
-                          <span className="font-mono text-[11px] text-slate-500">
-                            @{u.username}
-                          </span>
-                        )}
+                        {u.displayName}
                       </div>
-                      <div className="text-slate-500">{u.email}</div>
+                      {u.username && (
+                        <div className="font-mono text-[11px] text-slate-500">
+                          @{u.username}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="inline-flex items-center gap-1.5 text-slate-700 font-mono text-[11px]">
+                        <Mail className="h-3 w-3 text-slate-400 shrink-0" />
+                        <span>{u.email}</span>
+                      </div>
+                    </td>
+                    <td className="px-4 py-3">
+                      {u.phoneNumber ? (
+                        <a
+                          href={`tel:${u.phoneNumber}`}
+                          className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-slate-800 hover:text-slate-950 whitespace-nowrap"
+                        >
+                          <Phone className="h-3 w-3 text-emerald-600 shrink-0" />
+                          {u.phoneNumber}
+                        </a>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       <span
@@ -1135,12 +1190,9 @@ export function AdminPanelView({
                       </span>
                     </td>
                     <td className="px-4 py-3">
-                      <span className="font-medium text-emerald-700">
+                      <span className="font-medium text-emerald-700 whitespace-nowrap">
                         {u.plan === 'licensed' ? 'Free (Licensed)' : 'Free Access'}
                       </span>
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-600">
-                      Unlimited (Free)
                     </td>
                     <td className="px-4 py-3">
                       <span className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">
@@ -1213,7 +1265,8 @@ export function AdminPanelView({
                     </td>
                   </tr>
                 );
-              })}
+              });
+              })()}
             </tbody>
           </table>
         </div>

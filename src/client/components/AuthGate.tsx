@@ -85,6 +85,18 @@ export function AuthGate({ authError, onAuthenticated }: AuthGateProps) {
       );
       return;
     }
+    const cleanPhone = phoneNumber.trim();
+    const phoneDigits = cleanPhone.replace(/\D/g, '');
+    if (
+      !/^[+0-9\s\-()]{8,40}$/.test(cleanPhone) ||
+      phoneDigits.length < 8 ||
+      phoneDigits.length > 15
+    ) {
+      setLocalError(
+        'Please enter a valid phone number (e.g. 017XXXXXXXX).'
+      );
+      return;
+    }
     if (!email.trim()) {
       setLocalError('Please enter a valid email address.');
       return;
@@ -294,13 +306,15 @@ export function AuthGate({ authError, onAuthenticated }: AuthGateProps) {
                     htmlFor="signup-phone"
                     className="block text-xs font-medium text-slate-700 mb-1"
                   >
-                    Phone (Optional)
+                    Phone Number *
                   </label>
                   <div className="relative">
                     <Phone className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                     <input
                       id="signup-phone"
                       type="tel"
+                      autoComplete="tel"
+                      required
                       maxLength={40}
                       value={phoneNumber}
                       onChange={(e) => setPhoneNumber(e.target.value)}
