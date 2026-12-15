@@ -19,6 +19,7 @@ import {
   PhoneOff,
   PhoneOutgoing,
   Radio,
+  Receipt,
   RefreshCw,
   Send,
   Settings,
@@ -84,9 +85,11 @@ import { PublicWebChatPage } from './client/components/PublicWebChatPage.tsx';
 import { PublicCustomerPortalPage } from './client/components/PublicCustomerPortalPage.tsx';
 import { PublicTechJobPage } from './client/components/PublicTechJobPage.tsx';
 import { ConfigAssistantChat } from './client/components/ConfigAssistantChat.tsx';
+import { IspBillingSuiteView } from './client/components/IspBillingSuiteView.tsx';
 
 type NavTab =
   | 'monitor'
+  | 'billing'
   | 'trainer'
   | 'campaign'
   | 'analytics'
@@ -177,6 +180,7 @@ export default function App() {
   const [payments, setPayments] = useState<PaymentTransactionRecord[]>([]);
   const [paymentSmsInbox, setPaymentSmsInbox] = useState<PaymentSmsInboxRecord[]>([]);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
+  const [billingRefreshNonce, setBillingRefreshNonce] = useState(0);
   const [dndNumbers, setDndNumbers] = useState<string[]>([]);
   const [smartIspSync, setSmartIspSync] = useState<SmartIspSyncSummary | null>(
     null
@@ -702,6 +706,8 @@ export default function App() {
             setBroadcastState(msg.payload);
           } else if (msg.type === 'inventory:update') {
             setInventory(msg.payload);
+          } else if (msg.type === 'billing:update') {
+            setBillingRefreshNonce((n) => n + 1);
           } else if (msg.type === 'call:audio') {
             playMonitorAudioRef.current(msg.payload);
           } else if (msg.type === 'test:audio') {
@@ -1190,6 +1196,7 @@ export default function App() {
 
   const tabTitles: Record<NavTab, string> = {
     monitor: 'Live Monitor',
+    billing: 'ISP Billing Software',
     trainer: 'AI Trainer',
     campaign: 'Billing Campaigns',
     analytics: 'Insights & Tickets',
@@ -1216,6 +1223,7 @@ export default function App() {
     badge?: number;
   }> = [
     { id: 'monitor', label: 'Live Monitor', icon: Activity },
+    { id: 'billing', label: 'ISP Billing', icon: Receipt },
     { id: 'trainer', label: 'AI Trainer', icon: GraduationCap },
     { id: 'campaign', label: 'Billing Campaigns', icon: PhoneOutgoing },
     {
@@ -2308,6 +2316,16 @@ export default function App() {
                 </section>
               </div>
             </div>
+          )}
+
+          {activeTab === 'billing' && (
+            <IspBillingSuiteView
+              isReseller={isReseller}
+              resellerZone={account.assignedZone}
+              mikrotikEnabled={Boolean(config?.mikrotik?.enabled)}
+              billingRefreshNonce={billingRefreshNonce}
+              authFetch={authFetch}
+            />
           )}
 
           {activeTab === 'trainer' && config && (

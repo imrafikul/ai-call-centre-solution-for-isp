@@ -2534,6 +2534,540 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  // ==========================================
+  // Standalone ISP Billing Software APIs
+  // ==========================================
+  const getResellerZoneFilter = (req: AuthenticatedRequest): string | undefined =>
+    req.authUser?.role === 'reseller' && req.authUser.assignedZone
+      ? req.authUser.assignedZone.trim()
+      : undefined;
+
+  const assertSubscriberInResellerZone = (
+    req: AuthenticatedRequest,
+    zoneValue?: string
+  ) => {
+    const rz = getResellerZoneFilter(req);
+    if (rz && !(zoneValue || '').toLowerCase().includes(rz.toLowerCase())) {
+      throw new Error(`Access denied: subscriber is outside your assigned zone (${rz}).`);
+    }
+  };
+
+  app.get('/api/billing/overview', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      res.json(engine.getOverview(getResellerZoneFilter(req)));
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed loading billing overview.',
+      });
+    }
+  });
+
+  app.post('/api/billing/settings', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const settings = engine.updateSettings(req.body ?? {});
+      res.json({ settings });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed saving billing settings.',
+      });
+    }
+  });
+
+  app.get('/api/billing/packages', requireAuth, (req: AuthenticatedRequest, res) => {
+    const engine = getTenantManager(req).getBillingEngine();
+    res.json({ packages: engine.listPackages() });
+  });
+
+  app.post('/api/billing/packages', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const packages = engine.upsertPackage(req.body ?? {});
+      res.json({ packages });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed saving package.',
+      });
+    }
+  });
+
+  app.delete('/api/billing/packages/:id', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const packages = engine.deletePackage(String(req.params.id || '').trim());
+      res.json({ packages });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed deleting package.',
+      });
+    }
+  });
+
+  app.get('/api/billing/subscribers', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const subscribers = engine.listSubscribers({
+        q: typeof req.query?.q === 'string' ? req.query.q : undefined,
+        status: typeof req.query?.status === 'string' ? req.query.status : undefined,
+        zone: typeof req.query?.zone === 'string' ? req.query.zone : undefined,
+        packageId:
+          typeof req.query?.packageId === 'string' ? req.query.packageId : undefined,
+        resellerZone: getResellerZoneFilter(req),
+      });
+      res.json({ subscribers });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed loading subscribers.',
+      });
+    }
+  });
+
+  app.post('/api/billing/subscribers', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const body = { ...(req.body ?? {}) };
+      const rz = getResellerZoneFilter(req);
+      if (rz) {
+        body.zone = rz;
+        body.assignedResellerUid = req.authUser!.uid;
+        body.assignedResellerName =
+          req.authUser!.displayName || req.authUser!.username;
+      }
+      const actor = req.authUser?.displayName || req.authUser?.username || 'Admin';
+      const result = await engine.upsertSubscriber(body, actor);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed saving subscriber.',
+      });
+    }
+  });
+
+  app.patch('/api/billing/subscribers/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const id = String(req.params.id || '').trim();
+      const existing = engine.getSubscriberById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Subscriber not found.' });
+        return;
+      }
+      assertSubscriberInResellerZone(req, existing.zone);
+      const actor = req.authUser?.displayName || req.authUser?.username || 'Admin';
+      const result = await engine.upsertSubscriber(
+        { ...(req.body ?? {}), id },
+        actor
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed updating subscriber.',
+      });
+    }
+  });
+
+  app.delete('/api/billing/subscribers/:id', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const id = String(req.params.id || '').trim();
+      const removeMikrotik = req.query?.mikrotik === '1';
+      const result = await engine.deleteSubscriber(id, removeMikrotik);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed deleting subscriber.',
+      });
+    }
+  });
+
+  app.post('/api/billing/subscribers/:id/status', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const id = String(req.params.id || '').trim();
+      const existing = engine.getSubscriberById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Subscriber not found.' });
+        return;
+      }
+      assertSubscriberInResellerZone(req, existing.zone);
+      const status = String(req.body?.status || '').trim();
+      if (status !== 'active' && status !== 'suspended' && status !== 'left') {
+        res.status(400).json({ error: 'Invalid target subscriber status.' });
+        return;
+      }
+      const result = await engine.toggleSubscriberStatus(
+        id,
+        status,
+        req.body?.syncMikrotik !== false
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed updating subscriber status.',
+      });
+    }
+  });
+
+  app.post('/api/billing/subscribers/:id/renew', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const id = String(req.params.id || '').trim();
+      const existing = engine.getSubscriberById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Subscriber not found.' });
+        return;
+      }
+      assertSubscriberInResellerZone(req, existing.zone);
+      const isReseller = req.authUser?.role === 'reseller';
+      const collectorName =
+        req.authUser?.displayName || req.authUser?.username || 'Billing Desk';
+      const result = await engine.renewSubscriber(id, {
+        months: req.body?.months !== undefined ? Number(req.body.months) : 1,
+        amountPaid:
+          req.body?.amountPaid !== undefined ? Number(req.body.amountPaid) : undefined,
+        method:
+          typeof req.body?.method === 'string'
+            ? (req.body.method as never)
+            : isReseller
+              ? 'reseller_wallet'
+              : 'cash',
+        collectorName,
+        resellerUid: isReseller ? req.authUser!.uid : undefined,
+        trxId: typeof req.body?.trxId === 'string' ? req.body.trxId : undefined,
+        notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed renewing subscriber.',
+      });
+    }
+  });
+
+  app.post('/api/billing/subscribers/:id/mikrotik-sync', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const id = String(req.params.id || '').trim();
+      const existing = engine.getSubscriberById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Subscriber not found.' });
+        return;
+      }
+      assertSubscriberInResellerZone(req, existing.zone);
+      const message = await engine.syncSubscriberToMikrotik(id);
+      res.json({ ok: true, message });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'MikroTik secret sync failed.',
+      });
+    }
+  });
+
+  app.post('/api/billing/mikrotik/refresh-sessions', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const result = await engine.refreshMikrotikSessions();
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed reading MikroTik active sessions.',
+      });
+    }
+  });
+
+  app.post('/api/billing/subscribers/import-mikrotik', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const result = await engine.importFromMikrotik(
+        typeof req.body?.defaultPackageId === 'string'
+          ? req.body.defaultPackageId
+          : undefined
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed importing MikroTik secrets.',
+      });
+    }
+  });
+
+  app.post('/api/billing/subscribers/import-smartisp', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const result = engine.importFromSmartIspDirectory();
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed importing SmartISP customers.',
+      });
+    }
+  });
+
+  app.get('/api/billing/subscribers/export.xlsx', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const buf = await engine.exportSubscribersWorkbook(getResellerZoneFilter(req));
+      const dateStr = new Date().toISOString().slice(0, 10);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="isp-subscribers-${dateStr}.xlsx"`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(buf);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed exporting subscribers Excel.',
+      });
+    }
+  });
+
+  app.get('/api/billing/invoices', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const invoices = engine.listInvoices({
+        month: typeof req.query?.month === 'string' ? req.query.month : undefined,
+        status: typeof req.query?.status === 'string' ? req.query.status : undefined,
+        zone: typeof req.query?.zone === 'string' ? req.query.zone : undefined,
+        q: typeof req.query?.q === 'string' ? req.query.q : undefined,
+        resellerZone: getResellerZoneFilter(req),
+      });
+      res.json({ invoices });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed loading invoices.',
+      });
+    }
+  });
+
+  app.post('/api/billing/invoices/generate', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const result = await engine.generateMonthlyInvoices({
+        billingMonth:
+          typeof req.body?.billingMonth === 'string'
+            ? req.body.billingMonth
+            : undefined,
+        sendNotifications: Boolean(req.body?.sendNotifications),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed generating monthly invoices.',
+      });
+    }
+  });
+
+  app.post('/api/billing/invoices/:id/collect', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const id = String(req.params.id || '').trim();
+      const inv = engine.getInvoiceById(id);
+      if (!inv) {
+        res.status(404).json({ error: 'Invoice not found.' });
+        return;
+      }
+      assertSubscriberInResellerZone(req, inv.zone);
+      const isReseller = req.authUser?.role === 'reseller';
+      const collectorName =
+        req.authUser?.displayName || req.authUser?.username || 'Billing Desk';
+      const result = await engine.collectInvoicePayment(id, {
+        amount: Number(req.body?.amount ?? inv.balanceDue),
+        method:
+          typeof req.body?.method === 'string'
+            ? (req.body.method as never)
+            : isReseller
+              ? 'reseller_wallet'
+              : 'cash',
+        collectorName,
+        resellerUid: isReseller ? req.authUser!.uid : undefined,
+        trxId: typeof req.body?.trxId === 'string' ? req.body.trxId : undefined,
+        notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed collecting invoice payment.',
+      });
+    }
+  });
+
+  app.post('/api/billing/invoices/:id/void', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const invoices = engine.voidInvoice(String(req.params.id || '').trim());
+      res.json({ invoices });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed voiding invoice.',
+      });
+    }
+  });
+
+  app.get('/api/billing/invoices/export.xlsx', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const month =
+        typeof req.query?.month === 'string' ? req.query.month : undefined;
+      const buf = await engine.exportCollectionWorkbook(
+        month,
+        getResellerZoneFilter(req)
+      );
+      const dateStr = new Date().toISOString().slice(0, 10);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="isp-collection-${month || dateStr}.xlsx"`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(buf);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed exporting collection Excel.',
+      });
+    }
+  });
+
+  app.get('/api/billing/invoices/:id/invoice.pdf', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const mgr = getTenantManager(req);
+      const inv = mgr.getBillingEngine().getInvoiceById(id);
+      if (!inv) {
+        res.status(404).json({ error: 'Invoice not found.' });
+        return;
+      }
+      assertSubscriberInResellerZone(req, inv.zone);
+      const { filename, buffer } = mgr.getBillingInvoicePdf(id);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(buffer.length));
+      res.send(buffer);
+    } catch (err) {
+      res.status(404).json({
+        error: err instanceof Error ? err.message : 'Failed generating invoice PDF.',
+      });
+    }
+  });
+
+  app.get('/api/billing/ledger', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    const engine = getTenantManager(req).getBillingEngine();
+    const month = typeof req.query?.month === 'string' ? req.query.month : undefined;
+    res.json({ entries: engine.listLedger(month) });
+  });
+
+  app.post('/api/billing/ledger', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const entries = engine.addLedgerEntry({
+        kind: req.body?.kind === 'income' ? 'income' : 'expense',
+        category: String(req.body?.category || 'other'),
+        title: String(req.body?.title || ''),
+        amount: Number(req.body?.amount || 0),
+        method: req.body?.method || 'cash',
+        date: typeof req.body?.date === 'string' ? req.body.date : undefined,
+        referenceNo:
+          typeof req.body?.referenceNo === 'string' ? req.body.referenceNo : undefined,
+        recordedBy:
+          req.authUser?.displayName || req.authUser?.username || 'Admin',
+        notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+      });
+      res.json({ entries });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed saving ledger entry.',
+      });
+    }
+  });
+
+  app.delete('/api/billing/ledger/:id', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const entries = engine.deleteLedgerEntry(String(req.params.id || '').trim());
+      res.json({ entries });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed deleting ledger entry.',
+      });
+    }
+  });
+
+  app.get('/api/billing/resellers/wallets', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const wallets = engine.listResellerWallets();
+      const transactions = engine.listResellerTransactions(
+        req.authUser?.role === 'reseller' ? req.authUser.uid : undefined
+      );
+      if (req.authUser?.role === 'reseller') {
+        res.json({
+          wallets: wallets.filter((w) => w.resellerUid === req.authUser!.uid),
+          transactions,
+        });
+        return;
+      }
+      res.json({ wallets, transactions });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed loading reseller wallets.',
+      });
+    }
+  });
+
+  app.post('/api/billing/resellers/wallets/topup', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const result = engine.adjustResellerWallet({
+        resellerUid: String(req.body?.resellerUid || '').trim(),
+        type:
+          req.body?.type === 'deduct' || req.body?.type === 'refund'
+            ? req.body.type
+            : 'topup',
+        amount: Number(req.body?.amount || 0),
+        description: String(req.body?.description || ''),
+        performedBy:
+          req.authUser?.displayName || req.authUser?.username || 'Admin',
+      });
+      res.json({
+        ...result,
+        transactions: engine.listResellerTransactions(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed adjusting reseller wallet.',
+      });
+    }
+  });
+
+  app.patch('/api/billing/resellers/wallets/config', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const wallets = engine.updateResellerWalletConfig({
+        resellerUid: String(req.body?.resellerUid || '').trim(),
+        creditLimit:
+          req.body?.creditLimit !== undefined ? Number(req.body.creditLimit) : undefined,
+        commissionPercent:
+          req.body?.commissionPercent !== undefined
+            ? Number(req.body.commissionPercent)
+            : undefined,
+        wholesaleMode: req.body?.wholesaleMode,
+      });
+      res.json({ wallets });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed updating reseller settings.',
+      });
+    }
+  });
+
   // ISP Billing Webhook Sync (MikroTik / SmartISP / Custom Billing Panel)
   app.post('/api/billing-webhook/rotate-secret', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
     const secret = getTenantManager(req).rotateBillingWebhookSecret();
@@ -3064,6 +3598,32 @@ async function bootstrap(): Promise<void> {
     } catch (err) {
       res.status(403).json({
         error: err instanceof Error ? err.message : 'Unable to download receipt.',
+      });
+    }
+  });
+
+  app.get('/api/public/portal/:uid/invoices/:invoiceId/invoice.pdf', (req, res) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      const invoiceId = String(req.params.invoiceId || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid) || !invoiceId) {
+        res.status(400).json({ error: 'Invalid invoice request.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-portal-token'] || req.query?.token || ''
+      ).trim();
+      const { filename, buffer } = tenantPool
+        .getOrCreate(targetUid)
+        .getPortalInvoicePdf(token, invoiceId);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(buffer.length));
+      res.send(buffer);
+    } catch (err) {
+      res.status(403).json({
+        error: err instanceof Error ? err.message : 'Unable to download invoice.',
       });
     }
   });

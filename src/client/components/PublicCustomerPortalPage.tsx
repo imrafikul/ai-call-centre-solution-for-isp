@@ -306,6 +306,39 @@ export function PublicCustomerPortalPage({ uid }: PublicCustomerPortalPageProps)
     }
   };
 
+  const handleDownloadInvoice = async (invoiceId: string, invoiceNo: string) => {
+    if (!portalToken) return;
+    setDownloadingPaymentId(invoiceId);
+    setError(null);
+    try {
+      const res = await fetch(
+        `/api/public/portal/${encodeURIComponent(uid)}/invoices/${encodeURIComponent(invoiceId)}/invoice.pdf`,
+        {
+          headers: { 'x-portal-token': portalToken },
+        }
+      );
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || 'Unable to generate invoice PDF.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${invoiceNo || invoiceId}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed downloading invoice PDF.'
+      );
+    } finally {
+      setDownloadingPaymentId(null);
+    }
+  };
+
   const handleSignOutCustomer = () => {
     persistToken(null);
     setData(null);
@@ -653,6 +686,78 @@ export function PublicCustomerPortalPage({ uid }: PublicCustomerPortalPageProps)
         {/* Tab 1: Payment History + Tickets */}
         {activeTab === 'overview' && (
           <div className="space-y-6">
+            {Array.isArray(data.invoices) && data.invoices.length > 0 && (
+              <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <CreditCard className="h-4 w-4 text-slate-800" />
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      Monthly Broadband Invoices ({data.invoices.length})
+                    </h3>
+                  </div>
+                </div>
+                <div className="divide-y divide-slate-100">
+                  {data.invoices.map((inv) => {
+                    const busyDl = downloadingPaymentId === inv.id;
+                    return (
+                      <div
+                        key={inv.id}
+                        className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-bold text-slate-900">
+                              {inv.invoiceNo}
+                            </span>
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                              {inv.billingMonth}
+                            </span>
+                            <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                              ৳{Math.round(inv.totalAmount)}
+                            </span>
+                            {inv.balanceDue > 0 && (
+                              <span className="font-mono font-semibold text-rose-600 tabular-nums">
+                                Due ৳{Math.round(inv.balanceDue)}
+                              </span>
+                            )}
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                                inv.status === 'paid'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : inv.status === 'partial'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-rose-100 text-rose-800'
+                              }`}
+                            >
+                              {inv.status}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {inv.packageName} · Due Date {inv.dueDate}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busyDl}
+                          onClick={() =>
+                            void handleDownloadInvoice(inv.id, inv.invoiceNo)
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer min-h-[40px]"
+                        >
+                          {busyDl ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5 text-slate-700" />
+                          )}
+                          Invoice PDF
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
             <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
               <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">

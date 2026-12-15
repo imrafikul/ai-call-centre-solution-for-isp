@@ -108,7 +108,12 @@ import {
   savePayments,
   saveWhatsAppInbox,
 } from './isp/paymentStore.ts';
-import { generatePaymentReceiptPdf } from './isp/pdfReceipt.ts';
+import {
+  generateBillingInvoicePdf,
+  generatePaymentReceiptPdf,
+} from './isp/pdfReceipt.ts';
+import { IspBillingEngine } from './isp/billingEngine.ts';
+import { mergeSubscribersWithSmartIsp } from './isp/billingStore.ts';
 import { generateHoldChimePcm8k } from './audio/localTts.ts';
 import {
   clearCustomerMessagesFile,
@@ -321,6 +326,7 @@ export class VoiceAgentManager {
     finishedAt: null,
   };
   private lastReminderFunnelAttemptMs = 0;
+  private billingEngine: IspBillingEngine;
 
   constructor(tenantUid: string) {
     this.tenantUid = tenantUid;
@@ -335,6 +341,43 @@ export class VoiceAgentManager {
     this.paymentSmsInbox = loadPaymentSmsInbox(this.tenantUid);
     this.whatsappInbox = loadWhatsAppInbox(this.tenantUid);
     this.assistantChat = loadAssistantChatHistory(this.tenantUid);
+    this.billingEngine = new IspBillingEngine(this.tenantUid, {
+      getBusinessName: () =>
+        this.config.trainerProfile?.businessName?.trim() || 'Fiber Internet ISP',
+      getMikrotikConfig: () => this.config.mikrotik,
+      getIspPackages: () => this.config.ispPackages || [],
+      getSmartIspCustomers: () => this.smartIspCustomers,
+      syncSmartIspRecords: (merged) => {
+        this.smartIspCustomers = saveSmartIspCustomers(this.tenantUid, merged);
+        this.broadcast({
+          type: 'smartisp:update',
+          payload: this.getSmartIspSummary(),
+        });
+      },
+      sendNotification: async (msgParams) => {
+        await this.sendCustomerMessage({
+          channel: msgParams.channel,
+          phoneNumber: msgParams.phoneNumber,
+          customerName: msgParams.customerName,
+          username: msgParams.username,
+          text: msgParams.text,
+        });
+      },
+      log: (level, message) => this.log('SYSTEM', level, message),
+      onChanged: () => {
+        this.broadcast({
+          type: 'billing:update',
+          payload: { updatedAt: new Date().toISOString() },
+        });
+      },
+    });
+    const nativeSubs = this.billingEngine.listSubscribers();
+    if (nativeSubs.length > 0) {
+      this.smartIspCustomers = saveSmartIspCustomers(
+        this.tenantUid,
+        mergeSubscribersWithSmartIsp(nativeSubs, this.smartIspCustomers)
+      );
+    }
     this.whatsappSession = getTenantWhatsAppSession(this.tenantUid);
     this.whatsappSession.subscribe((snap) => {
       this.broadcast({ type: 'whatsapp:update', payload: snap });
@@ -1422,7 +1465,12 @@ export class VoiceAgentManager {
       const { customers, sourcePath, expiredCount, warning } =
         await syncSmartIspCustomers(this.tenantUid, effective);
 
-      this.smartIspCustomers = saveSmartIspCustomers(this.tenantUid, customers);
+      const nativeSubs = this.billingEngine?.listSubscribers() || [];
+      const mergedCustomers =
+        nativeSubs.length > 0
+          ? mergeSubscribersWithSmartIsp(nativeSubs, customers)
+          : customers;
+      this.smartIspCustomers = saveSmartIspCustomers(this.tenantUid, mergedCustomers);
       const nowIso = new Date().toISOString();
 
       this.config = saveConfig(
@@ -3784,6 +3832,16 @@ export class VoiceAgentManager {
 
     this.broadcastPaymentsUpdate();
 
+    void this.billingEngine
+      .reconcileVerifiedMobilePayment({
+        username: resolvedUsername || undefined,
+        phoneNumber: updatedPayment.customerPhone,
+        amount: updatedPayment.amount,
+        provider: updatedPayment.provider,
+        trxId: updatedPayment.trxId,
+      })
+      .catch(() => {});
+
     if (
       this.config.telegramEnabled &&
       this.config.telegramBotToken &&
@@ -4152,6 +4210,29 @@ export class VoiceAgentManager {
         /[^a-zA-Z0-9._\-]/g,
         '_'
       ),
+      buffer,
+    };
+  }
+
+  getBillingEngine(): IspBillingEngine {
+    return this.billingEngine;
+  }
+
+  getBillingInvoicePdf(invoiceId: string): { filename: string; buffer: Buffer } {
+    const invoice = this.billingEngine.getInvoiceById(invoiceId);
+    if (!invoice) {
+      throw new Error('Billing invoice not found.');
+    }
+    const buffer = generateBillingInvoicePdf({
+      businessName:
+        this.config.trainerProfile?.businessName?.trim() || 'Fiber Internet ISP',
+      invoice,
+      settings: this.billingEngine.getSettings(),
+      bkashNumber: this.config.messaging?.bkashMerchantNumber,
+      nagadNumber: this.config.messaging?.nagadNumber,
+    });
+    return {
+      filename: `invoice-${invoice.invoiceNo}.pdf`.replace(/[^a-zA-Z0-9._\-]/g, '_'),
       buffer,
     };
   }
@@ -4696,6 +4777,17 @@ export class VoiceAgentManager {
       payments: this.payments
         .filter((p) => this.isPaymentForPortalCustomer(p, customer))
         .slice(0, 25),
+      invoices: this.billingEngine
+        .listInvoices({})
+        .filter((inv) => {
+          const custUser = (customer.username || '').trim().toLowerCase();
+          const invUser = (inv.username || '').trim().toLowerCase();
+          if (custUser && custUser !== '-' && invUser === custUser) return true;
+          const p1 = normalizePhoneKey(customer.phoneNumber || '');
+          const p2 = normalizePhoneKey(inv.phoneNumber || '');
+          return p1.length >= 8 && p1 === p2;
+        })
+        .slice(0, 12),
       tickets: this.tickets
         .filter((t) => this.isTicketForPortalCustomer(t, customer))
         .slice(0, 20),
@@ -4807,6 +4899,27 @@ export class VoiceAgentManager {
       throw new Error('Payment receipt not found for this account.');
     }
     return this.getPaymentReceiptPdf(payment.id);
+  }
+
+  getPortalInvoicePdf(
+    token: string,
+    invoiceId: string
+  ): { filename: string; buffer: Buffer } {
+    const key = this.verifyPortalToken(token);
+    const customer = this.resolvePortalCustomerByKey(key);
+    if (!customer) throw new Error('Subscriber account not found.');
+    const inv = this.billingEngine.getInvoiceById(invoiceId);
+    if (!inv) throw new Error('Invoice not found.');
+    const custUser = (customer.username || '').trim().toLowerCase();
+    const invUser = (inv.username || '').trim().toLowerCase();
+    const phoneMatch =
+      normalizePhoneKey(customer.phoneNumber || '').length >= 8 &&
+      normalizePhoneKey(customer.phoneNumber || '') ===
+        normalizePhoneKey(inv.phoneNumber || '');
+    if (!(custUser && custUser !== '-' && invUser === custUser) && !phoneMatch) {
+      throw new Error('Invoice does not belong to this subscriber.');
+    }
+    return this.getBillingInvoicePdf(inv.id);
   }
 
   // Field Technician Mobile Job View (/tech/:uid?token=...)
@@ -8393,6 +8506,9 @@ export class VoiceAgentManager {
       this.lastReminderFunnelAttemptMs = Date.now();
       void this.runSmartReminderFunnel(false).catch(() => {});
     }
+
+    // Standalone ISP Billing Cycle Scheduler (expiry check + auto invoice generation + grace suspension)
+    void this.billingEngine.runCycleSchedulerTick().catch(() => {});
 
     // Automatic scheduled callback execution (even when campaign itself is idle/completed)
     if (

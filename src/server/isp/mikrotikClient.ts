@@ -1,6 +1,10 @@
 import http from 'http';
 import https from 'https';
-import type { MikrotikConfig } from '../../shared/types.ts';
+import type {
+  MikrotikActiveSessionSummary,
+  MikrotikConfig,
+  MikrotikPppSecretSummary,
+} from '../../shared/types.ts';
 
 export function getDefaultMikrotikConfig(): MikrotikConfig {
   return {
@@ -524,4 +528,203 @@ export async function changeMikrotikPppoeProfile(
     message: `Updated ${cleanUser} PPPoE profile to "${cleanProfile}" and refreshed active session.`,
   };
 }
+
+export async function fetchMikrotikSecrets(
+  cfg: MikrotikConfig
+): Promise<MikrotikPppSecretSummary[]> {
+  if (!cfg.enabled || !cfg.host || !cfg.username || !cfg.password) {
+    throw new Error('MikroTik RouterOS integration is not enabled.');
+  }
+  const rows = await requestMikrotikJson<Array<Record<string, unknown>>>(
+    cfg,
+    '/rest/ppp/secret'
+  );
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .map((r) => ({
+      id: String(r?.['.id'] || r?.id || '').trim(),
+      name: String(r?.name || '').trim(),
+      ...(typeof r?.password === 'string' && r.password
+        ? { password: r.password }
+        : {}),
+      service: String(r?.service || 'pppoe').trim() || 'pppoe',
+      profile: String(r?.profile || 'default').trim() || 'default',
+      ...(r?.['caller-id'] ? { callerId: String(r['caller-id']).trim() } : {}),
+      ...(r?.['remote-address']
+        ? { remoteAddress: String(r['remote-address']).trim() }
+        : {}),
+      disabled:
+        r?.disabled === true ||
+        String(r?.disabled || '').toLowerCase() === 'true',
+      ...(r?.comment ? { comment: String(r.comment).trim().slice(0, 200) } : {}),
+      ...(r?.['last-logged-out']
+        ? { lastLoggedOut: String(r['last-logged-out']).trim() }
+        : {}),
+    }))
+    .filter((item) => Boolean(item.name));
+}
+
+export async function fetchMikrotikActiveSessions(
+  cfg: MikrotikConfig
+): Promise<MikrotikActiveSessionSummary[]> {
+  if (!cfg.enabled || !cfg.host || !cfg.username || !cfg.password) {
+    return [];
+  }
+  const rows = await requestMikrotikJson<Array<Record<string, unknown>>>(
+    cfg,
+    '/rest/ppp/active'
+  ).catch(() => []);
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .map((r) => ({
+      id: String(r?.['.id'] || r?.id || '').trim(),
+      name: String(r?.name || '').trim(),
+      service: String(r?.service || 'pppoe').trim() || 'pppoe',
+      ...(r?.['caller-id'] ? { callerId: String(r['caller-id']).trim() } : {}),
+      ...(r?.address ? { address: String(r.address).trim() } : {}),
+      ...(r?.uptime ? { uptime: String(r.uptime).trim() } : {}),
+    }))
+    .filter((item) => Boolean(item.name));
+}
+
+export async function upsertMikrotikSecret(
+  cfg: MikrotikConfig,
+  params: {
+    username: string;
+    password?: string;
+    profile?: string;
+    service?: string;
+    disabled?: boolean;
+    comment?: string;
+    callerId?: string;
+    remoteAddress?: string;
+  }
+): Promise<{ created: boolean; updated: boolean; message: string }> {
+  const cleanUser = String(params.username || '').trim();
+  if (!cfg.enabled || !cfg.host || !cfg.username || !cfg.password) {
+    throw new Error('MikroTik RouterOS is not configured.');
+  }
+  if (!cleanUser) {
+    throw new Error('PPPoE username is required.');
+  }
+
+  const existing = await findSecretRecord(cfg, cleanUser);
+  const payload: Record<string, unknown> = {};
+  if (params.password && params.password.trim()) {
+    payload.password = params.password.trim();
+  }
+  if (params.profile && params.profile.trim()) {
+    payload.profile = params.profile.trim().slice(0, 80);
+  }
+  if (params.service && params.service.trim()) {
+    payload.service = params.service.trim().slice(0, 32);
+  }
+  if (typeof params.disabled === 'boolean') {
+    payload.disabled = params.disabled ? 'true' : 'false';
+  }
+  if (typeof params.comment === 'string') {
+    payload.comment = params.comment.trim().slice(0, 200);
+  }
+  if (typeof params.callerId === 'string' && params.callerId.trim()) {
+    payload['caller-id'] = params.callerId.trim().slice(0, 64);
+  }
+  if (typeof params.remoteAddress === 'string' && params.remoteAddress.trim()) {
+    payload['remote-address'] = params.remoteAddress.trim().slice(0, 64);
+  }
+
+  if (existing) {
+    if (Object.keys(payload).length > 0) {
+      await requestMikrotikJson(
+        cfg,
+        `/rest/ppp/secret/${encodeURIComponent(existing.id)}`,
+        'PATCH',
+        payload
+      );
+    }
+    if (params.disabled || (params.profile && params.profile !== existing.profile)) {
+      const activeIds = await findActivePppIds(cfg, cleanUser);
+      for (const id of activeIds) {
+        await requestMikrotikJson(
+          cfg,
+          `/rest/ppp/active/${encodeURIComponent(id)}`,
+          'DELETE'
+        ).catch(() => {});
+      }
+    }
+    return {
+      created: false,
+      updated: true,
+      message: `Updated MikroTik PPPoE secret "${cleanUser}".`,
+    };
+  }
+
+  // RouterOS REST v7 uses PUT to create or POST /rest/ppp/secret/add; handle cleanly
+  try {
+    await requestMikrotikJson(cfg, '/rest/ppp/secret/add', 'POST', {
+      name: cleanUser,
+      password: params.password?.trim() || cleanUser,
+      service: params.service?.trim() || 'pppoe',
+      profile: params.profile?.trim() || 'default',
+      disabled: params.disabled ? 'true' : 'false',
+      ...(typeof params.comment === 'string' && params.comment.trim()
+        ? { comment: params.comment.trim().slice(0, 200) }
+        : {}),
+      ...(params.callerId?.trim() ? { 'caller-id': params.callerId.trim() } : {}),
+      ...(params.remoteAddress?.trim()
+        ? { 'remote-address': params.remoteAddress.trim() }
+        : {}),
+    });
+  } catch {
+    await requestMikrotikJson(cfg, '/rest/ppp/secret', 'POST', {
+      name: cleanUser,
+      password: params.password?.trim() || cleanUser,
+      service: params.service?.trim() || 'pppoe',
+      profile: params.profile?.trim() || 'default',
+      disabled: params.disabled ? 'true' : 'false',
+      ...(typeof params.comment === 'string' && params.comment.trim()
+        ? { comment: params.comment.trim().slice(0, 200) }
+        : {}),
+    });
+  }
+  return {
+    created: true,
+    updated: false,
+    message: `Created MikroTik PPPoE secret "${cleanUser}".`,
+  };
+}
+
+export async function deleteMikrotikSecret(
+  cfg: MikrotikConfig,
+  username: string
+): Promise<{ ok: boolean; message: string }> {
+  const cleanUser = String(username || '').trim();
+  if (!cfg.enabled || !cfg.host || !cfg.username || !cfg.password) {
+    throw new Error('MikroTik RouterOS is not configured.');
+  }
+  if (!cleanUser) {
+    throw new Error('PPPoE username is required.');
+  }
+  const activeIds = await findActivePppIds(cfg, cleanUser);
+  for (const id of activeIds) {
+    await requestMikrotikJson(
+      cfg,
+      `/rest/ppp/active/${encodeURIComponent(id)}`,
+      'DELETE'
+    ).catch(() => {});
+  }
+  const secret = await findSecretRecord(cfg, cleanUser);
+  if (!secret) {
+    return { ok: true, message: `Secret "${cleanUser}" not found on MikroTik.` };
+  }
+  await requestMikrotikJson(
+    cfg,
+    `/rest/ppp/secret/${encodeURIComponent(secret.id)}`,
+    'DELETE'
+  );
+  return {
+    ok: true,
+    message: `Removed PPPoE secret "${cleanUser}" from MikroTik.`,
+  };
+}
+
 

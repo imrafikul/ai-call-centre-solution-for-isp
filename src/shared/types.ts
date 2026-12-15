@@ -383,6 +383,7 @@ export interface PublicPortalDashboardData {
   coverageAreas: string[];
   customer: PublicPortalCustomerSummary;
   payments: PaymentTransactionRecord[];
+  invoices?: BillingInvoice[];
   tickets: ComplaintRecord[];
 }
 
@@ -836,6 +837,7 @@ export type ServerWsEvent =
   | { type: 'campaign:update'; payload: CampaignState }
   | { type: 'broadcast:update'; payload: BroadcastState }
   | { type: 'inventory:update'; payload: InventoryItem[] }
+  | { type: 'billing:update'; payload: { updatedAt: string } }
   | { type: 'call:audio'; payload: { audio16k: string; source: 'caller' | 'agent' } }
   | { type: 'test:audio'; payload: { audio: string } }
   | { type: 'test:interrupted' }
@@ -936,4 +938,224 @@ export interface AssistantChatMessage {
   engineUsed?: 'gemini' | 'direct_server';
   timestamp: string;
 }
+
+// ==========================================
+// Complete Standalone ISP Billing Software
+// ==========================================
+
+export type BillingSubscriberStatus = 'active' | 'expired' | 'suspended' | 'left';
+export type BillingConnectionType = 'pppoe' | 'static' | 'hotspot';
+export type BillingCycleMode = 'monthly_fixed' | 'rolling_30d';
+export type BillingInvoiceStatus = 'unpaid' | 'partial' | 'paid' | 'void';
+export type BillingPaymentMethod =
+  | 'cash'
+  | 'bkash'
+  | 'nagad'
+  | 'rocket'
+  | 'bank'
+  | 'reseller_wallet'
+  | 'advance';
+export type BillingExpenseCategory =
+  | 'bandwidth'
+  | 'salary'
+  | 'pop_rent'
+  | 'electricity'
+  | 'fiber_hardware'
+  | 'marketing'
+  | 'maintenance'
+  | 'other';
+
+export interface BillingPackage {
+  id: string;
+  name: string;
+  speedMbps: string;
+  monthlyPrice: number;
+  resellerPrice: number;
+  setupFee: number;
+  mikrotikProfile: string;
+  graceDays: number;
+  vatPercent: number;
+  features?: string;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BillingSubscriber {
+  id: string;
+  customerCode: string;
+  name: string;
+  username: string;
+  pppoePassword?: string;
+  connectionType: BillingConnectionType;
+  packageId?: string;
+  packageName: string;
+  monthlyFee: number;
+  discount: number;
+  setupFee: number;
+  phoneNumber: string;
+  altPhone?: string;
+  nid?: string;
+  address?: string;
+  zone: string;
+  popName?: string;
+  ipAddress?: string;
+  macAddress?: string;
+  onuSerial?: string;
+  oltPort?: string;
+  billingCycle: BillingCycleMode;
+  billingDay: number;
+  expiryDate: string;
+  status: BillingSubscriberStatus;
+  dueAmount: number;
+  advanceBalance: number;
+  assignedResellerUid?: string;
+  assignedResellerName?: string;
+  mikrotikProfile?: string;
+  onlineStatus?: 'online' | 'offline' | 'unknown';
+  uptime?: string;
+  lastPaidAt?: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BillingInvoice {
+  id: string;
+  invoiceNo: string;
+  subscriberId: string;
+  customerCode: string;
+  customerName: string;
+  username: string;
+  phoneNumber: string;
+  zone: string;
+  packageName: string;
+  billingMonth: string;
+  packageFee: number;
+  previousDue: number;
+  discount: number;
+  vatAmount: number;
+  totalAmount: number;
+  paidAmount: number;
+  balanceDue: number;
+  status: BillingInvoiceStatus;
+  dueDate: string;
+  paidAt?: string;
+  paymentMethod?: BillingPaymentMethod;
+  collectorName?: string;
+  trxId?: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BillingLedgerEntry {
+  id: string;
+  kind: 'income' | 'expense';
+  category: string;
+  title: string;
+  amount: number;
+  method: 'cash' | 'bkash' | 'nagad' | 'rocket' | 'bank';
+  date: string;
+  referenceNo?: string;
+  subscriberId?: string;
+  invoiceId?: string;
+  recordedBy: string;
+  notes?: string;
+  createdAt: string;
+}
+
+export interface ResellerWalletConfig {
+  resellerUid: string;
+  resellerName: string;
+  resellerUsername: string;
+  assignedZone: string;
+  balance: number;
+  creditLimit: number;
+  commissionPercent: number;
+  wholesaleMode: 'percent' | 'package_price';
+  totalRecharged: number;
+  totalSpent: number;
+  updatedAt: string;
+}
+
+export interface ResellerWalletTransaction {
+  id: string;
+  resellerUid: string;
+  resellerName: string;
+  type: 'topup' | 'deduct' | 'renew_charge' | 'refund';
+  amount: number;
+  balanceAfter: number;
+  description: string;
+  subscriberUsername?: string;
+  invoiceNo?: string;
+  performedBy: string;
+  createdAt: string;
+}
+
+export interface BillingSettings {
+  companyName: string;
+  companyAddress: string;
+  companyPhone: string;
+  invoicePrefix: string;
+  defaultBillingCycle: BillingCycleMode;
+  defaultBillingDay: number;
+  defaultGraceDays: number;
+  autoGenerateMonthlyBills: boolean;
+  autoApplyAdvanceBalance: boolean;
+  autoSendInvoiceWhatsApp: boolean;
+  autoSendInvoiceSms: boolean;
+  autoSuspendExpired: boolean;
+  expiredMikrotikProfile: string;
+  autoReconnectOnInvoicePay: boolean;
+  updatedAt: string;
+}
+
+export interface BillingOverviewStats {
+  totalSubscribers: number;
+  activeSubscribers: number;
+  expiredSubscribers: number;
+  suspendedSubscribers: number;
+  leftSubscribers: number;
+  onlinePppoeCount: number;
+  monthlyRecurringRevenue: number;
+  totalReceivableDue: number;
+  totalAdvanceCredit: number;
+  collectedToday: number;
+  collectedThisMonth: number;
+  expensesThisMonth: number;
+  otherIncomeThisMonth: number;
+  netProfitThisMonth: number;
+  unpaidInvoicesCount: number;
+  cashbookByMethod: {
+    cash: number;
+    bkash: number;
+    nagad: number;
+    rocket: number;
+    bank: number;
+  };
+}
+
+export interface MikrotikPppSecretSummary {
+  id: string;
+  name: string;
+  password?: string;
+  service: string;
+  profile: string;
+  callerId?: string;
+  remoteAddress?: string;
+  disabled: boolean;
+  comment?: string;
+  lastLoggedOut?: string;
+}
+
+export interface MikrotikActiveSessionSummary {
+  id: string;
+  name: string;
+  service: string;
+  callerId?: string;
+  address?: string;
+  uptime?: string;
+}
+
 
