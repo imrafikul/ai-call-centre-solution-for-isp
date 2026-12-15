@@ -6,6 +6,7 @@ import {
   BookOpen,
   Clock,
   GraduationCap,
+  Headphones,
   History,
   KeyRound,
   Loader2,
@@ -25,6 +26,8 @@ import {
   Sparkles,
   Square,
   User as UserIcon,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   formatBstTime,
@@ -42,6 +45,7 @@ import type {
   ComplaintRecord,
   CustomerMessageChannel,
   CustomerMessageLog,
+  InventoryItem,
   IspPackageItem,
   LogEntry,
   OutageNoticeConfig,
@@ -64,6 +68,7 @@ import {
   type AuthSessionResponse,
 } from './client/services/authService.ts';
 import { useBrowserTestCall } from './client/hooks/useBrowserTestCall.ts';
+import { useBrowserLiveMonitor } from './client/hooks/useBrowserLiveMonitor.ts';
 import { AuthGate } from './client/components/AuthGate.tsx';
 import { ConfigForm, type ConfigSavePayload } from './client/components/ConfigForm.tsx';
 import { CallHistoryView } from './client/components/CallHistoryView.tsx';
@@ -171,6 +176,7 @@ export default function App() {
   const [whatsappInbox, setWhatsappInbox] = useState<WhatsAppChatThread[]>([]);
   const [payments, setPayments] = useState<PaymentTransactionRecord[]>([]);
   const [paymentSmsInbox, setPaymentSmsInbox] = useState<PaymentSmsInboxRecord[]>([]);
+  const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [dndNumbers, setDndNumbers] = useState<string[]>([]);
   const [smartIspSync, setSmartIspSync] = useState<SmartIspSyncSummary | null>(
     null
@@ -303,6 +309,7 @@ export default function App() {
     setWhatsappInbox([]);
     setPayments([]);
     setPaymentSmsInbox([]);
+    setInventory([]);
     setDndNumbers([]);
     setSmartIspSync(null);
     setWhisperInput('');
@@ -514,10 +521,24 @@ export default function App() {
     allowMiclessFallback: directServerModeUi,
   });
 
+  const {
+    isListening: isMonitorListening,
+    isTakeover: isMonitorTakeover,
+    monitorError,
+    setMonitorError,
+    startListening: startMonitorListening,
+    stopListening: stopMonitorListening,
+    startTakeover: startMonitorTakeover,
+    stopTakeover: stopMonitorTakeover,
+    playMonitorAudio16k,
+  } = useBrowserLiveMonitor(sendWs, Boolean(activeCall));
+
   const playAudioRef = useRef(playPcm24kBase64);
+  const playMonitorAudioRef = useRef(playMonitorAudio16k);
   const interruptedRef = useRef(handleInterrupted);
   const stopTestRef = useRef(stopTestCall);
   playAudioRef.current = playPcm24kBase64;
+  playMonitorAudioRef.current = playMonitorAudio16k;
   interruptedRef.current = handleInterrupted;
   stopTestRef.current = stopTestCall;
 
@@ -538,6 +559,7 @@ export default function App() {
     if (snap.whatsappInbox) setWhatsappInbox(snap.whatsappInbox);
     if (snap.payments) setPayments(snap.payments);
     if (snap.paymentSmsInbox) setPaymentSmsInbox(snap.paymentSmsInbox);
+    if (snap.inventory) setInventory(snap.inventory);
     if (snap.dndNumbers) setDndNumbers(snap.dndNumbers);
     if (snap.smartIspSync) setSmartIspSync(snap.smartIspSync);
     if (snap.broadcast) setBroadcastState(snap.broadcast);
@@ -678,6 +700,10 @@ export default function App() {
             setSmartIspSync(msg.payload);
           } else if (msg.type === 'broadcast:update') {
             setBroadcastState(msg.payload);
+          } else if (msg.type === 'inventory:update') {
+            setInventory(msg.payload);
+          } else if (msg.type === 'call:audio') {
+            playMonitorAudioRef.current(msg.payload);
           } else if (msg.type === 'test:audio') {
             playAudioRef.current(msg.payload.audio);
           } else if (msg.type === 'test:interrupted') {
@@ -1860,18 +1886,20 @@ export default function App() {
                       <h2 className="text-sm font-semibold text-slate-900">
                         Real-Time Speech Transcript
                       </h2>
-                      <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-500">
+                      <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
                         <span>
                           {activeCall
                             ? activeCall.status === 'bridged'
                               ? `Bridged live with Ext ${activeCall.transferredTo || config?.transferExtension || '101'}`
                               : activeCall.status === 'transferring'
                                 ? `Connecting Ext ${activeCall.transferredTo || config?.transferExtension || '101'}...`
-                                : activeCall.aiSpeaking
-                                  ? 'Agent speaking'
-                                  : activeCall.callerSpeaking
-                                    ? 'Caller speaking'
-                                    : 'Listening'
+                                : activeCall.humanTakeover
+                                  ? 'Human Browser Takeover Active — AI Muted'
+                                  : activeCall.aiSpeaking
+                                    ? 'Agent speaking'
+                                    : activeCall.callerSpeaking
+                                      ? 'Caller speaking'
+                                      : 'Listening'
                             : 'No active call'}
                         </span>
                         <span aria-hidden="true">·</span>
@@ -1889,6 +1917,17 @@ export default function App() {
                                 ? 'Personal API mode'
                                 : '16kHz / 24kHz Gemini Live'}
                         </span>
+                        {activeCall?.lastDtmfDigit && (
+                          <span className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-800">
+                            DTMF #{activeCall.lastDtmfDigit}
+                          </span>
+                        )}
+                        {activeCall && (activeCall.humanMonitorCount || 0) > 0 && (
+                          <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                            <Headphones className="h-2.5 w-2.5" />
+                            {activeCall.humanMonitorCount} listening
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -1908,6 +1947,60 @@ export default function App() {
 
                       {activeCall && (
                         <>
+                          {activeCall.mode === 'sip' &&
+                            activeCall.status !== 'bridged' &&
+                            activeCall.status !== 'transferring' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    isMonitorListening
+                                      ? stopMonitorListening(true)
+                                      : void startMonitorListening()
+                                  }
+                                  title="Stream live call audio silently to your browser speakers"
+                                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                                    isMonitorListening
+                                      ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  {isMonitorListening ? (
+                                    <Volume2 className="h-3.5 w-3.5 text-emerald-700" />
+                                  ) : (
+                                    <VolumeX className="h-3.5 w-3.5" />
+                                  )}
+                                  {isMonitorListening ? 'Listening Live' : 'Listen Live'}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    isMonitorTakeover
+                                      ? stopMonitorTakeover(true)
+                                      : void startMonitorTakeover()
+                                  }
+                                  title="Speak from your browser mic directly to the caller (mutes AI until handed back)"
+                                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                                    isMonitorTakeover
+                                      ? 'bg-amber-600 text-white hover:bg-amber-700'
+                                      : 'border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                                  }`}
+                                >
+                                  {isMonitorTakeover ? (
+                                    <>
+                                      <MicOff className="h-3.5 w-3.5" />
+                                      Hand Back to AI
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Mic className="h-3.5 w-3.5" />
+                                      Take Over (Browser)
+                                    </>
+                                  )}
+                                </button>
+                              </>
+                            )}
                           <button
                             type="button"
                             onClick={() => void handleTransfer()}
@@ -1922,7 +2015,7 @@ export default function App() {
                               ? `Bridged (${activeCall.transferredTo || config?.transferExtension || '101'})`
                               : activeCall.status === 'transferring'
                                 ? `Connecting (${activeCall.transferredTo || config?.transferExtension || '101'})...`
-                                : `Takeover (${config?.transferExtension || '101'})`}
+                                : `SIP Ext (${config?.transferExtension || '101'})`}
                           </button>
                           {activeCall.status !== 'bridged' &&
                             activeCall.status !== 'transferring' && (
@@ -1980,6 +2073,19 @@ export default function App() {
                       )}
                     </div>
                   </div>
+
+                  {monitorError && (
+                    <div className="flex items-center justify-between border-b border-red-200 bg-red-50 px-5 py-2 text-xs text-red-700">
+                      <span>{monitorError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setMonitorError(null)}
+                        className="font-medium underline cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
 
                   <div
                     ref={transcriptContainerRef}
@@ -2277,6 +2383,8 @@ export default function App() {
               onCampaignUpdated={(next) => setCampaign(next)}
               onDialManual={handleDialManualNumber}
               waSession={waSession}
+              inventory={inventory}
+              onInventoryUpdated={(next) => setInventory(next)}
             />
           )}
 

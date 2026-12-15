@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronUp, MessageSquare, Search, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, MessageSquare, Search, Star, Trash2 } from 'lucide-react';
 import type { CallHistoryRecord, PublicAgentConfig } from '../../shared/types.ts';
 import { formatBstDateTime, formatBstTime } from '../../shared/dateTime.ts';
 import { buildCustomerQuickLinks } from '../../shared/messagingLinks.ts';
@@ -246,6 +246,15 @@ export function CallHistoryView({
                                 : 'alerts'}
                             </div>
                           )}
+                          {typeof record.csatScore === 'number' && (
+                            <div
+                              className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800"
+                              title={record.csatComment || `Customer rated ${record.csatScore}/5`}
+                            >
+                              <Star className="h-2.5 w-2.5 fill-amber-500 text-amber-500" />
+                              CSAT {record.csatScore}/5
+                            </div>
+                          )}
                         </div>
                         <div>
                           {recordingId ? (
@@ -335,6 +344,20 @@ export function CallHistoryView({
                                 label={record.callerNumber}
                                 authFetch={authFetch}
                               />
+                            </div>
+                          )}
+
+                          {typeof record.csatScore === 'number' && (
+                            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+                              <Star className="h-3.5 w-3.5 fill-amber-500 text-amber-500 shrink-0" />
+                              <span className="font-semibold">
+                                Post-Call WhatsApp CSAT: {record.csatScore}/5
+                              </span>
+                              {record.csatComment && (
+                                <span className="text-amber-800">
+                                  — &ldquo;{record.csatComment}&rdquo;
+                                </span>
+                              )}
                             </div>
                           )}
 

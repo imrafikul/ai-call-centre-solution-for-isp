@@ -7,6 +7,7 @@ import type {
   LicenseKeyRecord,
   UserAccount,
 } from '../../shared/types.ts';
+import { initializeDataVault } from '../storage/dataVault.ts';
 
 export interface ServerUserAccountState {
   uid: string;
@@ -145,6 +146,12 @@ function readUsersRaw(): StoredUserRecord[] {
 }
 
 function writeUsersRaw(users: StoredUserRecord[]): void {
+  if (users.length === 0) {
+    const existing = readUsersRaw();
+    if (existing.length > 0) {
+      throw new Error('Safety guard blocked overwriting existing users with an empty list.');
+    }
+  }
   writeJsonAtomic(USERS_PATH, users);
 }
 
@@ -179,6 +186,7 @@ export function isBootstrapAdminEmail(email: string): boolean {
 export function ensureAuthStoreSeeded(): void {
   if (seeded) return;
   seeded = true;
+  initializeDataVault();
 
   const users = readUsersRaw();
   const adminEmail =

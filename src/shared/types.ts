@@ -139,6 +139,7 @@ export interface MessagingConfig {
   ticketMessageTemplate: string;
   csatFollowUpEnabled?: boolean;
   csatDelayMinutes?: number;
+  csatOnCallEndEnabled?: boolean;
   webchatEnabled?: boolean;
   webchatTitle?: string;
   webchatWelcomeMessage?: string;
@@ -177,6 +178,52 @@ export interface MikrotikConfig {
 export type PublicMikrotikConfig = Omit<MikrotikConfig, 'password'> & {
   passwordSet: boolean;
 };
+
+export type OltVendor =
+  | 'huawei'
+  | 'zte'
+  | 'bdcom'
+  | 'vsol'
+  | 'cdata'
+  | 'custom_api';
+
+export interface OltConfig {
+  enabled: boolean;
+  vendor: OltVendor;
+  apiUrl: string;
+  apiKey: string;
+  rxWarnDbm: number;
+  rxCriticalDbm: number;
+}
+
+export type PublicOltConfig = Omit<OltConfig, 'apiKey'> & {
+  apiKeySet: boolean;
+};
+
+export type FiberDiagnosisCode =
+  | 'healthy_online'
+  | 'fiber_cut_los'
+  | 'onu_power_off'
+  | 'weak_signal'
+  | 'pppoe_or_router_issue'
+  | 'billing_expired'
+  | 'unknown';
+
+export interface InventoryItem {
+  id: string;
+  name: string;
+  unit: string;
+  quantity: number;
+  minAlert: number;
+  updatedAt: string;
+}
+
+export interface TicketMaterialUsage {
+  itemId: string;
+  name: string;
+  unit: string;
+  quantity: number;
+}
 
 export interface OutageDetectorConfig {
   enabled: boolean;
@@ -344,6 +391,8 @@ export interface TechPortalJobData {
   businessName: string;
   zone: string;
   technicianName: string;
+  otpRequired?: boolean;
+  inventory?: InventoryItem[];
   tickets: ComplaintRecord[];
 }
 
@@ -447,6 +496,8 @@ export interface AgentConfig {
   smartIsp: SmartIspConfig;
   messaging: MessagingConfig;
   mikrotik: MikrotikConfig;
+  olt?: OltConfig;
+  techOtpRequired?: boolean;
   zoneRoutes: ZoneRouteRule[];
   ispPackages: IspPackageItem[];
   coverageAreas: string[];
@@ -455,7 +506,7 @@ export interface AgentConfig {
 
 export type PublicAgentConfig = Omit<
   AgentConfig,
-  'sipPassword' | 'telegramBotToken' | 'smartIsp' | 'messaging' | 'mikrotik'
+  'sipPassword' | 'telegramBotToken' | 'smartIsp' | 'messaging' | 'mikrotik' | 'olt'
 > & {
   sipPasswordSet: boolean;
   telegramBotTokenSet: boolean;
@@ -463,6 +514,7 @@ export type PublicAgentConfig = Omit<
   smartIsp: PublicSmartIspConfig;
   messaging: PublicMessagingConfig;
   mikrotik: PublicMikrotikConfig;
+  olt?: PublicOltConfig;
 };
 
 export type TicketStatus = 'open' | 'in_progress' | 'resolved';
@@ -491,6 +543,9 @@ export interface ComplaintRecord {
   resolutionNote?: string;
   resolutionPhotoDataUrl?: string;
   resolvedBy?: string;
+  completionOtp?: string;
+  otpVerified?: boolean;
+  materialsUsed?: TicketMaterialUsage[];
   telegramSent: boolean;
   telegramError?: string;
   createdAt: string;
@@ -532,6 +587,9 @@ export interface ActiveCallState {
   callerSpeaking: boolean;
   transferredTo?: string;
   activeEngine?: 'gemini_live' | 'direct_server';
+  humanTakeover?: boolean;
+  humanMonitorCount?: number;
+  lastDtmfDigit?: string;
 }
 
 export interface TranscriptEntry {
@@ -560,6 +618,10 @@ export interface CallHistoryRecord {
   silenceSavedPct?: number;
   hasRecording?: boolean;
   recordingId?: string;
+  csatPromptSentAt?: string;
+  csatScore?: number;
+  csatComment?: string;
+  csatRespondedAt?: string;
   complaints?: ComplaintRecord[];
   transcript: TranscriptEntry[];
 }
@@ -595,6 +657,7 @@ export interface AgentStatusSnapshot {
   payments?: PaymentTransactionRecord[];
   paymentSmsInbox?: PaymentSmsInboxRecord[];
   broadcast?: BroadcastState;
+  inventory?: InventoryItem[];
   availableVoices: Array<{
     id: string;
     name: string;
@@ -772,9 +835,30 @@ export type ServerWsEvent =
   | { type: 'incomingCalls:update'; payload: boolean }
   | { type: 'campaign:update'; payload: CampaignState }
   | { type: 'broadcast:update'; payload: BroadcastState }
+  | { type: 'inventory:update'; payload: InventoryItem[] }
+  | { type: 'call:audio'; payload: { audio16k: string; source: 'caller' | 'agent' } }
   | { type: 'test:audio'; payload: { audio: string } }
   | { type: 'test:interrupted' }
   | { type: 'test:error'; payload: { message: string } };
+
+export interface DataVaultStatus {
+  dataDir: string;
+  backupDir: string;
+  userCount: number;
+  tenantCount: number;
+  snapshotCount: number;
+  latestBackupAt: string | null;
+  latestBackupName: string | null;
+  cloudSyncConfigured: boolean;
+  lastCloudSyncAt: string | null;
+  lastCloudSyncError: string | null;
+  backups: Array<{
+    name: string;
+    createdAt: string;
+    sizeBytes: number;
+    userCount: number;
+  }>;
+}
 
 export type AccountPlan = 'trial' | 'licensed' | 'expired';
 export type AccountRole = 'user' | 'admin' | 'reseller';

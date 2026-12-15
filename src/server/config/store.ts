@@ -40,6 +40,11 @@ import {
   getDefaultMikrotikConfig,
   sanitizeMikrotikConfig,
 } from '../isp/mikrotikClient.ts';
+import {
+  getDefaultOltConfig,
+  sanitizeOltConfig,
+  toPublicOltConfig,
+} from '../isp/oltClient.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const TENANTS_DIR = path.join(DATA_DIR, 'tenants');
@@ -783,6 +788,8 @@ function getDefaultConfig(): AgentConfig {
     smartIsp: getDefaultSmartIspConfig(),
     messaging: getDefaultMessagingConfig(),
     mikrotik: getDefaultMikrotikConfig(),
+    olt: getDefaultOltConfig(),
+    techOtpRequired: false,
     outageDetector: getDefaultOutageDetectorConfig(),
     zoneRoutes: [],
     ispPackages: [],
@@ -911,6 +918,11 @@ export function loadConfig(uid: string): AgentConfig {
       smartIsp: sanitizeSmartIspConfig(parsed.smartIsp, defaults.smartIsp),
       messaging: sanitizeMessagingConfig(parsed.messaging, defaults.messaging),
       mikrotik: sanitizeMikrotikConfig(parsed.mikrotik, defaults.mikrotik),
+      olt: sanitizeOltConfig(parsed.olt, defaults.olt),
+      techOtpRequired:
+        typeof parsed.techOtpRequired === 'boolean'
+          ? parsed.techOtpRequired
+          : Boolean(defaults.techOtpRequired),
       outageDetector: sanitizeOutageDetectorConfig(
         parsed.outageDetector,
         defaults.outageDetector
@@ -1078,6 +1090,11 @@ export function saveConfig(
     smartIsp: sanitizeSmartIspConfig(incoming.smartIsp, current.smartIsp),
     messaging: sanitizeMessagingConfig(incoming.messaging, current.messaging),
     mikrotik: sanitizeMikrotikConfig(incoming.mikrotik, current.mikrotik),
+    olt: sanitizeOltConfig(incoming.olt, current.olt || getDefaultOltConfig()),
+    techOtpRequired:
+      typeof incoming.techOtpRequired === 'boolean'
+        ? incoming.techOtpRequired
+        : Boolean(current.techOtpRequired),
     outageDetector: sanitizeOutageDetectorConfig(
       incoming.outageDetector,
       current.outageDetector
@@ -1138,6 +1155,7 @@ export function toPublicConfig(config: AgentConfig): PublicAgentConfig {
     smartIsp,
     messaging,
     mikrotik,
+    olt,
     ...rest
   } = config;
   const { password: smartIspPassword, ...publicSmartIsp } =
@@ -1188,6 +1206,7 @@ export function toPublicConfig(config: AgentConfig): PublicAgentConfig {
       ...publicMikrotik,
       passwordSet: Boolean(mikrotikPassword && mikrotikPassword.length > 0),
     },
+    olt: toPublicOltConfig(olt),
   };
 }
 
@@ -1242,6 +1261,18 @@ export function appendCallHistory(
   return updated;
 }
 
+export function saveCallHistoryList(
+  uid: string,
+  history: CallHistoryRecord[]
+): CallHistoryRecord[] {
+  const historyPath = getHistoryPath(uid);
+  const trimmed = history.slice(0, 300);
+  fs.writeFileSync(historyPath, JSON.stringify(trimmed, null, 2), {
+    mode: 0o600,
+  });
+  return trimmed;
+}
+
 export function clearCallHistoryFile(uid: string): void {
   const historyPath = getHistoryPath(uid);
   fs.writeFileSync(historyPath, JSON.stringify([], null, 2), {
@@ -1293,6 +1324,13 @@ export function updateTicketInList(
     resolutionNote?: string;
     resolutionPhotoDataUrl?: string;
     resolvedBy?: string;
+    otpVerified?: boolean;
+    materialsUsed?: Array<{
+      itemId: string;
+      name: string;
+      unit: string;
+      quantity: number;
+    }>;
   }
 ): ComplaintRecord[] {
   const safePhoto =
@@ -1328,6 +1366,12 @@ export function updateTicketInList(
       ...(safeNote !== undefined ? { resolutionNote: safeNote } : {}),
       ...(safePhoto !== undefined ? { resolutionPhotoDataUrl: safePhoto } : {}),
       ...(safeResolvedBy !== undefined ? { resolvedBy: safeResolvedBy } : {}),
+      ...(typeof patch.otpVerified === 'boolean'
+        ? { otpVerified: patch.otpVerified }
+        : {}),
+      ...(Array.isArray(patch.materialsUsed) && patch.materialsUsed.length > 0
+        ? { materialsUsed: patch.materialsUsed }
+        : {}),
     };
   });
   return saveTickets(uid, next);

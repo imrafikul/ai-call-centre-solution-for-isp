@@ -21,6 +21,7 @@ import type {
   IvrActionType,
   IvrMenuOption,
   LanguageMode,
+  OltVendor,
   PublicAgentConfig,
   SipTransferMode,
   SipTransport,
@@ -34,7 +35,7 @@ import {
 
 export type ConfigSavePayload = Omit<
   Partial<PublicAgentConfig>,
-  'messaging' | 'mikrotik'
+  'messaging' | 'mikrotik' | 'olt'
 > & {
   sipPassword?: string;
   telegramBotToken?: string;
@@ -46,6 +47,9 @@ export type ConfigSavePayload = Omit<
   };
   mikrotik?: Partial<PublicAgentConfig['mikrotik']> & {
     password?: string;
+  };
+  olt?: Partial<NonNullable<PublicAgentConfig['olt']>> & {
+    apiKey?: string;
   };
 };
 
@@ -176,6 +180,9 @@ export function ConfigForm({
   const [csatFollowUpEnabled, setCsatFollowUpEnabled] = useState(
     config.messaging?.csatFollowUpEnabled !== false
   );
+  const [csatOnCallEndEnabled, setCsatOnCallEndEnabled] = useState(
+    config.messaging?.csatOnCallEndEnabled !== false
+  );
   const [csatDelayMinutes, setCsatDelayMinutes] = useState(
     String(config.messaging?.csatDelayMinutes ?? 2)
   );
@@ -266,6 +273,28 @@ export function ConfigForm({
     ok: boolean;
     text: string;
   } | null>(null);
+
+  // OLT / ONU Optical Power Fiber Diagnostics (Rx/Tx/LOS/Dying Gasp)
+  const [oltEnabled, setOltEnabled] = useState(Boolean(config.olt?.enabled));
+  const [oltVendor, setOltVendor] = useState<OltVendor>(
+    config.olt?.vendor || 'huawei'
+  );
+  const [oltApiUrl, setOltApiUrl] = useState(config.olt?.apiUrl || '');
+  const [oltApiKey, setOltApiKey] = useState('');
+  const [oltRxWarnDbm, setOltRxWarnDbm] = useState(
+    String(config.olt?.rxWarnDbm ?? -27)
+  );
+  const [oltRxCriticalDbm, setOltRxCriticalDbm] = useState(
+    String(config.olt?.rxCriticalDbm ?? -30)
+  );
+  const [testingOlt, setTestingOlt] = useState(false);
+  const [oltNotice, setOltNotice] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const [techOtpRequired, setTechOtpRequired] = useState(
+    Boolean(config.techOtpRequired)
+  );
 
   // Auto POP / OLT Outage Detector & Proactive Low-Signal Care
   const [outageDetEnabled, setOutageDetEnabled] = useState(
@@ -391,6 +420,7 @@ export function ConfigForm({
       String(config.messaging?.reminderSmsDaysBefore ?? 1)
     );
     setCsatFollowUpEnabled(config.messaging?.csatFollowUpEnabled !== false);
+    setCsatOnCallEndEnabled(config.messaging?.csatOnCallEndEnabled !== false);
     setCsatDelayMinutes(String(config.messaging?.csatDelayMinutes ?? 2));
     setWhatsappWebhookUrl(config.messaging?.whatsappWebhookUrl || '');
     setSmsGatewayUrl(config.messaging?.smsGatewayUrl || '');
@@ -416,6 +446,13 @@ export function ConfigForm({
     setMikrotikVerifyTls(Boolean(config.mikrotik?.verifyTls));
     setMikrotikAllowAiControl(Boolean(config.mikrotik?.allowAiControl));
     setMikrotikAutoReconnect(Boolean(config.mikrotik?.autoReconnectOnPayment));
+
+    setOltEnabled(Boolean(config.olt?.enabled));
+    setOltVendor(config.olt?.vendor || 'huawei');
+    setOltApiUrl(config.olt?.apiUrl || '');
+    setOltRxWarnDbm(String(config.olt?.rxWarnDbm ?? -27));
+    setOltRxCriticalDbm(String(config.olt?.rxCriticalDbm ?? -30));
+    setTechOtpRequired(Boolean(config.techOtpRequired));
 
     setOutageDetEnabled(config.outageDetector?.enabled !== false);
     setOutageDetMinCount(String(config.outageDetector?.minOfflineCount ?? 4));
@@ -524,6 +561,7 @@ export function ConfigForm({
             Math.min(10, Number(reminderSmsDaysBefore) || 1)
           ),
           csatFollowUpEnabled,
+          csatOnCallEndEnabled,
           csatDelayMinutes: Math.max(
             0,
             Math.min(1440, Number(csatDelayMinutes) || 0)
@@ -567,6 +605,15 @@ export function ConfigForm({
           allowAiControl: mikrotikAllowAiControl,
           autoReconnectOnPayment: mikrotikAutoReconnect,
         },
+        olt: {
+          enabled: oltEnabled,
+          vendor: oltVendor,
+          apiUrl: oltApiUrl.trim(),
+          ...(oltApiKey.trim() ? { apiKey: oltApiKey.trim() } : {}),
+          rxWarnDbm: Math.max(-40, Math.min(-15, Number(oltRxWarnDbm) || -27)),
+          rxCriticalDbm: Math.max(-45, Math.min(-20, Number(oltRxCriticalDbm) || -30)),
+        },
+        techOtpRequired,
         outageDetector: {
           enabled: outageDetEnabled,
           minOfflineCount: Math.max(
@@ -621,6 +668,7 @@ export function ConfigForm({
       setMessengerPageAccessToken('');
       setMessengerAppSecret('');
       setMikrotikPassword('');
+      setOltApiKey('');
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 3000);
     } catch (err) {
@@ -799,6 +847,45 @@ export function ConfigForm({
       });
     } finally {
       setRunningFunnel(false);
+    }
+  };
+
+  const handleTestOlt = async () => {
+    if (!authFetch) return;
+    setTestingOlt(true);
+    setOltNotice(null);
+    try {
+      const res = await authFetch('/api/olt/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          olt: {
+            enabled: true,
+            vendor: oltVendor,
+            apiUrl: oltApiUrl.trim(),
+            ...(oltApiKey.trim() ? { apiKey: oltApiKey.trim() } : {}),
+            rxWarnDbm: Number(oltRxWarnDbm) || -27,
+            rxCriticalDbm: Number(oltRxCriticalDbm) || -30,
+          },
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.message || data.error || 'OLT probe failed.');
+      }
+      setOltNotice({
+        ok: true,
+        text: data.message || 'OLT Fiber Diagnostics API responded successfully!',
+      });
+    } catch (err) {
+      setOltNotice({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Failed probing OLT diagnostic API.',
+      });
+    } finally {
+      setTestingOlt(false);
     }
   };
 
@@ -1833,6 +1920,23 @@ export function ConfigForm({
                     />
                   </div>
                 )}
+
+                <label className="flex items-start gap-2.5 text-sm text-slate-800 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={csatOnCallEndEnabled}
+                    onChange={(e) => setCsatOnCallEndEnabled(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                  />
+                  <span>
+                    <span className="font-medium">
+                      Post-Call WhatsApp CSAT Survey (1–5 Rating)
+                    </span>
+                    <span className="block text-xs text-slate-500 mt-0.5">
+                      Automatically sends a short WhatsApp satisfaction prompt ~30s after completed SIP calls end and saves the caller&apos;s rating &amp; sentiment to Call History.
+                    </span>
+                  </span>
+                </label>
               </div>
             </div>
           </div>
@@ -2429,6 +2533,23 @@ export function ConfigForm({
             </div>
           </div>
 
+          <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs text-slate-800 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={techOtpRequired}
+              onChange={(e) => setTechOtpRequired(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+            />
+            <span>
+              <span className="font-semibold">
+                Require Customer 4-Digit Completion OTP for Field Jobs
+              </span>
+              <span className="block text-[11px] text-slate-500 mt-0.5">
+                Generates a 4-digit OTP shown on the Customer Portal &amp; Insights view; technicians must enter it before marking a ticket Resolved.
+              </span>
+            </span>
+          </label>
+
           {zoneRoutes.length === 0 ? (
             <p className="text-xs text-slate-500">
               No zone rules configured yet. All tickets use your default Telegram Chat ID and Technical extension.
@@ -2536,6 +2657,135 @@ export function ConfigForm({
         </section>
       </div>
 
+      {/* Section 5A: OLT / ONU Live Fiber Diagnostics */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+          <div className="flex items-center gap-2">
+            <Radar className="h-4 w-4 text-emerald-700" />
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">
+                OLT / ONU Live Fiber Diagnostics (Rx/Tx Power &amp; Red LOS)
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Let the AI inspect optical Rx/Tx dBm &amp; Red LOS / Dying Gasp live during calls to distinguish a fiber cut from router/ONU power-off.
+              </p>
+            </div>
+          </div>
+          {authFetch && (
+            <button
+              type="button"
+              disabled={testingOlt}
+              onClick={() => void handleTestOlt()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              {testingOlt ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Radar className="h-3.5 w-3.5 text-emerald-700" />
+              )}
+              Test OLT Probe
+            </button>
+          )}
+        </div>
+
+        <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={oltEnabled}
+            onChange={(e) => setOltEnabled(e.target.checked)}
+            className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+          />
+          Enable Live OLT / ONU Optical Diagnostics (uses OLT API below or falls back to SmartISP ONU telemetry)
+        </label>
+
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              OLT Vendor / Bridge
+            </label>
+            <select
+              value={oltVendor}
+              onChange={(e) => setOltVendor(e.target.value as OltVendor)}
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+            >
+              <option value="huawei">Huawei MA5600/MA5800</option>
+              <option value="zte">ZTE C300/C320</option>
+              <option value="bdcom">BDCOM GPON/EPON</option>
+              <option value="vsol">VSOL OLT</option>
+              <option value="cdata">C-Data OLT</option>
+              <option value="custom_api">Custom JSON Webhook</option>
+            </select>
+          </div>
+
+          <div className="lg:col-span-2">
+            <label className="block text-xs font-medium text-slate-700">
+              OLT NMS / Webhook Endpoint URL (Optional)
+            </label>
+            <input
+              type="url"
+              value={oltApiUrl}
+              onChange={(e) => setOltApiUrl(e.target.value)}
+              placeholder="http://olt-bridge.local:8080/onu/status?query={username}"
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              OLT API Key / Token
+            </label>
+            <input
+              type="password"
+              value={oltApiKey}
+              onChange={(e) => setOltApiKey(e.target.value)}
+              placeholder={
+                config.olt?.apiKeySet ? 'Stored securely (leave blank)' : 'Optional Bearer token'
+              }
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700">
+                Warn dBm
+              </label>
+              <input
+                type="number"
+                step="0.5"
+                value={oltRxWarnDbm}
+                onChange={(e) => setOltRxWarnDbm(e.target.value)}
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700">
+                Crit dBm
+              </label>
+              <input
+                type="number"
+                step="0.5"
+                value={oltRxCriticalDbm}
+                onChange={(e) => setOltRxCriticalDbm(e.target.value)}
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+          </div>
+        </div>
+
+        {oltNotice && (
+          <div
+            className={`rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
+              oltNotice.ok
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : 'border-red-200 bg-red-50 text-red-700'
+            }`}
+          >
+            {oltNotice.text}
+          </div>
+        )}
+      </section>
+
       {/* Section 5B: Configurable SIP DTMF IVR Menu & Hold Chime */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
@@ -2544,7 +2794,7 @@ export function ConfigForm({
               Configurable SIP DTMF IVR Menu &amp; Hold Chime
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              Customize incoming keypad prompts (1, 2, 3, 4, 0) for Direct Server voice mode and enable gentle hold chimes while bridging to human agents.
+              Customize incoming keypad prompts (1, 2, 3, 4, 0) for both Gemini Live and Direct Server voice modes, plus hold chimes while bridging to human agents.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-4">

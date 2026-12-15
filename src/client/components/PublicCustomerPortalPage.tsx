@@ -799,6 +799,17 @@ export function PublicCustomerPortalPage({ uid }: PublicCustomerPortalPageProps)
                           </span>
                         </div>
                         <p className="text-slate-700">{t.summary}</p>
+                        {t.status !== 'resolved' && t.completionOtp && (
+                          <div className="inline-flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-[11px] font-medium text-sky-900">
+                            <span>Technician Completion OTP:</span>
+                            <span className="font-mono text-sm font-bold tracking-wider text-slate-900">
+                              {t.completionOtp}
+                            </span>
+                            <span className="text-[10px] text-sky-700">
+                              (Share after technician fixes your line)
+                            </span>
+                          </div>
+                        )}
                         {t.resolutionNote && (
                           <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-emerald-900">
                             <span className="font-semibold">
@@ -820,6 +831,7 @@ export function PublicCustomerPortalPage({ uid }: PublicCustomerPortalPageProps)
                           {t.assignedTechnician
                             ? ` · Assigned: ${t.assignedTechnician}`
                             : ''}
+                          {t.otpVerified ? ' · OTP Verified' : ''}
                         </div>
                       </div>
                     );

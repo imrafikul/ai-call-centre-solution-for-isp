@@ -4,7 +4,10 @@ import {
   ArrowUp,
   Ban,
   Check,
+  Cloud,
   Copy,
+  Database,
+  Download,
   KeyRound,
   Loader2,
   Plus,
@@ -13,13 +16,15 @@ import {
   RotateCcw,
   Server,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import type {
+  DataVaultStatus,
   LicenseKeyRecord,
   PersonalApiServerStatus,
   UserAccount,
 } from '../../shared/types.ts';
-import { formatBstTime } from '../../shared/dateTime.ts';
+import { formatBstDateTime, formatBstTime } from '../../shared/dateTime.ts';
 import {
   adminFetchLicenses,
   adminFetchUsers,
@@ -65,6 +70,29 @@ export function AdminPanelView({
   const [apiNotice, setApiNotice] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
 
+  // Update-Safe Data Vault & Cloud Backup Sync
+  const [vaultStatus, setVaultStatus] = useState<DataVaultStatus | null>(null);
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [vaultNotice, setVaultNotice] = useState<string | null>(null);
+  const [vaultError, setVaultError] = useState<string | null>(null);
+  const [cloudWebhookUrl, setCloudWebhookUrl] = useState('');
+  const [cloudWebhookToken, setCloudWebhookToken] = useState('');
+
+  const loadVaultStatus = useCallback(async () => {
+    try {
+      const token = await getIdToken();
+      if (!token) return;
+      const res = await fetch('/api/admin/vault/status', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        setVaultStatus((await res.json()) as DataVaultStatus);
+      }
+    } catch {
+      // ignore transient error
+    }
+  }, [getIdToken]);
+
   const loadAdminData = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
@@ -76,6 +104,7 @@ export function AdminPanelView({
       ]);
       setUsers(u);
       setLicenses(l);
+      void loadVaultStatus();
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Failed loading admin records.'
@@ -83,7 +112,7 @@ export function AdminPanelView({
     } finally {
       setLoading(false);
     }
-  }, [getIdToken]);
+  }, [getIdToken, loadVaultStatus]);
 
   useEffect(() => {
     void loadAdminData();
@@ -374,6 +403,145 @@ export function AdminPanelView({
       );
     } finally {
       setBusyUid(null);
+    }
+  };
+
+  const handleCreateVaultSnapshot = async () => {
+    setVaultBusy(true);
+    setVaultNotice(null);
+    setVaultError(null);
+    try {
+      const token = await getIdToken();
+      if (!token) throw new Error('Authentication session expired.');
+      const res = await fetch('/api/admin/vault/snapshot', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ reason: 'manual-admin' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed creating snapshot.');
+      if (data.vault) setVaultStatus(data.vault as DataVaultStatus);
+      setVaultNotice(
+        `Snapshot created (${data.snapshot?.userCount ?? 0} users, ${data.snapshot?.tenantCount ?? 0} tenant folders saved).`
+      );
+    } catch (err) {
+      setVaultError(
+        err instanceof Error ? err.message : 'Failed creating snapshot.'
+      );
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleDownloadVaultExport = async () => {
+    setVaultBusy(true);
+    setVaultError(null);
+    try {
+      const token = await getIdToken();
+      if (!token) throw new Error('Authentication session expired.');
+      const res = await fetch('/api/admin/vault/export', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || 'Failed exporting vault backup.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `isp-agent-vault-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setVaultError(
+        err instanceof Error ? err.message : 'Failed exporting vault backup.'
+      );
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleMergeRestoreUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setVaultBusy(true);
+    setVaultNotice(null);
+    setVaultError(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const token = await getIdToken();
+      if (!token) throw new Error('Authentication session expired.');
+      const res = await fetch('/api/admin/vault/merge-restore', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ bundle: parsed }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Merge-restore failed.');
+      if (data.vault) setVaultStatus(data.vault as DataVaultStatus);
+      setVaultNotice(
+        `Non-destructive merge complete: added ${data.result?.addedUsers ?? 0} missing user(s), ${data.result?.addedLicenses ?? 0} license(s), ${data.result?.mergedTenants ?? 0} tenant record(s). Existing data untouched.`
+      );
+      void loadAdminData();
+    } catch (err) {
+      setVaultError(
+        err instanceof Error ? err.message : 'Failed merge-restoring backup.'
+      );
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleCloudVaultSync = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setVaultBusy(true);
+    setVaultNotice(null);
+    setVaultError(null);
+    try {
+      const token = await getIdToken();
+      if (!token) throw new Error('Authentication session expired.');
+      const res = await fetch('/api/admin/vault/cloud-sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          ...(cloudWebhookUrl.trim() ? { webhookUrl: cloudWebhookUrl.trim() } : {}),
+          ...(cloudWebhookToken.trim() ? { token: cloudWebhookToken.trim() } : {}),
+          pushNow: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Cloud backup sync failed.');
+      if (data.vault) setVaultStatus(data.vault as DataVaultStatus);
+      if (data.syncResult?.ok === false) {
+        setVaultError(data.syncResult.message || 'Cloud backup sync failed.');
+      } else {
+        setVaultNotice(
+          data.syncResult?.message || 'Vault synced to external cloud webhook.'
+        );
+        setCloudWebhookToken('');
+      }
+    } catch (err) {
+      setVaultError(
+        err instanceof Error ? err.message : 'Cloud backup sync failed.'
+      );
+    } finally {
+      setVaultBusy(false);
     }
   };
 
@@ -1049,6 +1217,154 @@ export function AdminPanelView({
             </tbody>
           </table>
         </div>
+      </section>
+
+      {/* Update-Safe Persistent Data Vault & Cloud Backup Sync */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+          <div className="flex items-center gap-2">
+            <Database className="h-4 w-4 text-emerald-700" />
+            <div>
+              <h3 className="text-base font-semibold text-slate-900">
+                Update-Safe Data Vault &amp; Cloud Backup Sync
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Existing users, call history, tickets, and payments auto-snapshot on boot and use non-destructive merge-restore so code updates or git pushes never delete old accounts.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={vaultBusy}
+              onClick={() => void handleCreateVaultSnapshot()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              {vaultBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Database className="h-3.5 w-3.5" />
+              )}
+              Snapshot Now
+            </button>
+            <button
+              type="button"
+              disabled={vaultBusy}
+              onClick={() => void handleDownloadVaultExport()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export Full JSON
+            </button>
+            <label className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer whitespace-nowrap">
+              <Upload className="h-3.5 w-3.5" />
+              Merge-Restore JSON
+              <input
+                type="file"
+                accept=".json,application/json"
+                disabled={vaultBusy}
+                onChange={handleMergeRestoreUpload}
+                className="hidden"
+              />
+            </label>
+          </div>
+        </div>
+
+        {vaultStatus && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4 text-xs">
+            <div>
+              <div className="text-[11px] text-slate-500">Protected Accounts</div>
+              <div className="mt-0.5 font-mono text-base font-semibold text-slate-900">
+                {vaultStatus.userCount} users · {vaultStatus.tenantCount} tenants
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-500">Rolling Snapshots</div>
+              <div className="mt-0.5 font-mono text-base font-semibold text-emerald-700">
+                {vaultStatus.snapshotCount} saved
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-500">Latest Snapshot</div>
+              <div className="mt-0.5 font-mono text-xs font-medium text-slate-800 truncate">
+                {vaultStatus.latestBackupAt
+                  ? `${formatBstDateTime(vaultStatus.latestBackupAt)} BST`
+                  : 'None yet'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-500">External Cloud Sync</div>
+              <div className="mt-0.5 font-mono text-xs font-medium text-slate-800 truncate">
+                {vaultStatus.lastCloudSyncAt
+                  ? `Synced ${formatBstDateTime(vaultStatus.lastCloudSyncAt)} BST`
+                  : vaultStatus.cloudSyncConfigured
+                    ? 'Configured (pending push)'
+                    : 'Not configured'}
+              </div>
+            </div>
+          </div>
+        )}
+
+        <form
+          onSubmit={handleCloudVaultSync}
+          className="grid grid-cols-1 gap-3 sm:grid-cols-12 items-end"
+        >
+          <div className="sm:col-span-6">
+            <label className="block text-xs font-medium text-slate-700">
+              Off-Server Cloud Backup Webhook URL (Optional — e.g. S3/Cloudflare/Apps Script/Backup VPS)
+            </label>
+            <input
+              type="url"
+              value={cloudWebhookUrl}
+              onChange={(e) => setCloudWebhookUrl(e.target.value)}
+              placeholder={
+                vaultStatus?.cloudSyncConfigured
+                  ? 'Webhook URL stored (enter new URL to update)'
+                  : 'https://backup.yourdomain.com/vault-sync'
+              }
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <div className="sm:col-span-4">
+            <label className="block text-xs font-medium text-slate-700">
+              Bearer Token (Optional)
+            </label>
+            <input
+              type="password"
+              value={cloudWebhookToken}
+              onChange={(e) => setCloudWebhookToken(e.target.value)}
+              placeholder="Optional secret Bearer token"
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <button
+              type="submit"
+              disabled={vaultBusy}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <Cloud className="h-3.5 w-3.5 text-sky-700" />
+              Push Cloud Sync
+            </button>
+          </div>
+        </form>
+
+        {vaultError && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+            {vaultError}
+          </div>
+        )}
+        {vaultStatus?.lastCloudSyncError && !vaultError && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
+            Last cloud sync warning: {vaultStatus.lastCloudSyncError}
+          </div>
+        )}
+        {vaultNotice && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-700">
+            {vaultNotice}
+          </div>
+        )}
       </section>
     </div>
   );

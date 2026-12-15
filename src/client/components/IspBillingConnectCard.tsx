@@ -95,6 +95,15 @@ interface LineStatusCheckResult {
   onlineStatus: 'online' | 'offline' | 'unknown';
   onuStatus: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
   onuPower?: string;
+  rxPowerDbm?: number;
+  txPowerDbm?: number;
+  ponPort?: string;
+  onuId?: string;
+  distanceMeters?: number;
+  lastDownCause?: string;
+  diagnosisCode?: string;
+  diagnosisBn?: string;
+  diagnosisEn?: string;
   uptime?: string;
   lastLogout?: string;
   ipAddress?: string;
@@ -104,6 +113,8 @@ interface LineStatusCheckResult {
   zone?: string;
   mikrotikChecked?: boolean;
   mikrotikError?: string;
+  oltChecked?: boolean;
+  oltError?: string;
 }
 
 const SYNC_INTERVAL_PRESETS: Array<{ value: number; label: string }> = [
@@ -1042,55 +1053,93 @@ export function IspBillingConnectCard({
                 No matching user found in billing panel or MikroTik for &ldquo;{lineCheckResult.username || lookupQuery}&rdquo;.
               </span>
             ) : (
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="space-y-0.5">
-                  <div>
-                    <span className="font-semibold text-slate-900">
-                      {lineCheckResult.customerName || lineCheckResult.username}
-                    </span>{' '}
-                    <span className="font-mono text-slate-600">
-                      ({lineCheckResult.username})
-                    </span>
-                    {lineCheckResult.zone && (
-                      <span className="ml-2 text-slate-500">
-                        · Zone: {lineCheckResult.zone}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div>
+                        <span className="font-semibold text-slate-900">
+                          {lineCheckResult.customerName || lineCheckResult.username}
+                        </span>{' '}
+                        <span className="font-mono text-slate-600">
+                          ({lineCheckResult.username})
+                        </span>
+                        {lineCheckResult.zone && (
+                          <span className="ml-2 text-slate-500">
+                            · Zone: {lineCheckResult.zone}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        Source: {lineCheckResult.source}
+                        {lineCheckResult.uptime ? ` · Uptime: ${lineCheckResult.uptime}` : ''}
+                        {lineCheckResult.ipAddress ? ` · IP: ${lineCheckResult.ipAddress}` : ''}
+                        {lineCheckResult.ponPort ? ` · PON: ${lineCheckResult.ponPort}` : ''}
+                        {lineCheckResult.onuId ? ` · ONU #${lineCheckResult.onuId}` : ''}
+                        {typeof lineCheckResult.distanceMeters === 'number'
+                          ? ` · ${lineCheckResult.distanceMeters}m`
+                          : ''}
+                        {lineCheckResult.lastDownCause
+                          ? ` · Cause: ${lineCheckResult.lastDownCause}`
+                          : ''}
+                        {lineCheckResult.lastLogout ? ` · Last logout: ${lineCheckResult.lastLogout}` : ''}
+                        {lineCheckResult.mikrotikError ? ` · RouterOS note: ${lineCheckResult.mikrotikError}` : ''}
+                        {lineCheckResult.oltError ? ` · OLT note: ${lineCheckResult.oltError}` : ''}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] font-semibold uppercase">
+                      <span
+                        className={
+                          lineCheckResult.onlineStatus === 'online'
+                            ? 'text-emerald-700'
+                            : lineCheckResult.onlineStatus === 'offline'
+                              ? 'text-red-700'
+                              : 'text-slate-500'
+                        }
+                      >
+                        User: {lineCheckResult.onlineStatus}
                       </span>
-                    )}
+                      <span
+                        className={
+                          lineCheckResult.onuStatus === 'online'
+                            ? 'text-emerald-700'
+                            : lineCheckResult.onuStatus !== 'unknown'
+                              ? 'text-red-700'
+                              : 'text-slate-500'
+                        }
+                      >
+                        ONU: {lineCheckResult.onuStatus}
+                        {typeof lineCheckResult.rxPowerDbm === 'number'
+                          ? ` (RX ${lineCheckResult.rxPowerDbm} dBm${
+                              typeof lineCheckResult.txPowerDbm === 'number'
+                                ? ` / TX ${lineCheckResult.txPowerDbm} dBm`
+                                : ''
+                            })`
+                          : lineCheckResult.onuPower
+                            ? ` (${lineCheckResult.onuPower})`
+                            : ''}
+                      </span>
+                    </div>
                   </div>
-                  <div className="text-[11px] text-slate-500">
-                    Source: {lineCheckResult.source}
-                    {lineCheckResult.uptime ? ` · Uptime: ${lineCheckResult.uptime}` : ''}
-                    {lineCheckResult.ipAddress ? ` · IP: ${lineCheckResult.ipAddress}` : ''}
-                    {lineCheckResult.lastLogout ? ` · Last logout: ${lineCheckResult.lastLogout}` : ''}
-                    {lineCheckResult.mikrotikError ? ` · RouterOS note: ${lineCheckResult.mikrotikError}` : ''}
-                  </div>
+                  {(lineCheckResult.diagnosisBn || lineCheckResult.diagnosisEn) && (
+                    <div
+                      className={`rounded-md border px-2.5 py-2 text-[11px] leading-relaxed ${
+                        lineCheckResult.diagnosisCode === 'healthy_online'
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                          : lineCheckResult.diagnosisCode === 'fiber_cut_los' ||
+                              lineCheckResult.diagnosisCode === 'billing_expired'
+                            ? 'border-red-200 bg-red-50 text-red-900'
+                            : 'border-amber-200 bg-amber-50 text-amber-900'
+                      }`}
+                    >
+                      {lineCheckResult.diagnosisBn && (
+                        <div className="font-semibold">{lineCheckResult.diagnosisBn}</div>
+                      )}
+                      {lineCheckResult.diagnosisEn && (
+                        <div className="text-[10px] opacity-90">{lineCheckResult.diagnosisEn}</div>
+                      )}
+                    </div>
+                  )}
                 </div>
-                <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] font-semibold uppercase">
-                  <span
-                    className={
-                      lineCheckResult.onlineStatus === 'online'
-                        ? 'text-emerald-700'
-                        : lineCheckResult.onlineStatus === 'offline'
-                          ? 'text-red-700'
-                          : 'text-slate-500'
-                    }
-                  >
-                    User: {lineCheckResult.onlineStatus}
-                  </span>
-                  <span
-                    className={
-                      lineCheckResult.onuStatus === 'online'
-                        ? 'text-emerald-700'
-                        : lineCheckResult.onuStatus !== 'unknown'
-                          ? 'text-red-700'
-                          : 'text-slate-500'
-                    }
-                  >
-                    ONU: {lineCheckResult.onuStatus}
-                    {lineCheckResult.onuPower ? ` (${lineCheckResult.onuPower})` : ''}
-                  </span>
-                </div>
-              </div>
             )}
 
             {config?.mikrotik?.enabled &&

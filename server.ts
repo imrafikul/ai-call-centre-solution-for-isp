@@ -45,6 +45,14 @@ import {
   verifyMessengerSignature,
   verifyMessengerVerifyToken,
 } from './src/server/messaging/messengerClient.ts';
+import {
+  createVaultSnapshot,
+  exportFullVaultBundle,
+  getDataVaultStatus,
+  mergeRestoreVaultBundle,
+  pushCloudVaultBackup,
+  saveCloudSyncSettings,
+} from './src/server/storage/dataVault.ts';
 import type {
   AgentStatusSnapshot,
   TicketStatus,
@@ -1151,6 +1159,101 @@ async function bootstrap(): Promise<void> {
     }
   );
 
+  // Update-Safe Data Vault & Cloud Backup Sync (Admin)
+  app.get(
+    '/api/admin/vault/status',
+    requireAuth,
+    requireAdmin,
+    (_req: AuthenticatedRequest, res) => {
+      res.json(getDataVaultStatus());
+    }
+  );
+
+  app.post(
+    '/api/admin/vault/snapshot',
+    requireAuth,
+    requireAdmin,
+    (req: AuthenticatedRequest, res) => {
+      try {
+        const reason = String(req.body?.reason || 'manual').trim().slice(0, 40) || 'manual';
+        const info = createVaultSnapshot(reason);
+        res.json({ snapshot: info, vault: getDataVaultStatus() });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed creating snapshot.',
+        });
+      }
+    }
+  );
+
+  app.get(
+    '/api/admin/vault/export',
+    requireAuth,
+    requireAdmin,
+    (_req: AuthenticatedRequest, res) => {
+      try {
+        const bundle = exportFullVaultBundle();
+        const dateStr = new Date().toISOString().slice(0, 10);
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="isp-agent-vault-${dateStr}.json"`
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(JSON.stringify(bundle, null, 2));
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed exporting vault backup.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/vault/merge-restore',
+    requireAuth,
+    requireAdmin,
+    (req: AuthenticatedRequest, res) => {
+      try {
+        const bundle = req.body?.bundle ?? req.body;
+        const result = mergeRestoreVaultBundle(bundle);
+        res.json({ result, vault: getDataVaultStatus() });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed merge-restoring vault backup.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/vault/cloud-sync',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        if (
+          typeof req.body?.webhookUrl === 'string' ||
+          typeof req.body?.token === 'string'
+        ) {
+          saveCloudSyncSettings({
+            cloudSyncUrl:
+              typeof req.body?.webhookUrl === 'string' ? req.body.webhookUrl : undefined,
+            cloudSyncToken:
+              typeof req.body?.token === 'string' ? req.body.token : undefined,
+          });
+        }
+        const pushNow = req.body?.pushNow !== false;
+        const syncResult = pushNow ? await pushCloudVaultBackup() : null;
+        res.json({ syncResult, vault: getDataVaultStatus() });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Cloud backup sync failed.',
+        });
+      }
+    }
+  );
+
   // Per-Tenant Gateway Status & Config REST API
   app.get('/api/status', requireAuth, (req: AuthenticatedRequest, res) => {
     const mgr = getTenantManager(req);
@@ -1817,6 +1920,56 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  // Field Technician Cable / ONU / Material Stock Inventory
+  app.get('/api/inventory', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ inventory: getTenantManager(req).getInventory() });
+  });
+
+  app.post('/api/inventory', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const inventory = getTenantManager(req).upsertInventoryItem({
+        id: typeof req.body?.id === 'string' ? req.body.id : undefined,
+        name: String(req.body?.name || ''),
+        unit: String(req.body?.unit || 'pcs'),
+        quantity: Number(req.body?.quantity ?? 0),
+        minAlert:
+          req.body?.minAlert !== undefined && Number.isFinite(Number(req.body.minAlert))
+            ? Number(req.body.minAlert)
+            : undefined,
+      });
+      res.json({ inventory });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed saving inventory item.',
+      });
+    }
+  });
+
+  app.patch('/api/inventory/:itemId/adjust', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const itemId = String(req.params.itemId || '').trim();
+      const delta = Number(req.body?.delta ?? 0);
+      const inventory = getTenantManager(req).adjustInventoryItem(itemId, delta);
+      res.json({ inventory });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed adjusting stock.',
+      });
+    }
+  });
+
+  app.delete('/api/inventory/:itemId', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const itemId = String(req.params.itemId || '').trim();
+      const inventory = getTenantManager(req).deleteInventoryItem(itemId);
+      res.json({ inventory });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed deleting inventory item.',
+      });
+    }
+  });
+
   // Daily Telegram Summary Report
   app.post('/api/telegram/daily-summary', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
@@ -2136,6 +2289,24 @@ async function bootstrap(): Promise<void> {
           err instanceof Error
             ? err.message
             : 'Failed connecting to MikroTik RouterOS REST API.',
+      });
+    }
+  });
+
+  app.post('/api/olt/test', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const override =
+        req.body && typeof req.body === 'object'
+          ? (req.body.olt && typeof req.body.olt === 'object' ? req.body.olt : req.body)
+          : undefined;
+      const sampleQuery =
+        typeof req.body?.sampleQuery === 'string' ? req.body.sampleQuery : undefined;
+      const result = await getTenantManager(req).testOltConfig(override, sampleQuery);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed probing OLT SNMP/HTTP API.',
       });
     }
   });
@@ -2933,6 +3104,14 @@ async function bootstrap(): Promise<void> {
         res.status(400).json({ error: 'Invalid ticket status.' });
         return;
       }
+      const rawMaterials = Array.isArray(req.body?.materialsUsed)
+        ? (req.body.materialsUsed as Array<{ itemId?: unknown; quantity?: unknown }>)
+            .map((m) => ({
+              itemId: String(m?.itemId || '').trim(),
+              quantity: Number(m?.quantity || 0),
+            }))
+            .filter((m) => m.itemId && Number.isFinite(m.quantity) && m.quantity > 0)
+        : undefined;
       const data = tenantPool
         .getOrCreate(targetUid)
         .updateTechPortalTicket(token, ticketId, {
@@ -2945,11 +3124,16 @@ async function bootstrap(): Promise<void> {
             typeof req.body?.resolutionPhotoDataUrl === 'string'
               ? req.body.resolutionPhotoDataUrl
               : undefined,
+          otpCode:
+            typeof req.body?.otpCode === 'string' ? req.body.otpCode : undefined,
+          materialsUsed: rawMaterials,
         });
       res.json(data);
     } catch (err) {
-      res.status(403).json({
-        error: err instanceof Error ? err.message : 'Failed updating ticket.',
+      const message = err instanceof Error ? err.message : 'Failed updating ticket.';
+      const statusCode = /token|unauthorized|expired/i.test(message) ? 403 : 400;
+      res.status(statusCode).json({
+        error: message,
       });
     }
   });

@@ -69,6 +69,7 @@ export function getDefaultMessagingConfig(): MessagingConfig {
     ticketMessageTemplate: getDefaultTicketTemplate(),
     csatFollowUpEnabled: true,
     csatDelayMinutes: 2,
+    csatOnCallEndEnabled: true,
     webchatEnabled: true,
     webchatTitle: 'Live ISP Support Chat',
     webchatWelcomeMessage:
@@ -193,6 +194,10 @@ export function sanitizeMessagingConfig(
       1440,
       fallback.csatDelayMinutes ?? 2
     ),
+    csatOnCallEndEnabled:
+      typeof input.csatOnCallEndEnabled === 'boolean'
+        ? input.csatOnCallEndEnabled
+        : fallback.csatOnCallEndEnabled ?? true,
     webchatEnabled:
       typeof input.webchatEnabled === 'boolean'
         ? input.webchatEnabled

@@ -12,9 +12,11 @@ import {
   ExternalLink,
   FileText,
   HardDrive,
+  KeyRound,
   Loader2,
   Megaphone,
   MessageSquare,
+  Package,
   Pause,
   PhoneCall,
   PhoneMissed,
@@ -41,6 +43,7 @@ import type {
   CustomerMessageChannel,
   CustomerMessageLog,
   InboxChannel,
+  InventoryItem,
   PaymentProvider,
   PaymentSmsInboxRecord,
   PaymentTransactionRecord,
@@ -96,6 +99,8 @@ interface InsightsTicketsViewProps {
     bypassDnd?: boolean;
   }) => Promise<{ ok?: boolean; message?: string; matchedCustomer?: string }>;
   waSession?: WhatsAppSessionSnapshot;
+  inventory?: InventoryItem[];
+  onInventoryUpdated?: (next: InventoryItem[]) => void;
 }
 
 export function InsightsTicketsView({
@@ -123,6 +128,8 @@ export function InsightsTicketsView({
   onCampaignUpdated,
   onDialManual,
   waSession,
+  inventory = [],
+  onInventoryUpdated,
 }: InsightsTicketsViewProps) {
   const [ticketFilter, setTicketFilter] = useState<'all' | TicketStatus>('all');
   const [busyTicketId, setBusyTicketId] = useState<string | null>(null);
@@ -199,6 +206,11 @@ export function InsightsTicketsView({
   const [reportMonth, setReportMonth] = useState(() =>
     getBstDateKey(new Date()).slice(0, 7)
   );
+  const [invName, setInvName] = useState('');
+  const [invUnit, setInvUnit] = useState('meters');
+  const [invQty, setInvQty] = useState('100');
+  const [invMin, setInvMin] = useState('20');
+  const [busyInvId, setBusyInvId] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -276,6 +288,16 @@ export function InsightsTicketsView({
 
     const openTickets = tickets.filter((t) => (t.status || 'open') !== 'resolved').length;
     const angryCalls = history.filter((h) => h.sentiment === 'angry').length;
+    const callCsatScores = history
+      .map((h) => h.csatScore)
+      .filter((s): s is number => typeof s === 'number' && Number.isFinite(s));
+    const avgCallCsat =
+      callCsatScores.length > 0
+        ? Math.round(
+            (callCsatScores.reduce((a, b) => a + b, 0) / callCsatScores.length) *
+              10
+          ) / 10
+        : null;
 
     return {
       totalCalls,
@@ -287,6 +309,8 @@ export function InsightsTicketsView({
       maxDayCount,
       openTickets,
       angryCalls,
+      avgCallCsat,
+      callCsatCount: callCsatScores.length,
     };
   }, [history, campaign.contacts, tickets]);
 
@@ -1328,6 +1352,83 @@ export function InsightsTicketsView({
     }
   };
 
+  const handleSaveInventoryItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!invName.trim()) return;
+    setBusyInvId('create');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authFetch('/api/inventory', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: invName.trim(),
+          unit: invUnit.trim() || 'pcs',
+          quantity: Math.max(0, Number(invQty) || 0),
+          minAlert: Math.max(0, Number(invMin) || 0),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed saving inventory item.');
+      if (Array.isArray(data.inventory)) {
+        onInventoryUpdated?.(data.inventory as InventoryItem[]);
+      }
+      setInvName('');
+      setNotice('Technician stock item saved.');
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed saving inventory item.'
+      );
+    } finally {
+      setBusyInvId(null);
+    }
+  };
+
+  const handleAdjustInventory = async (itemId: string, delta: number) => {
+    setBusyInvId(itemId);
+    setError(null);
+    try {
+      const res = await authFetch(
+        `/api/inventory/${encodeURIComponent(itemId)}/adjust`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ delta }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed adjusting stock.');
+      if (Array.isArray(data.inventory)) {
+        onInventoryUpdated?.(data.inventory as InventoryItem[]);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed adjusting stock.');
+    } finally {
+      setBusyInvId(null);
+    }
+  };
+
+  const handleDeleteInventoryItem = async (itemId: string) => {
+    setBusyInvId(itemId);
+    setError(null);
+    try {
+      const res = await authFetch(
+        `/api/inventory/${encodeURIComponent(itemId)}`,
+        { method: 'DELETE' }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed deleting stock item.');
+      if (Array.isArray(data.inventory)) {
+        onInventoryUpdated?.(data.inventory as InventoryItem[]);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed deleting stock item.'
+      );
+    } finally {
+      setBusyInvId(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-5">
@@ -1399,13 +1500,19 @@ export function InsightsTicketsView({
       {/* 7-Day Activity + Outcome Breakdown */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-slate-900">
               7-Day Call Activity
             </h3>
-            <span className="text-xs text-slate-500">
-              {analytics.angryCalls} urgent/angry calls detected
-            </span>
+            <div className="flex items-center gap-3 text-xs text-slate-500">
+              {analytics.avgCallCsat !== null && (
+                <span className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-2 py-0.5 font-semibold text-amber-800">
+                  <Star className="h-3 w-3 fill-amber-500 text-amber-500" />
+                  Post-Call CSAT {analytics.avgCallCsat}/5 ({analytics.callCsatCount})
+                </span>
+              )}
+              <span>{analytics.angryCalls} urgent/angry calls</span>
+            </div>
           </div>
           <div className="mt-5 grid grid-cols-7 gap-2 items-end h-32">
             {analytics.days.map((d) => {
@@ -2186,6 +2293,29 @@ export function InsightsTicketsView({
                           CSAT {ticket.csatScore}/5
                         </span>
                       )}
+                      {status !== 'resolved' && ticket.completionOtp && (
+                        <span className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-800">
+                          <KeyRound className="h-2.5 w-2.5" />
+                          OTP: {ticket.completionOtp}
+                        </span>
+                      )}
+                      {ticket.otpVerified && (
+                        <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                          <CheckCircle2 className="h-2.5 w-2.5" />
+                          OTP Verified
+                        </span>
+                      )}
+                      {Array.isArray(ticket.materialsUsed) &&
+                        ticket.materialsUsed.length > 0 &&
+                        ticket.materialsUsed.map((mat) => (
+                          <span
+                            key={`${ticket.id}_${mat.itemId}`}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-700"
+                          >
+                            <Package className="h-2.5 w-2.5 text-slate-500" />
+                            {mat.name}: {mat.quantity} {mat.unit}
+                          </span>
+                        ))}
                       {(ticket.reopenedCount || 0) > 0 && (
                         <span className="inline-flex items-center gap-0.5 rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700">
                           <RotateCcw className="h-2.5 w-2.5" />
@@ -3513,6 +3643,173 @@ Body:   { "rawText": "You have received Tk 800.00 from 017... TrxID BGH4X92K10",
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Field Technician Cable / ONU Stock Inventory */}
+      <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
+          <div className="flex items-center gap-2">
+            <Package className="h-4 w-4 text-slate-700" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Field Technician Material &amp; ONU Stock Inventory ({inventory.length})
+              </h3>
+              <p className="text-xs text-slate-500">
+                Track fiber drop cable, ONU devices, patch cords &amp; splitters. Quantities auto-deduct when technicians record materials used on their mobile job page.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {!isReseller && (
+          <form
+            onSubmit={handleSaveInventoryItem}
+            className="border-b border-slate-100 bg-slate-50/50 px-5 py-3 flex flex-wrap items-end gap-2.5"
+          >
+            <div className="flex-1 min-w-[180px]">
+              <label className="block text-[11px] font-medium text-slate-600">
+                Item Name
+              </label>
+              <input
+                type="text"
+                value={invName}
+                onChange={(e) => setInvName(e.target.value)}
+                placeholder="e.g. Drop Fiber Cable (2-Core)"
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600">
+                Unit
+              </label>
+              <input
+                type="text"
+                value={invUnit}
+                onChange={(e) => setInvUnit(e.target.value)}
+                placeholder="meters / pcs"
+                className="mt-1 w-24 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600">
+                Stock Qty
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={invQty}
+                onChange={(e) => setInvQty(e.target.value)}
+                className="mt-1 w-24 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600">
+                Low Alert
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={invMin}
+                onChange={(e) => setInvMin(e.target.value)}
+                className="mt-1 w-20 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={busyInvId === 'create' || !invName.trim()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              {busyInvId === 'create' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Plus className="h-3.5 w-3.5" />
+              )}
+              Add Stock Item
+            </button>
+          </form>
+        )}
+
+        {inventory.length === 0 ? (
+          <div className="px-6 py-8 text-center text-xs text-slate-500">
+            No stock items tracked yet.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-medium text-slate-500">
+                  <th className="px-5 py-2.5">Material / Device</th>
+                  <th className="px-3 py-2.5 text-right">Available</th>
+                  <th className="px-3 py-2.5 text-right">Low Alert</th>
+                  <th className="px-5 py-2.5 text-right">Quick Stock Adjust</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {inventory.map((item) => {
+                  const isLow = item.quantity <= item.minAlert;
+                  const busy = busyInvId === item.id;
+                  return (
+                    <tr key={item.id} className="hover:bg-slate-50/50">
+                      <td className="px-5 py-2.5 font-medium text-slate-900">
+                        <div className="flex items-center gap-2">
+                          <span>{item.name}</span>
+                          {isLow && (
+                            <span className="rounded border border-red-200 bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700">
+                              Low Stock
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td
+                        className={`px-3 py-2.5 text-right font-mono tabular-nums font-semibold ${
+                          isLow ? 'text-red-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {item.quantity} {item.unit}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-500">
+                        {item.minAlert} {item.unit}
+                      </td>
+                      <td className="px-5 py-2.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          {(item.unit.toLowerCase().includes('meter')
+                            ? [-50, -10, 50, 100]
+                            : [-5, -1, 1, 5]
+                          ).map((delta) => (
+                            <button
+                              key={delta}
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleAdjustInventory(item.id, delta)
+                              }
+                              className="rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                            >
+                              {delta > 0 ? `+${delta}` : delta}
+                            </button>
+                          ))}
+                          {!isReseller && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleDeleteInventoryItem(item.id)
+                              }
+                              title="Remove item"
+                              className="ml-1 rounded border border-slate-200 p-1 text-red-600 hover:bg-red-50 disabled:opacity-50 cursor-pointer"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   );

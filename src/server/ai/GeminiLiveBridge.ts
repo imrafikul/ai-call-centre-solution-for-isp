@@ -193,7 +193,7 @@ const checkIspBillingCustomerDeclaration: FunctionDeclaration = {
 const checkLineConnectionStatusDeclaration: FunctionDeclaration = {
   name: 'check_line_connection_status',
   description:
-    'Checks whether a customer PPPoE connection and fiber ONU are currently ONLINE or OFFLINE (plus optical Rx power/LOS/power-off/uptime/IP if reported by the ISP billing panel and/or optional MikroTik router). Use whenever a caller reports no internet, slow speed, red light/LOS, or asks if their line/ONU is online. NEVER disclose any PPPoE password.',
+    'Checks whether a customer PPPoE connection and fiber ONU are currently ONLINE or OFFLINE, including live OLT optical signal (Rx/Tx dBm power, Red LOS, Dying Gasp / power off, PON port) and automatic diagnosis (diagnosisBn/diagnosisEn) distinguishing fiber cut vs ONU power off vs Wi-Fi router PPPoE issue. Use whenever a caller reports no internet, slow speed, red light/LOS, or asks if their line/ONU is online. NEVER disclose any PPPoE password.',
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -1643,16 +1643,17 @@ function buildTelephonySystemPrompt(
       'LIVE ISP BILLING & ONU/ONLINE CHECK TOOLS:',
       '- You have live access to the ISP billing panel via check_isp_billing_customer and check_line_connection_status.',
       '- Whenever a caller asks about their monthly bill, due amount, expiry date, package, or whether their connection is active/expired (or gives a different phone number or PPPoE username), IMMEDIATELY call check_isp_billing_customer before answering.',
-      '- Whenever a caller reports no internet, slow speed, red light (LOS), fiber cut, or asks if their ONU or user session is online/offline, IMMEDIATELY call check_line_connection_status with their username or phone number so you can report exact live user & ONU status directly from the billing software (and MikroTik if connected).'
+      '- Whenever a caller reports no internet, slow speed, red light (LOS), fiber cut, or asks if their ONU or user session is online/offline, IMMEDIATELY call check_line_connection_status with their username or phone number. Report the exact live optical diagnosis (diagnosisBn/diagnosisEn, Rx/Tx dBm power, PON port, Red LOS vs ONU power off vs router PPPoE issue) from OLT/MikroTik/billing.'
     );
   } else if (
     config.smartIsp?.enabled ||
-    config.mikrotik?.enabled
+    config.mikrotik?.enabled ||
+    config.olt?.enabled
   ) {
     lines.push(
       '',
       'LIVE LINE & ONU STATUS CHECK TOOL:',
-      '- Whenever a caller reports a technical issue or asks whether their ONU or PPPoE connection is online or offline, call check_line_connection_status before answering.',
+      '- Whenever a caller reports a technical issue or asks whether their ONU or PPPoE connection is online or offline, call check_line_connection_status before answering and explain whether the diagnosis shows fiber LOS/cut, ONU power off, or router PPPoE issue.',
       ...(config.mikrotik?.enabled && config.mikrotik?.allowAiControl
         ? [
             '- MIKROTIK SELF-HEALING ENABLED: If a caller complains of slow speed, stuck session, or changed their Wi-Fi router (MAC lock issue), you may call mikrotik_line_action with kick_session or clear_mac_lock on their PPPoE username and ask them to wait 15 seconds to test.',

@@ -12,6 +12,7 @@ import {
 import type {
   ComplaintRecord,
   TechPortalJobData,
+  TicketMaterialUsage,
   TicketStatus,
 } from '../../shared/types.ts';
 import { formatBstDateTime } from '../../shared/dateTime.ts';
@@ -72,6 +73,10 @@ export function PublicTechJobPage({ uid, token }: PublicTechJobPageProps) {
   const [photoByTicket, setPhotoByTicket] = useState<Record<string, string>>(
     {}
   );
+  const [otpByTicket, setOtpByTicket] = useState<Record<string, string>>({});
+  const [materialsByTicket, setMaterialsByTicket] = useState<
+    Record<string, Record<string, string>>
+  >({});
 
   const loadJobs = useCallback(
     async (silent = false) => {
@@ -121,6 +126,26 @@ export function PublicTechJobPage({ uid, token }: PublicTechJobPageProps) {
     setError(null);
     setNotice(null);
     try {
+      const selectedMats = materialsByTicket[ticketId] || {};
+      const materialsUsed: TicketMaterialUsage[] = (data?.inventory || [])
+        .map((item) => {
+          const qty = Number(selectedMats[item.id] || 0);
+          return Number.isFinite(qty) && qty > 0
+            ? {
+                itemId: item.id,
+                name: item.name,
+                unit: item.unit,
+                quantity: qty,
+              }
+            : null;
+        })
+        .filter((x): x is TicketMaterialUsage => Boolean(x));
+
+      const otpCode = (otpByTicket[ticketId] || '').trim();
+      if (includeResolutionFields && data?.otpRequired && !/^\d{4}$/.test(otpCode)) {
+        throw new Error('Enter the 4-digit customer verification OTP before closing.');
+      }
+
       const res = await fetch(
         `/api/public/tech/${encodeURIComponent(uid)}/tickets/${encodeURIComponent(ticketId)}/update`,
         {
@@ -137,6 +162,8 @@ export function PublicTechJobPage({ uid, token }: PublicTechJobPageProps) {
                   ...(photoByTicket[ticketId]
                     ? { resolutionPhotoDataUrl: photoByTicket[ticketId] }
                     : {}),
+                  ...(otpCode ? { otpCode } : {}),
+                  ...(materialsUsed.length > 0 ? { materialsUsed } : {}),
                 }
               : {}),
           }),
@@ -147,7 +174,7 @@ export function PublicTechJobPage({ uid, token }: PublicTechJobPageProps) {
       setData(body as TechPortalJobData);
       if (status === 'resolved') {
         setExpandedResolveId(null);
-        setNotice('Job marked resolved and synced with NOC & Telegram.');
+        setNotice('Job marked resolved, stock updated & synced with NOC/Telegram.');
       } else if (status === 'in_progress') {
         setNotice('Job started (In Progress).');
       }
@@ -361,10 +388,29 @@ export function PublicTechJobPage({ uid, token }: PublicTechJobPageProps) {
 
                   {st === 'resolved' ? (
                     <div className="space-y-2 border-t border-slate-100 pt-3 text-xs">
+                      {ticket.otpVerified && (
+                        <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                          <CheckCircle2 className="h-3 w-3" />
+                          Customer OTP Verified
+                        </span>
+                      )}
                       {ticket.resolutionNote && (
                         <div className="rounded-lg bg-emerald-50 px-3 py-2 text-emerald-900">
                           <span className="font-semibold">Note: </span>
                           {ticket.resolutionNote}
+                        </div>
+                      )}
+                      {ticket.materialsUsed && ticket.materialsUsed.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 text-[11px]">
+                          <span className="font-semibold text-slate-600">Materials Used:</span>
+                          {ticket.materialsUsed.map((m) => (
+                            <span
+                              key={m.itemId}
+                              className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-slate-800"
+                            >
+                              {m.name}: {m.quantity} {m.unit}
+                            </span>
+                          ))}
                         </div>
                       )}
                       {safePhoto && (
@@ -440,6 +486,74 @@ export function PublicTechJobPage({ uid, token }: PublicTechJobPageProps) {
                               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
                             />
                           </div>
+
+                          <div>
+                            <label className="block text-xs font-medium text-slate-700">
+                              Customer 4-Digit Completion OTP{' '}
+                              {data.otpRequired ? (
+                                <span className="text-red-600">(Required)</span>
+                              ) : (
+                                <span className="text-slate-400">(Optional — ask subscriber / portal)</span>
+                              )}
+                            </label>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              maxLength={4}
+                              value={otpByTicket[ticket.id] || ''}
+                              onChange={(e) =>
+                                setOtpByTicket((prev) => ({
+                                  ...prev,
+                                  [ticket.id]: e.target.value.replace(/\D/g, '').slice(0, 4),
+                                }))
+                              }
+                              placeholder="e.g. 4821"
+                              className="mt-1 w-40 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm tracking-widest text-slate-900 focus:border-slate-900 focus:outline-none min-h-[44px]"
+                            />
+                          </div>
+
+                          {data.inventory && data.inventory.length > 0 && (
+                            <div className="space-y-1.5">
+                              <div className="text-xs font-medium text-slate-700">
+                                Materials Used (Auto-deducts from NOC Stock)
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                {data.inventory.map((item) => (
+                                  <div
+                                    key={item.id}
+                                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="font-medium text-slate-900 truncate">
+                                        {item.name}
+                                      </div>
+                                      <div className="font-mono text-[10px] text-slate-500">
+                                        Stock: {item.quantity} {item.unit}
+                                      </div>
+                                    </div>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={item.quantity}
+                                      step={1}
+                                      placeholder="0"
+                                      value={materialsByTicket[ticket.id]?.[item.id] || ''}
+                                      onChange={(e) =>
+                                        setMaterialsByTicket((prev) => ({
+                                          ...prev,
+                                          [ticket.id]: {
+                                            ...(prev[ticket.id] || {}),
+                                            [item.id]: e.target.value,
+                                          },
+                                        }))
+                                      }
+                                      className="w-20 rounded border border-slate-300 px-2 py-1 text-right font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
 
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer min-h-[44px]">

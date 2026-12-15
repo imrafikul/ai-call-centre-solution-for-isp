@@ -21,8 +21,10 @@ import type {
   CustomerMessageLog,
   InboundCallerProfile,
   InboxChannel,
+  InventoryItem,
   LogEntry,
   MikrotikConfig,
+  OltConfig,
   OutageNoticeConfig,
   OutboundCallContext,
   PaymentProvider,
@@ -59,12 +61,25 @@ import {
   sanitizeDndNumbers,
   sanitizeOutageNotice,
   sanitizeSmartIspConfig,
+  saveCallHistoryList,
   saveConfig,
   saveSmartIspCustomers,
   saveTickets,
   toPublicConfig,
   updateTicketInList,
 } from './config/store.ts';
+import {
+  diagnoseFiberConnection,
+  probeOltOnuStatus,
+  sanitizeOltConfig,
+} from './isp/oltClient.ts';
+import {
+  adjustInventoryStock,
+  deductMaterialsFromInventory,
+  deleteInventoryItem,
+  loadInventory,
+  upsertInventoryItem,
+} from './isp/inventoryStore.ts';
 import {
   clearSmartIspSession,
   liveVerifySmartIspCustomer,
@@ -214,10 +229,13 @@ export class VoiceAgentManager {
   private transcript: TranscriptEntry[] = [];
   private activeCallComplaints: ComplaintRecord[] = [];
   private tickets: ComplaintRecord[] = [];
+  private inventory: InventoryItem[] = [];
   private recentLogs: LogEntry[] = [];
   private callHistory: CallHistoryRecord[] = [];
   private campaign: CampaignState;
   private dashboardClients = new Set<WebSocket>();
+  private liveMonitors = new Set<WebSocket>();
+  private humanTakeoverClient: WebSocket | null = null;
 
   private campaignLoopRunning = false;
   private campaignDelayTimer: NodeJS.Timeout | null = null;
@@ -310,6 +328,7 @@ export class VoiceAgentManager {
     this.callHistory = loadCallHistory(this.tenantUid);
     this.campaign = loadCampaign(this.tenantUid);
     this.tickets = loadTickets(this.tenantUid);
+    this.inventory = loadInventory(this.tenantUid);
     this.smartIspCustomers = loadSmartIspCustomers(this.tenantUid);
     this.messages = loadCustomerMessages(this.tenantUid);
     this.payments = loadPayments(this.tenantUid);
@@ -1981,6 +2000,7 @@ export class VoiceAgentManager {
       payments: this.payments,
       paymentSmsInbox: this.paymentSmsInbox,
       broadcast: this.broadcastState,
+      inventory: this.inventory,
       availableVoices: AVAILABLE_VOICES,
     };
   }
@@ -2122,6 +2142,45 @@ export class VoiceAgentManager {
     return res;
   }
 
+  async testOltConfig(
+    override?: Partial<OltConfig>,
+    sampleQuery?: string
+  ): Promise<{
+    ok: boolean;
+    source: string;
+    onuStatus?: string;
+    rxPowerDbm?: number;
+    message: string;
+  }> {
+    const cfg = override
+      ? sanitizeOltConfig({ ...override, enabled: true }, this.config.olt)
+      : sanitizeOltConfig({ ...this.config.olt, enabled: true }, this.config.olt);
+    if (!cfg.apiUrl) {
+      return {
+        ok: false,
+        source: `olt_${cfg.vendor}`,
+        message: 'Enter an OLT SNMP/HTTP bridge API URL first.',
+      };
+    }
+    const probe = await probeOltOnuStatus(cfg, {
+      username: sampleQuery?.trim() || 'test_onu',
+    });
+    if (!probe.checked) {
+      return {
+        ok: false,
+        source: probe.source,
+        message: probe.error || 'Failed contacting OLT API endpoint.',
+      };
+    }
+    return {
+      ok: true,
+      source: probe.source,
+      onuStatus: probe.onuStatus,
+      rxPowerDbm: probe.rxPowerDbm,
+      message: `OLT API reachable (${probe.source}) — status: ${probe.onuStatus.toUpperCase()}${probe.rxPowerDbm !== undefined ? `, RX ${probe.rxPowerDbm} dBm` : ''}`,
+    };
+  }
+
   async getMikrotikProfiles(): Promise<string[]> {
     return listMikrotikProfiles(this.config.mikrotik);
   }
@@ -2173,6 +2232,15 @@ export class VoiceAgentManager {
     onlineStatus: 'online' | 'offline' | 'unknown';
     onuStatus: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
     onuPower?: string;
+    rxPowerDbm?: number;
+    txPowerDbm?: number;
+    ponPort?: string;
+    onuId?: string;
+    distanceMeters?: number;
+    lastDownCause?: string;
+    diagnosisCode?: string;
+    diagnosisBn?: string;
+    diagnosisEn?: string;
     uptime?: string;
     lastLogout?: string;
     ipAddress?: string;
@@ -2182,6 +2250,8 @@ export class VoiceAgentManager {
     zone?: string;
     mikrotikChecked?: boolean;
     mikrotikError?: string;
+    oltChecked?: boolean;
+    oltError?: string;
   }> {
     const query =
       String(queryRaw || '').trim() ||
@@ -2204,13 +2274,18 @@ export class VoiceAgentManager {
       (ispMatch?.username && ispMatch.username !== '-' ? ispMatch.username : '') ||
       (!/^01\d{9}$/.test(query.replace(/\D/g, '')) ? query : '');
 
-    let mkStatus: Awaited<ReturnType<typeof checkMikrotikPppoeStatus>> | null = null;
-    if (this.config.mikrotik?.enabled && resolvedUsername) {
-      mkStatus = await checkMikrotikPppoeStatus(
-        this.config.mikrotik,
-        resolvedUsername
-      );
-    }
+    const [mkStatus, oltStatus] = await Promise.all([
+      this.config.mikrotik?.enabled && resolvedUsername
+        ? checkMikrotikPppoeStatus(this.config.mikrotik, resolvedUsername)
+        : Promise.resolve(null),
+      this.config.olt?.enabled
+        ? probeOltOnuStatus(this.config.olt, {
+            username: resolvedUsername || query,
+            phoneNumber: ispMatch?.phoneNumber || query,
+            ipAddress: ispMatch?.ipAddress,
+          })
+        : Promise.resolve(null),
+    ]);
 
     const onlineStatus: 'online' | 'offline' | 'unknown' = mkStatus?.checked
       ? mkStatus.online
@@ -2218,11 +2293,23 @@ export class VoiceAgentManager {
         : 'offline'
       : ispMatch?.onlineStatus || 'unknown';
     const onuStatus: 'online' | 'offline' | 'los' | 'power_off' | 'unknown' =
-      ispMatch?.onuStatus || 'unknown';
-    const onuPower = ispMatch?.onuPower;
+      oltStatus?.checked && oltStatus.onuStatus !== 'unknown'
+        ? oltStatus.onuStatus
+        : ispMatch?.onuStatus || 'unknown';
+    const onuPower = oltStatus?.onuPower || ispMatch?.onuPower;
     const uptime = mkStatus?.uptime || ispMatch?.uptime;
     const lastLogout = mkStatus?.lastLoggedOut || ispMatch?.lastLogout;
     const ipAddress = mkStatus?.ipAddress || ispMatch?.ipAddress;
+
+    const diagnosis = diagnoseFiberConnection({
+      billingStatus: ispMatch?.status,
+      onlineStatus,
+      onuStatus,
+      rxPowerDbm: oltStatus?.rxPowerDbm,
+      onuPower,
+      rxWarnDbm: this.config.olt?.rxWarnDbm,
+      rxCriticalDbm: this.config.olt?.rxCriticalDbm,
+    });
 
     if (this.activeCall) {
       if (ispMatch?.name && !this.activeCall.matchedCustomerName) {
@@ -2242,9 +2329,10 @@ export class VoiceAgentManager {
     const sourceParts: string[] = [];
     if (ispMatch) sourceParts.push(ispLookup.source);
     if (mkStatus?.checked) sourceParts.push('mikrotik_rest');
+    if (oltStatus?.checked) sourceParts.push(oltStatus.source);
 
     return {
-      found: Boolean(ispMatch || mkStatus?.checked),
+      found: Boolean(ispMatch || mkStatus?.checked || oltStatus?.checked),
       source: sourceParts.join(' + ') || 'none',
       username: resolvedUsername || query,
       ...(ispMatch?.name ? { customerName: ispMatch.name } : {}),
@@ -2253,6 +2341,23 @@ export class VoiceAgentManager {
       onlineStatus,
       onuStatus,
       ...(onuPower ? { onuPower } : {}),
+      ...(oltStatus?.rxPowerDbm !== undefined
+        ? { rxPowerDbm: oltStatus.rxPowerDbm }
+        : {}),
+      ...(oltStatus?.txPowerDbm !== undefined
+        ? { txPowerDbm: oltStatus.txPowerDbm }
+        : {}),
+      ...(oltStatus?.ponPort ? { ponPort: oltStatus.ponPort } : {}),
+      ...(oltStatus?.onuId ? { onuId: oltStatus.onuId } : {}),
+      ...(oltStatus?.distanceMeters !== undefined
+        ? { distanceMeters: oltStatus.distanceMeters }
+        : {}),
+      ...(oltStatus?.lastDownCause
+        ? { lastDownCause: oltStatus.lastDownCause }
+        : {}),
+      diagnosisCode: diagnosis.diagnosisCode,
+      diagnosisBn: diagnosis.diagnosisBn,
+      diagnosisEn: diagnosis.diagnosisEn,
       ...(uptime ? { uptime } : {}),
       ...(lastLogout ? { lastLogout } : {}),
       ...(ipAddress ? { ipAddress } : {}),
@@ -2264,6 +2369,8 @@ export class VoiceAgentManager {
       ...(ispMatch?.zone ? { zone: ispMatch.zone } : {}),
       ...(mkStatus ? { mikrotikChecked: mkStatus.checked } : {}),
       ...(mkStatus?.error ? { mikrotikError: mkStatus.error } : {}),
+      ...(oltStatus ? { oltChecked: oltStatus.checked } : {}),
+      ...(oltStatus?.error ? { oltError: oltStatus.error } : {}),
     };
   }
 
@@ -2418,6 +2525,13 @@ export class VoiceAgentManager {
       resolutionNote?: string;
       resolutionPhotoDataUrl?: string;
       resolvedBy?: string;
+      otpVerified?: boolean;
+      materialsUsed?: Array<{
+        itemId: string;
+        name: string;
+        unit: string;
+        quantity: number;
+      }>;
     }
   ): ComplaintRecord[] {
     if (status !== 'open' && status !== 'in_progress' && status !== 'resolved') {
@@ -2433,6 +2547,12 @@ export class VoiceAgentManager {
         ? { resolutionPhotoDataUrl: extra.resolutionPhotoDataUrl }
         : {}),
       ...(extra?.resolvedBy !== undefined ? { resolvedBy: extra.resolvedBy } : {}),
+      ...(typeof extra?.otpVerified === 'boolean'
+        ? { otpVerified: extra.otpVerified }
+        : {}),
+      ...(Array.isArray(extra?.materialsUsed) && extra.materialsUsed.length > 0
+        ? { materialsUsed: extra.materialsUsed }
+        : {}),
     });
     this.broadcast({ type: 'tickets:update', payload: this.tickets });
     this.log('SYSTEM', 'info', `Ticket ${ticketId} marked as ${status}`);
@@ -2440,6 +2560,34 @@ export class VoiceAgentManager {
       this.scheduleTicketCsatPrompt(ticketId);
     }
     return this.tickets;
+  }
+
+  getInventory(): InventoryItem[] {
+    return this.inventory;
+  }
+
+  upsertInventoryItem(input: {
+    id?: string;
+    name: string;
+    unit: string;
+    quantity: number;
+    minAlert?: number;
+  }): InventoryItem[] {
+    this.inventory = upsertInventoryItem(this.tenantUid, input);
+    this.broadcast({ type: 'inventory:update', payload: this.inventory });
+    return this.inventory;
+  }
+
+  adjustInventoryItem(itemId: string, delta: number): InventoryItem[] {
+    this.inventory = adjustInventoryStock(this.tenantUid, itemId, delta);
+    this.broadcast({ type: 'inventory:update', payload: this.inventory });
+    return this.inventory;
+  }
+
+  deleteInventoryItem(itemId: string): InventoryItem[] {
+    this.inventory = deleteInventoryItem(this.tenantUid, itemId);
+    this.broadcast({ type: 'inventory:update', payload: this.inventory });
+    return this.inventory;
   }
 
   private scheduleTicketCsatPrompt(ticketId: string): void {
@@ -2540,6 +2688,77 @@ export class VoiceAgentManager {
       const tPhone = normalizePhoneKey(t.phoneNumber || t.callerNumber || '');
       return tPhone.length >= 8 && tPhone === cleanPhoneKey;
     });
+
+    const callRecord = !ticket
+      ? this.callHistory.find((c) => {
+          if (!c.csatPromptSentAt || c.csatRespondedAt) return false;
+          const sentMs = Date.parse(c.csatPromptSentAt);
+          if (!Number.isFinite(sentMs) || nowMs - sentMs > 24 * 3600_000) {
+            return false;
+          }
+          const cPhone = normalizePhoneKey(c.callerNumber || '');
+          return cPhone.length >= 8 && cPhone === cleanPhoneKey;
+        })
+      : undefined;
+
+    if (!ticket && !callRecord) return false;
+
+    if (!ticket && callRecord) {
+      const bnMap: Record<string, number> = {
+        '১': 1,
+        '২': 2,
+        '৩': 3,
+        '৪': 4,
+        '৫': 5,
+      };
+      const trimmed = msg.text.trim();
+      const digitMatch = trimmed.match(/^([1-5১-৫])(?:\s|$|\/|\.)/);
+      let score: number | undefined = digitMatch?.[1]
+        ? bnMap[digitMatch[1]] ?? Number(digitMatch[1])
+        : undefined;
+      if (score === undefined && /star|রেটিং|rating/i.test(trimmed)) {
+        const m = trimmed.match(/([1-5১-৫])/);
+        if (m?.[1]) score = bnMap[m[1]] ?? Number(m[1]);
+      }
+      if (score === undefined) return false;
+
+      const nowIso = new Date().toISOString();
+      this.callHistory = saveCallHistoryList(
+        this.tenantUid,
+        this.callHistory.map((c) =>
+          c.id === callRecord.id
+            ? {
+                ...c,
+                csatScore: score,
+                csatComment: trimmed.slice(0, 300),
+                csatRespondedAt: nowIso,
+              }
+            : c
+        )
+      );
+      this.broadcast({ type: 'snapshot', payload: this.getSnapshot() });
+      this.log(
+        'SYSTEM',
+        'info',
+        `Post-call CSAT rating ${score}/5 recorded for caller ${callRecord.callerNumber}`
+      );
+      const biz = this.config.trainerProfile.businessName?.trim() || 'ISP Support';
+      const replyText = `আপনার ${score}/5 কল রেটিং ও মতামতের জন্য আন্তরিক ধন্যবাদ! — ${biz}`;
+      try {
+        await this.whatsappSession.sendText(msg.replyJid, replyText);
+        this.recordWhatsAppInboxMessage({
+          threadId: msg.replyJid,
+          customerName: matchedCust?.name || msg.pushName || senderPhone,
+          phoneNumber: senderPhone,
+          username: matchedCust?.username,
+          sender: 'ai',
+          text: replyText,
+        });
+      } catch {
+        // ignore WA send error
+      }
+      return true;
+    }
     if (!ticket) return false;
 
     const bnMap: Record<string, number> = {
@@ -2934,6 +3153,7 @@ export class VoiceAgentManager {
         severity: plan.ticketSeverity || 'medium',
         summary: plan.ticketSummary,
         status: 'open',
+        completionOtp: String(crypto.randomInt(1000, 9999)),
         ...(zoneRule?.technicianName
           ? { assignedTechnician: zoneRule.technicianName }
           : {}),
@@ -3142,6 +3362,7 @@ export class VoiceAgentManager {
           severity: plan.ticketSeverity || 'medium',
           summary: plan.ticketSummary,
           status: 'open',
+          completionOtp: String(crypto.randomInt(1000, 9999)),
           ...(zoneRule?.technicianName
             ? { assignedTechnician: zoneRule.technicianName }
             : {}),
@@ -3800,6 +4021,7 @@ export class VoiceAgentManager {
           severity: isSingleLos ? 'high' : 'medium',
           summary: `[Proactive Care] ${c.name || ''} (${c.username || '-'}): ${signalDetail}`,
           status: 'open',
+          completionOtp: String(crypto.randomInt(1000, 9999)),
           ...(zoneRule?.technicianName
             ? { assignedTechnician: zoneRule.technicianName }
             : {}),
@@ -4497,6 +4719,7 @@ export class VoiceAgentManager {
       severity: cleanCategory === 'package_change' ? 'low' : 'medium',
       summary: `[Portal · ${customer.username || '-'}] ${cleanSummary}`,
       status: 'open',
+      completionOtp: String(crypto.randomInt(1000, 9999)),
       ...(zoneRule?.technicianName
         ? { assignedTechnician: zoneRule.technicianName }
         : {}),
@@ -4663,7 +4886,12 @@ export class VoiceAgentManager {
         this.config.trainerProfile?.businessName?.trim() || 'Fiber Internet ISP',
       zone: scope.zone,
       technicianName: scope.technicianName,
-      tickets: this.filterTicketsForTech(scope),
+      otpRequired: Boolean(this.config.techOtpRequired),
+      inventory: this.inventory,
+      tickets: this.filterTicketsForTech(scope).map((t) => {
+        const { completionOtp: _hiddenOtp, ...safeTicket } = t;
+        return safeTicket;
+      }),
     };
   }
 
@@ -4674,6 +4902,8 @@ export class VoiceAgentManager {
       status: TicketStatus;
       resolutionNote?: string;
       resolutionPhotoDataUrl?: string;
+      otpCode?: string;
+      materialsUsed?: Array<{ itemId: string; quantity: number }>;
     }
   ): TechPortalJobData {
     const scope = this.verifyTechToken(token);
@@ -4683,10 +4913,53 @@ export class VoiceAgentManager {
       throw new Error('Ticket not found in your assigned zone.');
     }
 
+    let otpVerified: boolean | undefined;
+    if (params.status === 'resolved') {
+      if (this.config.techOtpRequired && target.completionOtp) {
+        const entered = String(params.otpCode || '').trim();
+        if (!entered) {
+          throw new Error(
+            'Customer 4-digit OTP is required before closing this job. Ask the subscriber for the OTP in their Customer Portal.'
+          );
+        }
+        if (entered !== target.completionOtp) {
+          throw new Error(
+            'Incorrect Customer OTP. Please double-check the 4-digit code with the subscriber.'
+          );
+        }
+        otpVerified = true;
+      } else if (
+        params.otpCode &&
+        target.completionOtp &&
+        params.otpCode.trim() === target.completionOtp
+      ) {
+        otpVerified = true;
+      }
+    }
+
+    let recordedMaterials:
+      | Array<{ itemId: string; name: string; unit: string; quantity: number }>
+      | undefined;
+    if (
+      params.status === 'resolved' &&
+      Array.isArray(params.materialsUsed) &&
+      params.materialsUsed.length > 0
+    ) {
+      const deducted = deductMaterialsFromInventory(
+        this.tenantUid,
+        params.materialsUsed
+      );
+      this.inventory = deducted.inventory;
+      recordedMaterials = deducted.recorded;
+      this.broadcast({ type: 'inventory:update', payload: this.inventory });
+    }
+
     this.updateTicketStatus(ticketId, params.status, {
       resolutionNote: params.resolutionNote,
       resolutionPhotoDataUrl: params.resolutionPhotoDataUrl,
       resolvedBy: scope.technicianName,
+      otpVerified,
+      materialsUsed: recordedMaterials,
     });
 
     if (
@@ -4699,6 +4972,11 @@ export class VoiceAgentManager {
       const noteText = updated?.resolutionNote
         ? `\n📝 Note: ${updated.resolutionNote}`
         : '';
+      const matText =
+        recordedMaterials && recordedMaterials.length > 0
+          ? `\n🧰 Materials: ${recordedMaterials.map((m) => `${m.name} (${m.quantity} ${m.unit})`).join(', ')}`
+          : '';
+      const otpText = otpVerified ? '\n🔐 Customer OTP verified' : '';
       const photoText = updated?.resolutionPhotoDataUrl
         ? '\n📸 Proof photo attached'
         : '';
@@ -4707,7 +4985,7 @@ export class VoiceAgentManager {
         chatId: this.config.telegramChatId,
         complaint: {
           ...(updated || target),
-          summary: `[RESOLVED by ${scope.technicianName}] ${(updated || target).summary}${noteText}${photoText}`,
+          summary: `[RESOLVED by ${scope.technicianName}] ${(updated || target).summary}${noteText}${matText}${otpText}${photoText}`,
         },
         channelMode: 'tech_mobile_portal',
         sipExtension: this.config.sipUsername,
@@ -5236,6 +5514,7 @@ export class VoiceAgentManager {
       severity: 'high',
       summary: summaryParts.join(' | '),
       status: 'open',
+      completionOtp: String(crypto.randomInt(1000, 9999)),
       ...(zoneRule?.technicianName
         ? { assignedTechnician: zoneRule.technicianName }
         : {}),
@@ -6533,11 +6812,10 @@ export class VoiceAgentManager {
         } else if (msg.type === 'test:dtmf' && typeof msg.digit === 'string') {
           if (
             this.activeCall &&
-            this.geminiBridge instanceof LocalVoiceBridge &&
             (this.activeCall.mode !== 'browser-test' ||
               this.browserTestClient === ws)
           ) {
-            await this.geminiBridge.handleDtmfDigit(msg.digit);
+            await this.handleActiveCallDtmf(msg.digit);
           }
         } else if (msg.type === 'test:stop') {
           if (this.activeCall?.mode === 'browser-test') {
@@ -6547,6 +6825,43 @@ export class VoiceAgentManager {
           this.transferActiveCall(
             msg.targetExtension || this.config.transferExtension || '101'
           );
+        } else if (msg.type === 'monitor:listen_start') {
+          this.liveMonitors.add(ws);
+          if (this.activeCall) {
+            this.activeCall.humanMonitorCount = this.liveMonitors.size;
+            this.broadcastCallUpdate();
+          }
+        } else if (msg.type === 'monitor:listen_stop') {
+          this.liveMonitors.delete(ws);
+          if (this.humanTakeoverClient === ws) {
+            this.releaseBrowserHumanTakeover();
+          } else if (this.activeCall) {
+            this.activeCall.humanMonitorCount = this.liveMonitors.size;
+            this.broadcastCallUpdate();
+          }
+        } else if (msg.type === 'monitor:takeover_start') {
+          if (!this.activeCall) return;
+          this.liveMonitors.add(ws);
+          this.humanTakeoverClient = ws;
+          this.activeCall.humanTakeover = true;
+          this.activeCall.humanMonitorCount = this.liveMonitors.size;
+          this.activeCall.aiSpeaking = false;
+          this.rtpSession?.flushOutboundQueue();
+          if (this.geminiBridge instanceof LocalVoiceBridge) {
+            this.geminiBridge.interruptSpeaking();
+          }
+          this.appendTranscript(
+            'system',
+            'Human operator took over the live call from browser (AI muted).'
+          );
+          this.broadcastCallUpdate();
+          this.log('SYSTEM', 'info', 'Browser human takeover active — AI muted.');
+        } else if (msg.type === 'monitor:takeover_stop') {
+          if (this.humanTakeoverClient === ws) {
+            this.releaseBrowserHumanTakeover();
+          }
+        } else if (msg.type === 'monitor:audio' && msg.audio) {
+          this.handleHumanTakeoverAudio(ws, msg.audio);
         }
       } catch (err) {
         this.log(
@@ -6559,6 +6874,13 @@ export class VoiceAgentManager {
 
     ws.on('close', () => {
       this.dashboardClients.delete(ws);
+      const wasMonitor = this.liveMonitors.delete(ws);
+      if (this.humanTakeoverClient === ws) {
+        this.releaseBrowserHumanTakeover();
+      } else if (wasMonitor && this.activeCall) {
+        this.activeCall.humanMonitorCount = this.liveMonitors.size;
+        this.broadcastCallUpdate();
+      }
       if (
         this.browserTestClient === ws &&
         this.activeCall?.mode === 'browser-test'
@@ -6566,6 +6888,148 @@ export class VoiceAgentManager {
         this.endCurrentCall('completed', 'Browser test client disconnected');
       }
     });
+  }
+
+  private releaseBrowserHumanTakeover(): void {
+    this.humanTakeoverClient = null;
+    if (this.activeCall) {
+      this.activeCall.humanTakeover = false;
+      this.activeCall.humanMonitorCount = this.liveMonitors.size;
+      this.appendTranscript(
+        'system',
+        'Human operator handed the live call back to AI.'
+      );
+      this.broadcastCallUpdate();
+      this.log('SYSTEM', 'info', 'Human takeover released — AI resumed.');
+    }
+  }
+
+  private handleHumanTakeoverAudio(ws: WebSocket, base64Pcm16k: string): void {
+    if (
+      !this.activeCall ||
+      !this.activeCall.humanTakeover ||
+      this.humanTakeoverClient !== ws
+    ) {
+      return;
+    }
+    const pcm16k = base64ToPcm16(base64Pcm16k);
+    if (pcm16k.length === 0) return;
+
+    this.lastCallerActivityAt = Date.now();
+    this.callRecorder?.appendAiPcm24k(this.upsample16kTo24k(pcm16k));
+
+    if (this.activeCall.mode === 'sip' && this.rtpSession) {
+      this.rtpSession.enqueuePcm8k(this.downsample16kTo8k(pcm16k), 320);
+    }
+  }
+
+  private broadcastMonitorAudio16k(
+    pcm16k: Int16Array,
+    source: 'caller' | 'agent'
+  ): void {
+    if (this.liveMonitors.size === 0 || pcm16k.length === 0) return;
+    const payload = JSON.stringify({
+      type: 'call:audio',
+      payload: {
+        audio16k: pcm16ToBase64(pcm16k),
+        source,
+      },
+    });
+    for (const client of this.liveMonitors) {
+      if (client.readyState === 1) {
+        client.send(payload);
+      } else {
+        this.liveMonitors.delete(client);
+      }
+    }
+  }
+
+  private downsample24kTo16k(pcm24k: Int16Array): Int16Array {
+    const outLen = Math.floor((pcm24k.length * 2) / 3);
+    if (outLen <= 0) return new Int16Array(0);
+    const out = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const srcIdx = Math.min(pcm24k.length - 1, Math.floor((i * 3) / 2));
+      out[i] = pcm24k[srcIdx];
+    }
+    return out;
+  }
+
+  private downsample16kTo8k(pcm16k: Int16Array): Int16Array {
+    const outLen = Math.floor(pcm16k.length / 2);
+    if (outLen <= 0) return new Int16Array(0);
+    const out = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      out[i] = Math.round((pcm16k[i * 2] + pcm16k[i * 2 + 1]) / 2);
+    }
+    return out;
+  }
+
+  private upsample16kTo24k(pcm16k: Int16Array): Int16Array {
+    const outLen = Math.floor((pcm16k.length * 3) / 2);
+    if (outLen <= 0) return new Int16Array(0);
+    const out = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const pos = (i * 2) / 3;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const s0 = pcm16k[Math.min(pcm16k.length - 1, idx)];
+      const s1 = pcm16k[Math.min(pcm16k.length - 1, idx + 1)];
+      out[i] = Math.round(s0 + (s1 - s0) * frac);
+    }
+    return out;
+  }
+
+  private async handleActiveCallDtmf(digit: string): Promise<void> {
+    if (!this.activeCall) return;
+    const cleanDigit = String(digit || '').trim().slice(0, 1);
+    if (!cleanDigit) return;
+
+    this.activeCall.lastDtmfDigit = cleanDigit;
+    this.broadcastCallUpdate();
+
+    if (this.geminiBridge instanceof LocalVoiceBridge) {
+      await this.geminiBridge.handleDtmfDigit(cleanDigit);
+      return;
+    }
+
+    const ivr = this.config.ivrMenu;
+    if (ivr?.enabled === false) return;
+    const matchedOpt = (ivr?.options || []).find((o) => o.digit === cleanDigit);
+    const optLabel = matchedOpt?.label || `Option ${cleanDigit}`;
+    this.appendTranscript(
+      'system',
+      `[IVR DTMF] Caller pressed "${cleanDigit}" (${optLabel})`
+    );
+    this.log('SIP', 'info', `IVR DTMF pressed: ${cleanDigit} (${optLabel})`);
+
+    if (matchedOpt) {
+      const extMap: Record<string, string | undefined> = {
+        transfer_sales: this.config.departmentExtensions?.sales,
+        transfer_tech: this.config.departmentExtensions?.technical,
+        transfer_billing: this.config.departmentExtensions?.billing,
+        transfer_operator: this.config.transferExtension,
+      };
+      const transferTarget = extMap[matchedOpt.action];
+      if (transferTarget !== undefined) {
+        this.transferActiveCall(
+          transferTarget || this.config.transferExtension || '101'
+        );
+        return;
+      }
+
+      if (this.geminiBridge instanceof GeminiLiveBridge) {
+        this.geminiBridge.sendOperatorWhisper(
+          `Caller pressed telephone IVR keypad button "${cleanDigit}" (${matchedOpt.label}, action=${matchedOpt.action}). Immediately handle this request now in warm Bengali (e.g., check bill/line status, troubleshoot internet, list packages, or send bKash info).`
+        );
+      }
+    } else if (cleanDigit === '0') {
+      this.transferActiveCall(this.config.transferExtension || '101');
+    } else if (this.geminiBridge instanceof GeminiLiveBridge) {
+      this.geminiBridge.sendOperatorWhisper(
+        `Caller pressed keypad button "${cleanDigit}". Acknowledge politely in Bengali and ask how you can help.`
+      );
+    }
   }
 
   hangupActiveCall(): void {
@@ -6929,11 +7393,8 @@ export class VoiceAgentManager {
         this.handleIncomingSipAudio(pcm16k, rmsEnergy);
       },
       onDtmfDigit: (digit) => {
-        if (
-          this.activeCall?.callId === callId &&
-          this.geminiBridge instanceof LocalVoiceBridge
-        ) {
-          void this.geminiBridge.handleDtmfDigit(digit);
+        if (this.activeCall?.callId === callId) {
+          void this.handleActiveCallDtmf(digit);
         }
       },
       onSymmetricNatLatched: (newEndpoint) => {
@@ -7268,6 +7729,14 @@ export class VoiceAgentManager {
     if (!this.geminiBridge) return;
 
     this.callRecorder?.appendCallerPcm16k(pcm16k);
+    this.broadcastMonitorAudio16k(pcm16k, 'caller');
+    if (this.activeCall.humanTakeover) {
+      if (rmsEnergy > 450) {
+        this.markCallerSpeaking();
+        this.lastCallerActivityAt = Date.now();
+      }
+      return;
+    }
 
     const now = Date.now();
     const bargeInThreshold =
@@ -7450,10 +7919,14 @@ export class VoiceAgentManager {
     return {
       onAudioOutput24kBase64: (base64Pcm24k) => {
         if (!this.activeCall || this.activeCall.callId !== callId) return;
+        if (this.activeCall.humanTakeover) return;
         this.markAiSpeaking();
 
         const pcm24k = base64ToPcm16(base64Pcm24k);
         this.callRecorder?.appendAiPcm24k(pcm24k);
+        if (this.liveMonitors.size > 0) {
+          this.broadcastMonitorAudio16k(this.downsample24kTo16k(pcm24k), 'agent');
+        }
 
         if (mode === 'sip' && this.rtpSession) {
           this.rtpSession.enqueueGeminiAudio24k(pcm24k);
@@ -7570,6 +8043,7 @@ export class VoiceAgentManager {
           severity: reported.severity,
           summary: reported.summary,
           status: 'open',
+          completionOtp: String(crypto.randomInt(1000, 9999)),
           ...(zoneRule?.technicianName
             ? { assignedTechnician: zoneRule.technicianName }
             : {}),
@@ -8163,11 +8637,8 @@ export class VoiceAgentManager {
         this.handleIncomingSipAudio(pcm16k, rmsEnergy);
       },
       onDtmfDigit: (digit) => {
-        if (
-          this.activeCall?.callId === callId &&
-          this.geminiBridge instanceof LocalVoiceBridge
-        ) {
-          void this.geminiBridge.handleDtmfDigit(digit);
+        if (this.activeCall?.callId === callId) {
+          void this.handleActiveCallDtmf(digit);
         }
       },
       onSymmetricNatLatched: (newEndpoint) => {
@@ -8503,6 +8974,8 @@ export class VoiceAgentManager {
     }
 
     this.browserTestClient = null;
+    this.humanTakeoverClient = null;
+    this.liveMonitors.clear();
     this.appendTranscript('system', reason);
     this.broadcastCallUpdate();
 
@@ -8643,6 +9116,47 @@ export class VoiceAgentManager {
       }
     }
 
+    // Post-Call CSAT Rating Prompt (if enabled and no ticket CSAT will be sent for this call)
+    const canPostCallCsat =
+      this.config.messaging?.csatOnCallEndEnabled !== false &&
+      finished.mode === 'sip' &&
+      !skipAutoMsg &&
+      durationSec >= 12 &&
+      complaintsSnapshot.length === 0 &&
+      (this.whatsappSession.isConnected() ||
+        Boolean(this.config.messaging?.whatsappWebhookUrl?.trim()));
+    if (canPostCallCsat && rawTargetPhone) {
+      const callRecordId = historyRecord.id;
+      const custName = finished.matchedCustomerName;
+      const custUsername = finished.matchedCustomerUsername;
+      const csatTimer = setTimeout(() => {
+        const biz = this.config.trainerProfile.businessName?.trim() || 'ISP Support';
+        const promptText = `আসসালামু আলাইকুম${custName ? ` ${custName}` : ''}, আমাদের কাস্টমার কেয়ার কলে কথা বলার জন্য ধন্যবাদ!\nআজকের কল সার্ভিস কেমন ছিল? ১ থেকে ৫ লিখে রেটিং দিন (৫ = চমৎকার, ১ = অসন্তুষ্ট)। — ${biz}`;
+        void this.sendCustomerMessage({
+          channel: 'whatsapp',
+          phoneNumber: rawTargetPhone,
+          customerName: custName,
+          username: custUsername,
+          text: promptText,
+          callId: finished.callId,
+        })
+          .then((sentLog) => {
+            if (sentLog.status === 'sent') {
+              const nowIso = new Date().toISOString();
+              this.callHistory = saveCallHistoryList(
+                this.tenantUid,
+                this.callHistory.map((c) =>
+                  c.id === callRecordId ? { ...c, csatPromptSentAt: nowIso } : c
+                )
+              );
+              this.broadcast({ type: 'snapshot', payload: this.getSnapshot() });
+            }
+          })
+          .catch(() => {});
+      }, 30_000);
+      csatTimer.unref?.();
+    }
+
     const { webhookUrl } = this.resolveTenantCredentials();
     if (webhookUrl) {
       fetch(webhookUrl, {
@@ -8690,6 +9204,7 @@ export class VoiceAgentManager {
         severity: detected.severity,
         summary: detected.summary,
         status: 'open',
+        completionOtp: String(crypto.randomInt(1000, 9999)),
         ...(zoneRule?.technicianName
           ? { assignedTechnician: zoneRule.technicianName }
           : {}),
