@@ -84,6 +84,7 @@ import { PublicBookingPage } from './client/components/PublicBookingPage.tsx';
 import { PublicWebChatPage } from './client/components/PublicWebChatPage.tsx';
 import { PublicCustomerPortalPage } from './client/components/PublicCustomerPortalPage.tsx';
 import { PublicTechJobPage } from './client/components/PublicTechJobPage.tsx';
+import { PublicCollectorPortalPage } from './client/components/PublicCollectorPortalPage.tsx';
 import { ConfigAssistantChat } from './client/components/ConfigAssistantChat.tsx';
 import { IspBillingSuiteView } from './client/components/IspBillingSuiteView.tsx';
 
@@ -144,8 +145,23 @@ export default function App() {
       : null);
   const publicTechToken = searchParams.get('token') || '';
 
+  const pathCollectMatch = window.location.pathname.match(
+    /^\/collect\/([a-zA-Z0-9_\-]{1,128})\/?$/
+  );
+  const queryCollectUid = searchParams.get('collect');
+  const publicCollectUid =
+    pathCollectMatch?.[1] ||
+    (queryCollectUid && /^[a-zA-Z0-9_\-]{1,128}$/.test(queryCollectUid.trim())
+      ? queryCollectUid.trim()
+      : null);
+  const publicCollectToken = searchParams.get('token') || '';
+
   const isPublicPage = Boolean(
-    publicBookingUid || publicChatUid || publicPortalUid || publicTechUid
+    publicBookingUid ||
+      publicChatUid ||
+      publicPortalUid ||
+      publicTechUid ||
+      publicCollectUid
   );
 
   const [authReady, setAuthReady] = useState(false);
@@ -1168,6 +1184,15 @@ export default function App() {
 
   if (publicTechUid) {
     return <PublicTechJobPage uid={publicTechUid} token={publicTechToken} />;
+  }
+
+  if (publicCollectUid) {
+    return (
+      <PublicCollectorPortalPage
+        uid={publicCollectUid}
+        token={publicCollectToken}
+      />
+    );
   }
 
   if (!authReady) {
@@ -2320,6 +2345,7 @@ export default function App() {
 
           {activeTab === 'billing' && (
             <IspBillingSuiteView
+              tenantUid={account.managedByUid || account.uid}
               isReseller={isReseller}
               resellerZone={account.assignedZone}
               mikrotikEnabled={Boolean(config?.mikrotik?.enabled)}

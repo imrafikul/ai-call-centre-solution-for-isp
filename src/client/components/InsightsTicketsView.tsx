@@ -673,6 +673,49 @@ export function InsightsTicketsView({
     }
   };
 
+  const handleProvisionLeadTicket = async (ticketId: string) => {
+    setBusyTicketId(ticketId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authFetch(
+        `/api/billing/leads/${encodeURIComponent(ticketId)}/convert`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sendWelcome: true }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed provisioning subscriber from lead.');
+      }
+      if (data.ticket) {
+        onTicketsUpdated(
+          tickets.map((t) =>
+            t.id === ticketId ? (data.ticket as ComplaintRecord) : t
+          )
+        );
+      }
+      const sub = data.subscriber as
+        | { username?: string; packageName?: string; expiryDate?: string }
+        | undefined;
+      setNotice(
+        `Provisioned PPPoE subscriber "${sub?.username || 'new user'}" (${sub?.packageName || 'Standard'}, Expiry ${sub?.expiryDate || ''})${
+          data.mikrotikMessage ? ` · MikroTik: ${data.mikrotikMessage}` : ''
+        }.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed provisioning subscriber from lead.'
+      );
+    } finally {
+      setBusyTicketId(null);
+    }
+  };
+
   const handleAddDnd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!dndInput.trim()) return;
@@ -2373,6 +2416,27 @@ export function InsightsTicketsView({
                       <option value="in_progress">In Progress</option>
                       <option value="resolved">Resolved</option>
                     </select>
+
+                    {status !== 'resolved' &&
+                      !isReseller &&
+                      (ticket.category === 'sales_lead' ||
+                        ticket.category === 'new_connection' ||
+                        /new.?conn|sales.?lead/i.test(ticket.category)) && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleProvisionLeadTicket(ticket.id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                          title="Create billing subscriber, push PPPoE secret to MikroTik, send welcome message & resolve lead"
+                        >
+                          {busy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Plus className="h-3.5 w-3.5" />
+                          )}
+                          Provision Subscriber
+                        </button>
+                      )}
 
                     {status === 'resolved' && (
                       <button

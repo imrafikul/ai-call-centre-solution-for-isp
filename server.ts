@@ -326,6 +326,7 @@ async function bootstrap(): Promise<void> {
       },
     })
   );
+  app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
   app.use('/api', (_req, res, next) => {
     res.setHeader(
@@ -2197,7 +2198,10 @@ async function bootstrap(): Promise<void> {
 
   app.post('/api/messaging/run-funnel', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const result = await getTenantManager(req).runSmartReminderFunnel(true);
+      const result = await getTenantManager(req).runSmartReminderFunnel(
+        true,
+        resolveRequestOrigin(req)
+      );
       res.json(result);
     } catch (err) {
       res.status(400).json({
@@ -2328,7 +2332,9 @@ async function bootstrap(): Promise<void> {
 
   app.get('/api/mikrotik/profiles', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const profiles = await getTenantManager(req).getMikrotikProfiles();
+      const routerId =
+        typeof req.query?.routerId === 'string' ? req.query.routerId.trim() : undefined;
+      const profiles = await getTenantManager(req).getMikrotikProfiles(routerId);
       res.json({ profiles });
     } catch (err) {
       res.status(400).json({
@@ -2352,6 +2358,8 @@ async function bootstrap(): Promise<void> {
         return;
       }
       const result = await getTenantManager(req).executeMikrotikControl({
+        routerId:
+          typeof req.body?.routerId === 'string' ? req.body.routerId.trim() : undefined,
         action: rawAction,
         username: String(req.body?.username || '').trim(),
         profile:
@@ -2364,6 +2372,323 @@ async function bootstrap(): Promise<void> {
       res.status(400).json({
         error:
           err instanceof Error ? err.message : 'MikroTik control command failed.',
+      });
+    }
+  });
+
+  app.get('/api/mikrotik/routers', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const routers = getTenantManager(req).listMikrotikRouters();
+      res.json({ routers });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed loading POP routers.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/routers', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const b = req.body ?? {};
+      const routers = getTenantManager(req).upsertMikrotikRouter({
+        id: typeof b.id === 'string' ? b.id : undefined,
+        name: String(b.name || '').trim(),
+        zone: typeof b.zone === 'string' ? b.zone : 'General',
+        enabled: typeof b.enabled === 'boolean' ? b.enabled : true,
+        host: String(b.host || '').trim(),
+        username: String(b.username || '').trim(),
+        password: typeof b.password === 'string' ? b.password : undefined,
+        verifyTls: Boolean(b.verifyTls),
+        notes: typeof b.notes === 'string' ? b.notes : undefined,
+      });
+      res.json({ routers });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed saving POP router.',
+      });
+    }
+  });
+
+  app.delete('/api/mikrotik/routers/:id', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const routers = getTenantManager(req).deleteMikrotikRouter(id);
+      res.json({ routers });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed deleting POP router.',
+      });
+    }
+  });
+
+  app.get('/api/mikrotik/secrets', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const routerId =
+        typeof req.query?.routerId === 'string' ? req.query.routerId.trim() : undefined;
+      const result = await getTenantManager(req).listMikrotikPppoeSecrets(routerId);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed loading MikroTik PPPoE secrets.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/secrets', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const b = req.body ?? {};
+      const result = await getTenantManager(req).saveMikrotikPppoeSecretDirect({
+        routerId: typeof b.routerId === 'string' ? b.routerId.trim() : undefined,
+        username: String(b.username || '').trim(),
+        previousUsername:
+          typeof b.previousUsername === 'string' ? b.previousUsername.trim() : undefined,
+        password: typeof b.password === 'string' ? b.password : undefined,
+        profile: typeof b.profile === 'string' ? b.profile.trim() : undefined,
+        service: typeof b.service === 'string' ? b.service.trim() : undefined,
+        disabled: typeof b.disabled === 'boolean' ? b.disabled : undefined,
+        comment: typeof b.comment === 'string' ? b.comment : undefined,
+        callerId: typeof b.callerId === 'string' ? b.callerId : undefined,
+        remoteAddress: typeof b.remoteAddress === 'string' ? b.remoteAddress : undefined,
+        syncToBilling: b.syncToBilling !== false,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed saving MikroTik PPPoE secret.',
+      });
+    }
+  });
+
+  app.patch('/api/mikrotik/secrets/:username', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const targetUsername = decodeURIComponent(String(req.params.username || '').trim());
+      const b = req.body ?? {};
+      const result = await getTenantManager(req).saveMikrotikPppoeSecretDirect({
+        routerId: typeof b.routerId === 'string' ? b.routerId.trim() : undefined,
+        username: String(b.username || targetUsername).trim(),
+        previousUsername: targetUsername,
+        password: typeof b.password === 'string' ? b.password : undefined,
+        profile: typeof b.profile === 'string' ? b.profile.trim() : undefined,
+        service: typeof b.service === 'string' ? b.service.trim() : undefined,
+        disabled: typeof b.disabled === 'boolean' ? b.disabled : undefined,
+        comment: typeof b.comment === 'string' ? b.comment : undefined,
+        callerId: typeof b.callerId === 'string' ? b.callerId : undefined,
+        remoteAddress: typeof b.remoteAddress === 'string' ? b.remoteAddress : undefined,
+        syncToBilling: b.syncToBilling !== false,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed updating MikroTik PPPoE secret.',
+      });
+    }
+  });
+
+  app.delete('/api/mikrotik/secrets/:username', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const targetUsername = decodeURIComponent(String(req.params.username || '').trim());
+      const routerId =
+        typeof req.query?.routerId === 'string' ? req.query.routerId.trim() : undefined;
+      const result = await getTenantManager(req).deleteMikrotikPppoeSecretDirect(
+        targetUsername,
+        routerId
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed deleting MikroTik PPPoE secret.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/auto-import', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await getTenantManager(req).runMikrotikAutoImport({
+        routerId:
+          typeof req.body?.routerId === 'string' ? req.body.routerId.trim() : undefined,
+        defaultPackageId:
+          typeof req.body?.defaultPackageId === 'string'
+            ? req.body.defaultPackageId
+            : undefined,
+        updateExisting:
+          typeof req.body?.updateExisting === 'boolean'
+            ? req.body.updateExisting
+            : undefined,
+        importProfilesAsPackages:
+          typeof req.body?.importProfilesAsPackages === 'boolean'
+            ? req.body.importProfilesAsPackages
+            : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed auto-importing from MikroTik.',
+      });
+    }
+  });
+
+  app.get('/api/mikrotik/health', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const routerId =
+        typeof req.query?.routerId === 'string' ? req.query.routerId.trim() : undefined;
+      const health = await getTenantManager(req).getMikrotikRouterHealth(routerId);
+      res.json(health);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed loading MikroTik router health.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/profiles', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const b = req.body ?? {};
+      const result = await getTenantManager(req).saveMikrotikProfileDirect({
+        routerId: typeof b.routerId === 'string' ? b.routerId.trim() : undefined,
+        name: String(b.name || '').trim(),
+        previousName:
+          typeof b.previousName === 'string' ? b.previousName.trim() : undefined,
+        rateLimit: typeof b.rateLimit === 'string' ? b.rateLimit.trim() : undefined,
+        localAddress:
+          typeof b.localAddress === 'string' ? b.localAddress.trim() : undefined,
+        remoteAddress:
+          typeof b.remoteAddress === 'string' ? b.remoteAddress.trim() : undefined,
+        onlyOne:
+          b.onlyOne === 'yes' || b.onlyOne === 'no' || b.onlyOne === 'default'
+            ? b.onlyOne
+            : undefined,
+        comment: typeof b.comment === 'string' ? b.comment : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed saving MikroTik PPP profile.',
+      });
+    }
+  });
+
+  app.delete('/api/mikrotik/profiles/:name', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const targetName = decodeURIComponent(String(req.params.name || '').trim());
+      const routerId =
+        typeof req.query?.routerId === 'string' ? req.query.routerId.trim() : undefined;
+      const result = await getTenantManager(req).deleteMikrotikProfileDirect(
+        targetName,
+        routerId
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed deleting MikroTik PPP profile.',
+      });
+    }
+  });
+
+  app.get('/api/mikrotik/queues', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const routerId =
+        typeof req.query?.routerId === 'string' ? req.query.routerId.trim() : undefined;
+      const queues = await getTenantManager(req).listMikrotikSimpleQueues(routerId);
+      res.json({ queues });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed loading MikroTik Simple Queues.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/queues', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const b = req.body ?? {};
+      const result = await getTenantManager(req).saveMikrotikSimpleQueueDirect({
+        routerId: typeof b.routerId === 'string' ? b.routerId.trim() : undefined,
+        id: typeof b.id === 'string' ? b.id : undefined,
+        name: String(b.name || '').trim(),
+        previousName:
+          typeof b.previousName === 'string' ? b.previousName.trim() : undefined,
+        target: String(b.target || '').trim(),
+        maxLimit: String(b.maxLimit || '').trim(),
+        burstLimit: typeof b.burstLimit === 'string' ? b.burstLimit : undefined,
+        disabled: typeof b.disabled === 'boolean' ? b.disabled : undefined,
+        comment: typeof b.comment === 'string' ? b.comment : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed saving MikroTik Simple Queue.',
+      });
+    }
+  });
+
+  app.delete('/api/mikrotik/queues/:idOrName', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const idOrName = decodeURIComponent(String(req.params.idOrName || '').trim());
+      const routerId =
+        typeof req.query?.routerId === 'string' ? req.query.routerId.trim() : undefined;
+      const result = await getTenantManager(req).deleteMikrotikSimpleQueueDirect(
+        idOrName,
+        routerId
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed deleting MikroTik Simple Queue.',
+      });
+    }
+  });
+
+  app.post('/api/mikrotik/traffic', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const username = String(req.body?.username || '').trim();
+      const routerId =
+        typeof req.body?.routerId === 'string' ? req.body.routerId.trim() : undefined;
+      const resellerZone = getResellerZoneFilter(req);
+      if (resellerZone) {
+        const sub = getTenantManager(req)
+          .getBillingEngine()
+          .findSubscriberByHint(username);
+        if (!sub || (sub.zone || '').toLowerCase() !== resellerZone.toLowerCase()) {
+          res.status(403).json({
+            error: 'Forbidden: subscriber is outside your reseller zone.',
+          });
+          return;
+        }
+      }
+      const sample = await getTenantManager(req).monitorMikrotikPppoeTrafficLive(
+        username,
+        routerId
+      );
+      res.json(sample);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed monitoring live PPPoE bandwidth.',
+      });
+    }
+  });
+
+  app.get('/api/mikrotik/logs', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const limit = Number(req.query?.limit || 60);
+      const routerId =
+        typeof req.query?.routerId === 'string' ? req.query.routerId.trim() : undefined;
+      const logs = await getTenantManager(req).getMikrotikLogs(limit, routerId);
+      res.json({ logs });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed fetching MikroTik logs.',
       });
     }
   });
@@ -2530,6 +2855,107 @@ async function bootstrap(): Promise<void> {
       res.status(404).json({
         error:
           err instanceof Error ? err.message : 'Failed generating receipt PDF.',
+      });
+    }
+  });
+
+  const resolveRequestOrigin = (req: Request): string => {
+    if (externalOrigin) return externalOrigin;
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000')
+      .split(',')[0]
+      .trim();
+    const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+      .split(',')[0]
+      .trim();
+    return `${rawProto === 'https' ? 'https' : 'http'}://${rawHost}`;
+  };
+
+  // Payment Gateway API Integration (bKash Tokenized, SSLCommerz, UddoktaPay, aamarPay, Custom API)
+  app.get('/api/payment-gateway/config', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({
+      gateway: getTenantManager(req).getPublicPaymentGatewayConfig(),
+    });
+  });
+
+  app.post('/api/payment-gateway/config', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const gateway = getTenantManager(req).updatePaymentGatewayConfig(req.body ?? {});
+      res.json({ gateway });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed saving payment gateway settings.',
+      });
+    }
+  });
+
+  app.post('/api/payment-gateway/test', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const override =
+        req.body && Object.keys(req.body).length > 0 ? req.body : undefined;
+      const result = await getTenantManager(req).testPaymentGateway(override);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Payment gateway test failed.',
+      });
+    }
+  });
+
+  app.get('/api/payment-gateway/sessions', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    res.json({ sessions: getTenantManager(req).listGatewaySessions() });
+  });
+
+  app.post('/api/payment-gateway/checkout', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const mgr = getTenantManager(req);
+      const engine = mgr.getBillingEngine();
+      const invoiceId =
+        typeof req.body?.invoiceId === 'string' ? req.body.invoiceId.trim() : undefined;
+      const subscriberId =
+        typeof req.body?.subscriberId === 'string'
+          ? req.body.subscriberId.trim()
+          : undefined;
+      if (invoiceId) {
+        const inv = engine.getInvoiceById(invoiceId);
+        if (inv) assertSubscriberInResellerZone(req, inv.zone);
+      } else if (subscriberId) {
+        const sub = engine.getSubscriberById(subscriberId);
+        if (sub) assertSubscriberInResellerZone(req, sub.zone);
+      }
+      const result = await mgr.createPaymentGatewayCheckout({
+        origin: resolveRequestOrigin(req),
+        invoiceId,
+        subscriberId,
+        username: typeof req.body?.username === 'string' ? req.body.username : undefined,
+        customerName:
+          typeof req.body?.customerName === 'string' ? req.body.customerName : undefined,
+        customerPhone:
+          typeof req.body?.customerPhone === 'string' ? req.body.customerPhone : undefined,
+        amount:
+          req.body?.amount !== undefined && Number.isFinite(Number(req.body.amount))
+            ? Number(req.body.amount)
+            : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed initiating payment gateway checkout.',
+      });
+    }
+  });
+
+  app.post('/api/payment-gateway/verify/:sessionId', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const sessionId = String(req.params.sessionId || '').trim();
+      const result = await getTenantManager(req).verifyGatewaySessionManually(sessionId);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed verifying payment session.',
       });
     }
   });
@@ -2745,6 +3171,20 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  app.post('/api/billing/subscribers/:id/diagnose', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const result = await getTenantManager(req).diagnoseSubscriberFiber(
+        id,
+        getResellerZoneFilter(req)
+      );
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Fiber diagnosis failed.';
+      res.status(/forbidden/i.test(msg) ? 403 : 400).json({ error: msg });
+    }
+  });
+
   app.post('/api/billing/subscribers/:id/mikrotik-sync', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const engine = getTenantManager(req).getBillingEngine();
@@ -2767,7 +3207,9 @@ async function bootstrap(): Promise<void> {
   app.post('/api/billing/mikrotik/refresh-sessions', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const engine = getTenantManager(req).getBillingEngine();
-      const result = await engine.refreshMikrotikSessions();
+      const routerId =
+        typeof req.body?.routerId === 'string' ? req.body.routerId.trim() : undefined;
+      const result = await engine.refreshMikrotikSessions(routerId);
       res.json(result);
     } catch (err) {
       res.status(400).json({
@@ -2778,16 +3220,37 @@ async function bootstrap(): Promise<void> {
 
   app.post('/api/billing/subscribers/import-mikrotik', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
     try {
-      const engine = getTenantManager(req).getBillingEngine();
-      const result = await engine.importFromMikrotik(
-        typeof req.body?.defaultPackageId === 'string'
-          ? req.body.defaultPackageId
-          : undefined
-      );
+      const result = await getTenantManager(req).runMikrotikAutoImport({
+        routerId:
+          typeof req.body?.routerId === 'string' ? req.body.routerId.trim() : undefined,
+        defaultPackageId:
+          typeof req.body?.defaultPackageId === 'string'
+            ? req.body.defaultPackageId
+            : undefined,
+        updateExisting:
+          typeof req.body?.updateExisting === 'boolean'
+            ? req.body.updateExisting
+            : undefined,
+        importProfilesAsPackages:
+          typeof req.body?.importProfilesAsPackages === 'boolean'
+            ? req.body.importProfilesAsPackages
+            : undefined,
+      });
       res.json(result);
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed importing MikroTik secrets.',
+      });
+    }
+  });
+
+  app.get('/api/billing/collector-links', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const links = getTenantManager(req).getCollectorPortalLinks();
+      res.json({ links });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed generating collector links.',
       });
     }
   });
@@ -2800,6 +3263,128 @@ async function bootstrap(): Promise<void> {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed importing SmartISP customers.',
+      });
+    }
+  });
+
+  app.post('/api/billing/subscribers/import-csv', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const rz = getResellerZoneFilter(req);
+      const result = await engine.importSubscribersFromCsv({
+        csvText: String(req.body?.csvText || ''),
+        defaultPackageId:
+          typeof req.body?.defaultPackageId === 'string'
+            ? req.body.defaultPackageId.trim()
+            : undefined,
+        updateExisting: Boolean(req.body?.updateExisting),
+        importMissingPackages: req.body?.importMissingPackages !== false,
+        syncMikrotik: !rz && Boolean(req.body?.syncMikrotik),
+        zoneOverride: rz || (typeof req.body?.zoneOverride === 'string' ? req.body.zoneOverride.trim() : undefined),
+        routerId:
+          typeof req.body?.routerId === 'string' && req.body.routerId !== 'primary'
+            ? req.body.routerId.trim()
+            : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed importing CSV subscribers.',
+      });
+    }
+  });
+
+  app.post('/api/billing/subscribers/bulk-action', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const ids = Array.isArray(req.body?.ids)
+        ? req.body.ids.map((x: unknown) => String(x || ''))
+        : [];
+      const action = String(req.body?.action || '').trim();
+      if (
+        action !== 'suspend' &&
+        action !== 'activate' &&
+        action !== 'sync_mikrotik' &&
+        action !== 'change_package' &&
+        action !== 'assign_router'
+      ) {
+        res.status(400).json({ error: 'Invalid bulk action.' });
+        return;
+      }
+      const result = await engine.bulkActionSubscribers(
+        {
+          ids,
+          action,
+          packageId:
+            typeof req.body?.packageId === 'string' ? req.body.packageId.trim() : undefined,
+          routerId:
+            typeof req.body?.routerId === 'string' ? req.body.routerId.trim() : undefined,
+        },
+        getResellerZoneFilter(req)
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Bulk subscriber action failed.',
+      });
+    }
+  });
+
+  app.post('/api/billing/run-cycle-now', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await getTenantManager(req).runBillingCycleNow();
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed running billing cycle.',
+      });
+    }
+  });
+
+  app.post('/api/billing/leads/:ticketId/convert', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const ticketId = String(req.params.ticketId || '').trim();
+      if (!ticketId) {
+        res.status(400).json({ error: 'Ticket ID is required.' });
+        return;
+      }
+      const result = await getTenantManager(req).convertConnectionLeadToSubscriber(
+        ticketId,
+        {
+          username:
+            typeof req.body?.username === 'string' ? req.body.username : undefined,
+          pppoePassword:
+            typeof req.body?.pppoePassword === 'string'
+              ? req.body.pppoePassword
+              : undefined,
+          packageId:
+            typeof req.body?.packageId === 'string' ? req.body.packageId : undefined,
+          zone: typeof req.body?.zone === 'string' ? req.body.zone : undefined,
+          routerId:
+            typeof req.body?.routerId === 'string' ? req.body.routerId : undefined,
+          ipAddress:
+            typeof req.body?.ipAddress === 'string' ? req.body.ipAddress : undefined,
+          macAddress:
+            typeof req.body?.macAddress === 'string' ? req.body.macAddress : undefined,
+          onuSerial:
+            typeof req.body?.onuSerial === 'string' ? req.body.onuSerial : undefined,
+          oltPort:
+            typeof req.body?.oltPort === 'string' ? req.body.oltPort : undefined,
+          setupFee:
+            req.body?.setupFee !== undefined && Number.isFinite(Number(req.body.setupFee))
+              ? Number(req.body.setupFee)
+              : undefined,
+          actorName:
+            req.authUser?.displayName || req.authUser?.username || 'Provisioning Desk',
+          sendWelcome: req.body?.sendWelcome !== false,
+          origin: resolveRequestOrigin(req),
+        }
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed converting lead to subscriber.',
       });
     }
   });
@@ -2904,6 +3489,44 @@ async function bootstrap(): Promise<void> {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed voiding invoice.',
+      });
+    }
+  });
+
+  app.post('/api/billing/invoices/remind-bulk', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const origin = `${req.protocol}://${req.get('host')}`;
+      const result = await getTenantManager(req).sendBulkDueReminders({
+        month: typeof req.body?.month === 'string' ? req.body.month : undefined,
+        status:
+          req.body?.status === 'unpaid' || req.body?.status === 'partial'
+            ? req.body.status
+            : 'all_due',
+        zone: typeof req.body?.zone === 'string' ? req.body.zone : undefined,
+        channel: req.body?.channel === 'sms' ? 'sms' : 'whatsapp',
+        origin,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed sending due reminders.',
+      });
+    }
+  });
+
+  app.post('/api/billing/invoices/:id/remind', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const origin = `${req.protocol}://${req.get('host')}`;
+      const result = await getTenantManager(req).sendInvoicePaymentReminder({
+        invoiceId: String(req.params.id || '').trim(),
+        channel: req.body?.channel === 'sms' ? 'sms' : 'whatsapp',
+        origin,
+        resellerZone: getResellerZoneFilter(req),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed sending payment reminder.',
       });
     }
   });
@@ -3544,6 +4167,137 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  app.post('/api/public/portal/:uid/gateway-checkout', async (req, res) => {
+    try {
+      if (!checkPortalRate(req.ip || '')) {
+        res.status(429).json({ error: 'Too many requests. Wait a moment.' });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid portal identifier.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-portal-token'] || req.body?.portalToken || ''
+      ).trim();
+      const result = await tenantPool.getOrCreate(targetUid).createPortalGatewayCheckout({
+        token,
+        origin: resolveRequestOrigin(req),
+        invoiceId:
+          typeof req.body?.invoiceId === 'string' ? req.body.invoiceId.trim() : undefined,
+        amount:
+          req.body?.amount !== undefined && Number.isFinite(Number(req.body.amount))
+            ? Number(req.body.amount)
+            : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed starting online payment checkout.',
+      });
+    }
+  });
+
+  const collectFlatPayload = (req: Request): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (req.query && typeof req.query === 'object') {
+      for (const [k, v] of Object.entries(req.query)) {
+        if (typeof v === 'string') out[k] = v;
+        else if (Array.isArray(v) && typeof v[0] === 'string') out[k] = v[0];
+      }
+    }
+    if (req.body && typeof req.body === 'object') {
+      for (const [k, v] of Object.entries(req.body)) {
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          out[k] = String(v);
+        }
+      }
+    }
+    return out;
+  };
+
+  const handleGatewayBrowserCallback = async (req: Request, res: express.Response) => {
+    const targetUid = String(req.params.uid || '').trim();
+    if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+      res.status(400).send('Invalid payment callback identifier.');
+      return;
+    }
+    const payload = collectFlatPayload(req);
+    const sessionId = (
+      payload.sessionId ||
+      payload.tran_id ||
+      payload.mer_txnid ||
+      ''
+    ).trim();
+    const outcome = (payload.outcome || payload.status || '').trim();
+    try {
+      const result = await tenantPool.getOrCreate(targetUid).completeGatewayCallback({
+        sessionId,
+        outcome,
+        callbackPayload: payload,
+        viaIpn: false,
+      });
+      res.redirect(
+        `/portal/${encodeURIComponent(targetUid)}?pay_status=${encodeURIComponent(result.status)}&session=${encodeURIComponent(result.session.id)}&trx=${encodeURIComponent(result.trxId || '')}&pay_msg=${encodeURIComponent(result.message)}`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Payment verification failed.';
+      res.redirect(
+        `/portal/${encodeURIComponent(targetUid)}?pay_status=error&session=${encodeURIComponent(sessionId)}&pay_msg=${encodeURIComponent(msg)}`
+      );
+    }
+  };
+
+  app.get('/api/webhook/payment-gateway/:uid/callback', (req, res) => {
+    void handleGatewayBrowserCallback(req, res);
+  });
+  app.post('/api/webhook/payment-gateway/:uid/callback', (req, res) => {
+    void handleGatewayBrowserCallback(req, res);
+  });
+
+  app.post('/api/webhook/payment-gateway/:uid/ipn', async (req, res) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid account identifier.' });
+        return;
+      }
+      const payload = collectFlatPayload(req);
+      const sessionId = (
+        payload.sessionId ||
+        payload.tran_id ||
+        payload.mer_txnid ||
+        ''
+      ).trim();
+      const headerSecret = String(
+        req.headers['x-webhook-secret'] ||
+          req.headers['rt-uddoktapay-api-key'] ||
+          ''
+      ).trim();
+      const authHeader = String(req.headers.authorization || '').trim();
+      const bearer = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      const providedSecret =
+        headerSecret || bearer || payload.secret || payload.webhook_secret || '';
+
+      const result = await tenantPool.getOrCreate(targetUid).completeGatewayCallback({
+        sessionId,
+        outcome: payload.outcome || payload.status,
+        callbackPayload: payload,
+        viaIpn: true,
+        providedSecret,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gateway IPN failed.';
+      const code = msg.toLowerCase().includes('secret') ? 403 : 400;
+      res.status(code).json({ error: msg });
+    }
+  });
+
   app.post('/api/public/portal/:uid/ticket', async (req, res) => {
     try {
       if (!checkPortalRate(req.ip || '')) {
@@ -3570,6 +4324,56 @@ async function bootstrap(): Promise<void> {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed submitting ticket.',
       });
+    }
+  });
+
+  app.post('/api/public/portal/:uid/self-diagnose', async (req, res) => {
+    try {
+      if (!checkPortalRate(req.ip || '')) {
+        res.status(429).json({ error: 'Too many diagnostic requests. Wait a minute.' });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid portal identifier.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-portal-token'] || req.body?.portalToken || ''
+      ).trim();
+      const result = await tenantPool
+        .getOrCreate(targetUid)
+        .runCustomerPortalSelfDiagnostic(token);
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed testing line.';
+      const code = /session|tampered|expired|missing|token/i.test(msg) ? 401 : 400;
+      res.status(code).json({ error: msg });
+    }
+  });
+
+  app.post('/api/public/portal/:uid/self-reconnect', async (req, res) => {
+    try {
+      if (!checkPortalRate(req.ip || '')) {
+        res.status(429).json({ error: 'Too many reconnect attempts. Wait a minute.' });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid portal identifier.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-portal-token'] || req.body?.portalToken || ''
+      ).trim();
+      const result = await tenantPool
+        .getOrCreate(targetUid)
+        .selfHealPortalSession(token);
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Self-reconnect failed.';
+      const code = /session|tampered|expired|missing|token/i.test(msg) ? 401 : 400;
+      res.status(code).json({ error: msg });
     }
   });
 
@@ -3694,6 +4498,96 @@ async function bootstrap(): Promise<void> {
       const statusCode = /token|unauthorized|expired/i.test(message) ? 403 : 400;
       res.status(statusCode).json({
         error: message,
+      });
+    }
+  });
+
+  // Field Bill Collector Mobile Portal APIs (/?collect=:uid&token=...)
+  app.get('/api/public/collector/:uid/data', (req, res) => {
+    try {
+      if (!checkPortalRate(req.ip || '')) {
+        res.status(429).json({ error: 'Too many requests. Wait a moment.' });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid account identifier.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-collector-token'] || req.query?.token || ''
+      ).trim();
+      const data = tenantPool.getOrCreate(targetUid).getCollectorPortalData(token);
+      res.json(data);
+    } catch (err) {
+      res.status(403).json({
+        error: err instanceof Error ? err.message : 'Unauthorized collector portal link.',
+      });
+    }
+  });
+
+  app.post('/api/public/collector/:uid/collect', async (req, res) => {
+    try {
+      if (!checkPortalRate(req.ip || '')) {
+        res.status(429).json({ error: 'Too many requests. Wait a moment.' });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid account identifier.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-collector-token'] || req.body?.token || ''
+      ).trim();
+      const invoiceId = String(req.body?.invoiceId || '').trim();
+      if (!invoiceId) {
+        res.status(400).json({ error: 'Invoice ID is required.' });
+        return;
+      }
+      const methodRaw = String(req.body?.method || 'cash').trim();
+      const method =
+        methodRaw === 'bkash' || methodRaw === 'nagad' ? methodRaw : 'cash';
+      const result = await tenantPool
+        .getOrCreate(targetUid)
+        .collectInvoiceViaCollectorPortal(token, {
+          invoiceId,
+          amount:
+            req.body?.amount !== undefined ? Number(req.body.amount) : undefined,
+          method,
+          trxId: typeof req.body?.trxId === 'string' ? req.body.trxId : undefined,
+          notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+        });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed recording collection.';
+      const statusCode = /token|unauthorized|forbidden|expired/i.test(msg) ? 403 : 400;
+      res.status(statusCode).json({ error: msg });
+    }
+  });
+
+  app.get('/api/public/collector/:uid/invoices/:invoiceId/receipt.pdf', (req, res) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      const invoiceId = String(req.params.invoiceId || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid) || !invoiceId) {
+        res.status(400).json({ error: 'Invalid receipt request.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-collector-token'] || req.query?.token || ''
+      ).trim();
+      const { filename, buffer } = tenantPool
+        .getOrCreate(targetUid)
+        .getCollectorInvoicePdf(token, invoiceId);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(buffer.length));
+      res.send(buffer);
+    } catch (err) {
+      res.status(403).json({
+        error: err instanceof Error ? err.message : 'Unable to download receipt.',
       });
     }
   });

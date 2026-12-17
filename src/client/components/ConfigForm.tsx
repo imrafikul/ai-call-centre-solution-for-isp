@@ -268,6 +268,17 @@ export function ConfigForm({
   const [mikrotikAutoReconnect, setMikrotikAutoReconnect] = useState(
     Boolean(config.mikrotik?.autoReconnectOnPayment)
   );
+  const [mikrotikAutoImportEnabled, setMikrotikAutoImportEnabled] = useState(
+    Boolean(config.mikrotik?.autoImportEnabled)
+  );
+  const [mikrotikAutoImportInterval, setMikrotikAutoImportInterval] = useState(
+    String(config.mikrotik?.autoImportIntervalMinutes ?? 15)
+  );
+  const [mikrotikAutoSyncEdits, setMikrotikAutoSyncEdits] = useState(
+    config.mikrotik?.autoSyncEditsFromRouter !== false
+  );
+  const [mikrotikImportProfilesAsPackages, setMikrotikImportProfilesAsPackages] =
+    useState(config.mikrotik?.importProfilesAsPackages !== false);
   const [testingMikrotik, setTestingMikrotik] = useState(false);
   const [mikrotikNotice, setMikrotikNotice] = useState<{
     ok: boolean;
@@ -446,6 +457,16 @@ export function ConfigForm({
     setMikrotikVerifyTls(Boolean(config.mikrotik?.verifyTls));
     setMikrotikAllowAiControl(Boolean(config.mikrotik?.allowAiControl));
     setMikrotikAutoReconnect(Boolean(config.mikrotik?.autoReconnectOnPayment));
+    setMikrotikAutoImportEnabled(Boolean(config.mikrotik?.autoImportEnabled));
+    setMikrotikAutoImportInterval(
+      String(config.mikrotik?.autoImportIntervalMinutes ?? 15)
+    );
+    setMikrotikAutoSyncEdits(
+      config.mikrotik?.autoSyncEditsFromRouter !== false
+    );
+    setMikrotikImportProfilesAsPackages(
+      config.mikrotik?.importProfilesAsPackages !== false
+    );
 
     setOltEnabled(Boolean(config.olt?.enabled));
     setOltVendor(config.olt?.vendor || 'huawei');
@@ -604,6 +625,13 @@ export function ConfigForm({
           verifyTls: mikrotikVerifyTls,
           allowAiControl: mikrotikAllowAiControl,
           autoReconnectOnPayment: mikrotikAutoReconnect,
+          autoImportEnabled: mikrotikAutoImportEnabled,
+          autoImportIntervalMinutes: Math.max(
+            5,
+            Math.min(1440, Number(mikrotikAutoImportInterval) || 15)
+          ),
+          autoSyncEditsFromRouter: mikrotikAutoSyncEdits,
+          importProfilesAsPackages: mikrotikImportProfilesAsPackages,
         },
         olt: {
           enabled: oltEnabled,
@@ -909,6 +937,9 @@ export function ConfigForm({
         throw new Error(
           data.message || data.error || 'MikroTik connection failed.'
         );
+      }
+      if (typeof data.detectedHost === 'string' && data.detectedHost.trim()) {
+        setMikrotikHost(data.detectedHost.trim());
       }
       setMikrotikNotice({
         ok: true,
@@ -2374,7 +2405,7 @@ export function ConfigForm({
                 </h3>
               </div>
               <p className="mt-0.5 text-xs text-slate-500">
-                Billing software already provides ONU &amp; online status; add MikroTik RouterOS v7 REST API for direct real-time PPP active/uptime verification.
+                Supports both RouterOS v6/v7 Native API (<span className="font-mono">api://ip:port</span>, <span className="font-mono">8728</span>, or bare <span className="font-mono">ip:port</span>) and RouterOS v7 REST API (<span className="font-mono">https://</span> or <span className="font-mono">http://</span>).
               </p>
             </div>
             {authFetch && (
@@ -2401,26 +2432,26 @@ export function ConfigForm({
               onChange={(e) => setMikrotikEnabled(e.target.checked)}
               className="h-4 w-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
             />
-            Enable MikroTik RouterOS REST API check
+            Enable MikroTik RouterOS API integration
           </label>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-700">
-                RouterOS REST URL (https://router-ip or port)
+                RouterOS Host / API URL (e.g. 103.x.x.x:7324, api://ip:8728, or https://ip)
               </label>
               <input
-                type="url"
+                type="text"
                 value={mikrotikHost}
                 onChange={(e) => setMikrotikHost(e.target.value)}
-                placeholder="https://103.x.x.x"
+                placeholder="103.x.x.x:8728 or https://103.x.x.x"
                 className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
               />
             </div>
 
             <div>
               <label className="block text-xs font-medium text-slate-700">
-                API Read-Only Username
+                API Username (read+write for editing)
               </label>
               <input
                 type="text"
@@ -2476,6 +2507,60 @@ export function ConfigForm({
                 />
                 Auto-enable disabled PPPoE line when bKash/Nagad TrxID payment verifies
               </label>
+
+              <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={mikrotikAutoImportEnabled}
+                      onChange={(e) => setMikrotikAutoImportEnabled(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                    />
+                    Auto-Import PPPoE Secrets from MikroTik on Schedule
+                  </label>
+                  <select
+                    value={mikrotikAutoImportInterval}
+                    onChange={(e) => setMikrotikAutoImportInterval(e.target.value)}
+                    disabled={!mikrotikAutoImportEnabled}
+                    className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 disabled:opacity-50"
+                  >
+                    <option value="5">Every 5 min</option>
+                    <option value="15">Every 15 min</option>
+                    <option value="30">Every 30 min</option>
+                    <option value="60">Every 1 hour</option>
+                    <option value="360">Every 6 hours</option>
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={mikrotikAutoSyncEdits}
+                    onChange={(e) => setMikrotikAutoSyncEdits(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                  />
+                  Sync edits made on RouterOS (profile, IP, MAC, disabled) to Billing Subscribers
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={mikrotikImportProfilesAsPackages}
+                    onChange={(e) =>
+                      setMikrotikImportProfilesAsPackages(e.target.checked)
+                    }
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                  />
+                  Auto-create ISP Billing Packages from new RouterOS PPP profiles
+                </label>
+
+                {config.mikrotik?.lastAutoImportSummary && (
+                  <div className="text-[11px] text-slate-500 pt-0.5">
+                    Last auto-import: {config.mikrotik.lastAutoImportSummary}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 

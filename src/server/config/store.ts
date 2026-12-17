@@ -39,12 +39,19 @@ import {
 import {
   getDefaultMikrotikConfig,
   sanitizeMikrotikConfig,
+  sanitizeMikrotikRouters,
+  toPublicMikrotikRouters,
 } from '../isp/mikrotikClient.ts';
 import {
   getDefaultOltConfig,
   sanitizeOltConfig,
   toPublicOltConfig,
 } from '../isp/oltClient.ts';
+import {
+  getDefaultPaymentGatewayConfig,
+  sanitizePaymentGatewayConfig,
+  toPublicPaymentGatewayConfig,
+} from '../isp/paymentGateway.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const TENANTS_DIR = path.join(DATA_DIR, 'tenants');
@@ -788,7 +795,9 @@ function getDefaultConfig(): AgentConfig {
     smartIsp: getDefaultSmartIspConfig(),
     messaging: getDefaultMessagingConfig(),
     mikrotik: getDefaultMikrotikConfig(),
+    mikrotikRouters: [],
     olt: getDefaultOltConfig(),
+    paymentGateway: getDefaultPaymentGatewayConfig(),
     techOtpRequired: false,
     outageDetector: getDefaultOutageDetectorConfig(),
     zoneRoutes: [],
@@ -918,6 +927,10 @@ export function loadConfig(uid: string): AgentConfig {
       smartIsp: sanitizeSmartIspConfig(parsed.smartIsp, defaults.smartIsp),
       messaging: sanitizeMessagingConfig(parsed.messaging, defaults.messaging),
       mikrotik: sanitizeMikrotikConfig(parsed.mikrotik, defaults.mikrotik),
+      mikrotikRouters: sanitizeMikrotikRouters(
+        parsed.mikrotikRouters,
+        defaults.mikrotikRouters || []
+      ),
       olt: sanitizeOltConfig(parsed.olt, defaults.olt),
       techOtpRequired:
         typeof parsed.techOtpRequired === 'boolean'
@@ -1090,7 +1103,18 @@ export function saveConfig(
     smartIsp: sanitizeSmartIspConfig(incoming.smartIsp, current.smartIsp),
     messaging: sanitizeMessagingConfig(incoming.messaging, current.messaging),
     mikrotik: sanitizeMikrotikConfig(incoming.mikrotik, current.mikrotik),
+    mikrotikRouters:
+      incoming.mikrotikRouters !== undefined
+        ? sanitizeMikrotikRouters(
+            incoming.mikrotikRouters,
+            current.mikrotikRouters || []
+          )
+        : current.mikrotikRouters || [],
     olt: sanitizeOltConfig(incoming.olt, current.olt || getDefaultOltConfig()),
+    paymentGateway: sanitizePaymentGatewayConfig(
+      incoming.paymentGateway,
+      current.paymentGateway || getDefaultPaymentGatewayConfig()
+    ),
     techOtpRequired:
       typeof incoming.techOtpRequired === 'boolean'
         ? incoming.techOtpRequired
@@ -1155,7 +1179,9 @@ export function toPublicConfig(config: AgentConfig): PublicAgentConfig {
     smartIsp,
     messaging,
     mikrotik,
+    mikrotikRouters,
     olt,
+    paymentGateway,
     ...rest
   } = config;
   const { password: smartIspPassword, ...publicSmartIsp } =
@@ -1206,7 +1232,9 @@ export function toPublicConfig(config: AgentConfig): PublicAgentConfig {
       ...publicMikrotik,
       passwordSet: Boolean(mikrotikPassword && mikrotikPassword.length > 0),
     },
+    mikrotikRouters: toPublicMikrotikRouters(mikrotikRouters),
     olt: toPublicOltConfig(olt),
+    paymentGateway: toPublicPaymentGatewayConfig(paymentGateway),
   };
 }
 

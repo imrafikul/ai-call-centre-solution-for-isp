@@ -16,22 +16,36 @@ import type {
   CampaignMode,
   CampaignSchedule,
   CampaignState,
+  CollectorPortalData,
+  CollectorPortalLinkItem,
   ComplaintRecord,
   CustomerMessageChannel,
   CustomerMessageLog,
+  CustomerPortalSelfDiagnosticResult,
   InboundCallerProfile,
   InboxChannel,
   InventoryItem,
   LogEntry,
   MikrotikConfig,
+  MikrotikLogEntry,
+  MikrotikPppProfileSummary,
+  MikrotikPppSecretSummary,
+  MikrotikRouterHealth,
+  MikrotikRouterProfile,
+  MikrotikSimpleQueueSummary,
+  MikrotikTrafficSample,
   OltConfig,
   OutageNoticeConfig,
   OutboundCallContext,
+  PaymentGatewayCheckoutSession,
+  PaymentGatewayConfig,
   PaymentProvider,
   PaymentSmsInboxRecord,
   PaymentTransactionRecord,
   PublicAgentConfig,
   PublicBookingPageData,
+  PublicMikrotikRouterProfile,
+  PublicPaymentGatewayConfig,
   PublicPortalDashboardData,
   PublicWebChatInfo,
   RecordingStorageStats,
@@ -40,6 +54,7 @@ import type {
   SmartIspConfig,
   SmartIspCustomerRecord,
   SmartIspSyncSummary,
+  SubscriberFiberDiagnosticResult,
   TechPortalJobData,
   TicketStatus,
   TrainerCategory,
@@ -91,12 +106,39 @@ import {
   changeMikrotikPppoeProfile,
   checkMikrotikPppoeStatus,
   clearMikrotikMacLock,
+  deleteMikrotikProfile,
+  deleteMikrotikSecret,
+  deleteMikrotikSimpleQueue,
+  fetchMikrotikLogs,
+  fetchMikrotikProfileDetails,
+  fetchMikrotikRouterHealth,
+  fetchMikrotikSecretsWithStatus,
+  fetchMikrotikSimpleQueues,
   kickMikrotikPppoeSession,
   listMikrotikProfiles,
+  monitorMikrotikPppoeTraffic,
+  resolveEffectiveMikrotikConfig,
   sanitizeMikrotikConfig,
+  sanitizeMikrotikRouters,
   setMikrotikSecretDisabled,
   testMikrotikConnection,
+  toPublicMikrotikRouters,
+  upsertMikrotikProfile,
+  upsertMikrotikSecret,
+  upsertMikrotikSimpleQueue,
 } from './isp/mikrotikClient.ts';
+import {
+  getPaymentGatewayLabel,
+  initiateGatewayCheckout,
+  loadGatewaySessions,
+  mapGatewayToPaymentProvider,
+  sanitizePaymentGatewayConfig,
+  saveGatewaySessions,
+  testPaymentGatewayConnection,
+  toPublicPaymentGatewayConfig,
+  verifyGatewayTransactionWithProvider,
+  verifyWebhookSecretHeader,
+} from './isp/paymentGateway.ts';
 import {
   appendMessageToWhatsAppInbox,
   loadPaymentSmsInbox,
@@ -113,7 +155,11 @@ import {
   generatePaymentReceiptPdf,
 } from './isp/pdfReceipt.ts';
 import { IspBillingEngine } from './isp/billingEngine.ts';
-import { mergeSubscribersWithSmartIsp } from './isp/billingStore.ts';
+import {
+  computeDaysUntilExpiry,
+  getBstDateIso,
+  mergeSubscribersWithSmartIsp,
+} from './isp/billingStore.ts';
 import { generateHoldChimePcm8k } from './audio/localTts.ts';
 import {
   clearCustomerMessagesFile,
@@ -326,6 +372,9 @@ export class VoiceAgentManager {
     finishedAt: null,
   };
   private lastReminderFunnelAttemptMs = 0;
+  private lastMikrotikAutoImportMs = 0;
+  private mikrotikAutoImportInFlight = false;
+  private gatewaySessions: PaymentGatewayCheckoutSession[] = [];
   private billingEngine: IspBillingEngine;
 
   constructor(tenantUid: string) {
@@ -341,10 +390,12 @@ export class VoiceAgentManager {
     this.paymentSmsInbox = loadPaymentSmsInbox(this.tenantUid);
     this.whatsappInbox = loadWhatsAppInbox(this.tenantUid);
     this.assistantChat = loadAssistantChatHistory(this.tenantUid);
+    this.gatewaySessions = loadGatewaySessions(this.tenantUid);
     this.billingEngine = new IspBillingEngine(this.tenantUid, {
       getBusinessName: () =>
         this.config.trainerProfile?.businessName?.trim() || 'Fiber Internet ISP',
-      getMikrotikConfig: () => this.config.mikrotik,
+      getMikrotikConfig: (routerId?: string, zone?: string) =>
+        this.resolveMikrotikConfigFor(routerId, zone).config,
       getIspPackages: () => this.config.ispPackages || [],
       getSmartIspCustomers: () => this.smartIspCustomers,
       syncSmartIspRecords: (merged) => {
@@ -2203,19 +2254,88 @@ export class VoiceAgentManager {
     });
   }
 
+  resolveMikrotikConfigFor(
+    routerId?: string,
+    zone?: string
+  ): { config: MikrotikConfig; routerName: string; routerId?: string } {
+    return resolveEffectiveMikrotikConfig(
+      this.config.mikrotik,
+      this.config.mikrotikRouters,
+      { routerId, zone }
+    );
+  }
+
+  listMikrotikRouters(): PublicMikrotikRouterProfile[] {
+    return toPublicMikrotikRouters(this.config.mikrotikRouters);
+  }
+
+  upsertMikrotikRouter(
+    input: Partial<MikrotikRouterProfile> & {
+      name: string;
+      host: string;
+      username: string;
+      password?: string;
+    }
+  ): PublicMikrotikRouterProfile[] {
+    const existing = this.config.mikrotikRouters || [];
+    const incomingId =
+      typeof input.id === 'string' && input.id.trim()
+        ? input.id.trim()
+        : `mk_${crypto.randomBytes(4).toString('hex')}`;
+    const prev = existing.find((r) => r.id === incomingId);
+    const mergedRaw = prev
+      ? existing.map((r) =>
+          r.id === incomingId ? { ...r, ...input, id: incomingId } : r
+        )
+      : [...existing, { ...input, id: incomingId }];
+    const sanitized = sanitizeMikrotikRouters(mergedRaw, existing);
+    this.config = saveConfig(
+      this.tenantUid,
+      { mikrotikRouters: sanitized },
+      this.config
+    );
+    this.broadcast({ type: 'snapshot', payload: this.getSnapshot() });
+    this.log(
+      'SYSTEM',
+      'info',
+      `[MikroTik Multi-Router] Saved POP router "${input.name}" (${input.zone || 'General'})`
+    );
+    return toPublicMikrotikRouters(this.config.mikrotikRouters);
+  }
+
+  deleteMikrotikRouter(routerId: string): PublicMikrotikRouterProfile[] {
+    const existing = this.config.mikrotikRouters || [];
+    const next = existing.filter((r) => r.id !== routerId);
+    this.config = saveConfig(
+      this.tenantUid,
+      { mikrotikRouters: next },
+      this.config
+    );
+    this.broadcast({ type: 'snapshot', payload: this.getSnapshot() });
+    this.log('SYSTEM', 'info', `[MikroTik Multi-Router] Removed router ${routerId}`);
+    return toPublicMikrotikRouters(this.config.mikrotikRouters);
+  }
+
   async testMikrotikRouter(
-    override?: Partial<MikrotikConfig>
+    override?: Partial<MikrotikConfig> & { routerId?: string }
   ): Promise<{
     ok: boolean;
     identity?: string;
     version?: string;
     boardName?: string;
     activePppCount?: number;
+    protocol?: string;
+    detectedHost?: string;
     message: string;
   }> {
-    const cfg = override
-      ? sanitizeMikrotikConfig(override, this.config.mikrotik)
-      : this.config.mikrotik;
+    let baseCfg = this.config.mikrotik;
+    if (override?.routerId && override.routerId !== 'primary') {
+      baseCfg = this.resolveMikrotikConfigFor(override.routerId).config;
+    }
+    const cfg =
+      override && (override.host || override.username || override.password)
+        ? sanitizeMikrotikConfig(override, baseCfg)
+        : baseCfg;
     const res = await testMikrotikConnection(cfg);
     this.log('SYSTEM', 'info', res.message);
     return res;
@@ -2260,11 +2380,467 @@ export class VoiceAgentManager {
     };
   }
 
-  async getMikrotikProfiles(): Promise<string[]> {
-    return listMikrotikProfiles(this.config.mikrotik);
+  async getMikrotikProfiles(routerId?: string): Promise<string[]> {
+    return listMikrotikProfiles(this.resolveMikrotikConfigFor(routerId).config);
+  }
+
+  async getMikrotikProfileDetails(
+    routerId?: string
+  ): Promise<MikrotikPppProfileSummary[]> {
+    return fetchMikrotikProfileDetails(
+      this.resolveMikrotikConfigFor(routerId).config
+    );
+  }
+
+  async listMikrotikPppoeSecrets(routerId?: string): Promise<{
+    secrets: MikrotikPppSecretSummary[];
+    profiles: MikrotikPppProfileSummary[];
+    activeCount: number;
+  }> {
+    return fetchMikrotikSecretsWithStatus(
+      this.resolveMikrotikConfigFor(routerId).config
+    );
+  }
+
+  async saveMikrotikPppoeSecretDirect(params: {
+    routerId?: string;
+    username: string;
+    previousUsername?: string;
+    password?: string;
+    profile?: string;
+    service?: string;
+    disabled?: boolean;
+    comment?: string;
+    callerId?: string;
+    remoteAddress?: string;
+    syncToBilling?: boolean;
+  }): Promise<{
+    created: boolean;
+    updated: boolean;
+    message: string;
+    syncedBilling: boolean;
+  }> {
+    const mk = this.resolveMikrotikConfigFor(params.routerId).config;
+    const res = await upsertMikrotikSecret(mk, params);
+    let syncedBilling = false;
+    if (params.syncToBilling !== false) {
+      const updatedSub = this.billingEngine.syncDirectMikrotikSecretEdit({
+        previousUsername: params.previousUsername,
+        username: params.username,
+        password: params.password,
+        profile: params.profile,
+        disabled: params.disabled,
+        callerId: params.callerId,
+        remoteAddress: params.remoteAddress,
+      });
+      if (updatedSub) {
+        syncedBilling = true;
+      } else {
+        const importRes = await this.billingEngine
+          .importFromMikrotik({
+            routerId: params.routerId,
+            updateExisting: false,
+            importProfilesAsPackages:
+              this.config.mikrotik?.importProfilesAsPackages !== false,
+          })
+          .catch(() => null);
+        syncedBilling = Boolean(importRes && importRes.imported > 0);
+      }
+    }
+    this.log('SYSTEM', 'info', `[MikroTik Secret] ${res.message}`);
+    return { ...res, syncedBilling };
+  }
+
+  async deleteMikrotikPppoeSecretDirect(
+    username: string,
+    routerId?: string
+  ): Promise<{ ok: boolean; message: string }> {
+    const res = await deleteMikrotikSecret(
+      this.resolveMikrotikConfigFor(routerId).config,
+      username
+    );
+    this.log('SYSTEM', 'info', `[MikroTik Secret] ${res.message}`);
+    return res;
+  }
+
+  async getMikrotikRouterHealth(
+    routerId?: string
+  ): Promise<MikrotikRouterHealth> {
+    return fetchMikrotikRouterHealth(
+      this.resolveMikrotikConfigFor(routerId).config
+    );
+  }
+
+  async saveMikrotikProfileDirect(params: {
+    routerId?: string;
+    name: string;
+    previousName?: string;
+    rateLimit?: string;
+    localAddress?: string;
+    remoteAddress?: string;
+    onlyOne?: 'yes' | 'no' | 'default';
+    comment?: string;
+  }): Promise<{ created: boolean; updated: boolean; message: string }> {
+    const res = await upsertMikrotikProfile(
+      this.resolveMikrotikConfigFor(params.routerId).config,
+      params
+    );
+    this.log('SYSTEM', 'info', `[MikroTik Profile] ${res.message}`);
+    return res;
+  }
+
+  async deleteMikrotikProfileDirect(
+    name: string,
+    routerId?: string
+  ): Promise<{ ok: boolean; message: string }> {
+    const res = await deleteMikrotikProfile(
+      this.resolveMikrotikConfigFor(routerId).config,
+      name
+    );
+    this.log('SYSTEM', 'info', `[MikroTik Profile] ${res.message}`);
+    return res;
+  }
+
+  async monitorMikrotikPppoeTrafficLive(
+    username: string,
+    routerId?: string
+  ): Promise<MikrotikTrafficSample> {
+    return monitorMikrotikPppoeTraffic(
+      this.resolveMikrotikConfigFor(routerId).config,
+      username
+    );
+  }
+
+  async getMikrotikLogs(
+    limit = 60,
+    routerId?: string
+  ): Promise<MikrotikLogEntry[]> {
+    return fetchMikrotikLogs(
+      this.resolveMikrotikConfigFor(routerId).config,
+      limit
+    );
+  }
+
+  async listMikrotikSimpleQueues(
+    routerId?: string
+  ): Promise<MikrotikSimpleQueueSummary[]> {
+    return fetchMikrotikSimpleQueues(
+      this.resolveMikrotikConfigFor(routerId).config
+    );
+  }
+
+  async saveMikrotikSimpleQueueDirect(params: {
+    routerId?: string;
+    id?: string;
+    name: string;
+    previousName?: string;
+    target: string;
+    maxLimit: string;
+    burstLimit?: string;
+    disabled?: boolean;
+    comment?: string;
+  }): Promise<{ created: boolean; updated: boolean; message: string }> {
+    const res = await upsertMikrotikSimpleQueue(
+      this.resolveMikrotikConfigFor(params.routerId).config,
+      params
+    );
+    this.log('SYSTEM', 'info', `[MikroTik Queue] ${res.message}`);
+    return res;
+  }
+
+  async deleteMikrotikSimpleQueueDirect(
+    idOrName: string,
+    routerId?: string
+  ): Promise<{ ok: boolean; message: string }> {
+    const res = await deleteMikrotikSimpleQueue(
+      this.resolveMikrotikConfigFor(routerId).config,
+      idOrName
+    );
+    this.log('SYSTEM', 'info', `[MikroTik Queue] ${res.message}`);
+    return res;
+  }
+
+  async diagnoseSubscriberFiber(
+    subscriberId: string,
+    resellerZone?: string
+  ): Promise<SubscriberFiberDiagnosticResult> {
+    const sub = this.billingEngine.getSubscriberById(subscriberId);
+    if (!sub) {
+      throw new Error('Subscriber not found.');
+    }
+    if (
+      resellerZone &&
+      (sub.zone || '').toLowerCase() !== resellerZone.trim().toLowerCase()
+    ) {
+      throw new Error('Forbidden: subscriber is outside your reseller zone.');
+    }
+
+    const resolvedMk = this.resolveMikrotikConfigFor(sub.routerId, sub.zone);
+    const [mkRes, oltRes] = await Promise.all([
+      checkMikrotikPppoeStatus(resolvedMk.config, sub.username),
+      probeOltOnuStatus(this.config.olt, {
+        username: sub.username,
+        phoneNumber: sub.phoneNumber,
+        ipAddress: sub.ipAddress,
+      }),
+    ]);
+
+    const diag = diagnoseFiberConnection({
+      billingStatus: sub.status === 'suspended' ? 'disabled' : sub.status,
+      onlineStatus: mkRes.checked
+        ? mkRes.online
+          ? 'online'
+          : 'offline'
+        : sub.onlineStatus || 'unknown',
+      onuStatus: oltRes.onuStatus,
+      rxPowerDbm: oltRes.rxPowerDbm,
+      onuPower: oltRes.onuPower,
+      rxWarnDbm: this.config.olt?.rxWarnDbm,
+      rxCriticalDbm: this.config.olt?.rxCriticalDbm,
+    });
+
+    return {
+      subscriberId: sub.id,
+      username: sub.username,
+      customerName: sub.name,
+      routerName: resolvedMk.routerName,
+      mikrotikChecked: mkRes.checked,
+      pppoeOnline: mkRes.online,
+      ...(mkRes.uptime ? { pppoeUptime: mkRes.uptime } : {}),
+      ...(mkRes.ipAddress ? { pppoeIp: mkRes.ipAddress } : {}),
+      ...(mkRes.callerId ? { pppoeCallerId: mkRes.callerId } : {}),
+      ...(mkRes.profile ? { pppoeProfile: mkRes.profile } : {}),
+      ...(mkRes.secretDisabled !== undefined
+        ? { pppoeDisabled: mkRes.secretDisabled }
+        : {}),
+      ...(mkRes.error ? { mikrotikError: mkRes.error } : {}),
+      oltChecked: oltRes.checked,
+      onuStatus: oltRes.onuStatus,
+      ...(oltRes.rxPowerDbm !== undefined ? { rxPowerDbm: oltRes.rxPowerDbm } : {}),
+      ...(oltRes.txPowerDbm !== undefined ? { txPowerDbm: oltRes.txPowerDbm } : {}),
+      ...(oltRes.ponPort ? { ponPort: oltRes.ponPort } : {}),
+      ...(oltRes.onuId ? { onuId: oltRes.onuId } : {}),
+      ...(oltRes.distanceMeters !== undefined
+        ? { distanceMeters: oltRes.distanceMeters }
+        : {}),
+      ...(oltRes.lastDownCause ? { lastDownCause: oltRes.lastDownCause } : {}),
+      ...(oltRes.error ? { oltError: oltRes.error } : {}),
+      diagnosisCode: diag.diagnosisCode,
+      diagnosisBn: diag.diagnosisBn,
+      diagnosisEn: diag.diagnosisEn,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  async runBillingCycleNow(): Promise<{
+    suspendedCount: number;
+    expiredMarkedCount: number;
+    invoicesGenerated: number;
+  }> {
+    const res = await this.billingEngine.runCycleSchedulerTick(true);
+    this.broadcast({ type: 'billing:update', payload: { updatedAt: new Date().toISOString() } });
+    this.log(
+      'SYSTEM',
+      'info',
+      `[Billing Cycle] Suspended: ${res.suspendedCount}, Expired: ${res.expiredMarkedCount}, Invoices Generated: ${res.invoicesGenerated}`
+    );
+    return res;
+  }
+
+  async convertConnectionLeadToSubscriber(
+    ticketId: string,
+    overrides?: {
+      username?: string;
+      pppoePassword?: string;
+      packageId?: string;
+      zone?: string;
+      routerId?: string;
+      ipAddress?: string;
+      macAddress?: string;
+      onuSerial?: string;
+      oltPort?: string;
+      setupFee?: number;
+      actorName?: string;
+      sendWelcome?: boolean;
+      origin?: string;
+    }
+  ): Promise<{
+    subscriber: import('../shared/types.ts').BillingSubscriber;
+    ticket: ComplaintRecord;
+    mikrotikMessage?: string;
+  }> {
+    const targetTicket = this.tickets.find((t) => t.id === ticketId);
+    if (!targetTicket) {
+      throw new Error('Ticket / lead not found.');
+    }
+
+    const packages = this.billingEngine.listPackages();
+    const pkgMatch =
+      (overrides?.packageId
+        ? packages.find((p) => p.id === overrides.packageId)
+        : undefined) ||
+      packages.find((p) =>
+        targetTicket.summary.toLowerCase().includes(p.name.toLowerCase())
+      ) ||
+      packages[0];
+
+    const phone =
+      normalizePhoneNumber(
+        targetTicket.phoneNumber || targetTicket.callerNumber || ''
+      ) || '01700000000';
+    const baseName = (targetTicket.customerName || 'Subscriber').trim();
+    const zoneMatch = targetTicket.summary.match(/Area:\s*([^|]+)/i);
+    const derivedZone =
+      overrides?.zone?.trim() ||
+      zoneMatch?.[1]?.trim() ||
+      targetTicket.address?.split(',')[0]?.trim() ||
+      'General';
+
+    let candidateUser = String(overrides?.username || '').trim().replace(/\s+/g, '_');
+    if (!candidateUser) {
+      const slug = baseName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 14);
+      const phoneTail = phone.replace(/\D/g, '').slice(-4) || crypto.randomBytes(2).toString('hex');
+      candidateUser = `${slug || 'sub'}_${phoneTail}`;
+      let suffix = 1;
+      const existingUsers = new Set(
+        this.billingEngine
+          .listSubscribers()
+          .map((s) => s.username.trim().toLowerCase())
+      );
+      while (existingUsers.has(candidateUser.toLowerCase())) {
+        candidateUser = `${slug || 'sub'}_${phoneTail}_${suffix++}`;
+      }
+    }
+
+    const setupFee =
+      overrides?.setupFee !== undefined && Number.isFinite(Number(overrides.setupFee))
+        ? Math.max(0, Math.round(Number(overrides.setupFee)))
+        : pkgMatch?.setupFee || 0;
+
+    const upserted = await this.billingEngine.upsertSubscriber(
+      {
+        name: baseName,
+        username: candidateUser,
+        pppoePassword: overrides?.pppoePassword?.trim() || candidateUser,
+        phoneNumber: phone,
+        address: targetTicket.address || derivedZone,
+        zone: derivedZone,
+        routerId:
+          overrides?.routerId && overrides.routerId !== 'primary'
+            ? overrides.routerId
+            : undefined,
+        packageId: pkgMatch?.id,
+        packageName: pkgMatch?.name || 'Standard',
+        monthlyFee: pkgMatch?.monthlyPrice || 500,
+        setupFee,
+        mikrotikProfile: pkgMatch?.mikrotikProfile || pkgMatch?.name || 'default',
+        ipAddress: overrides?.ipAddress?.trim() || '',
+        macAddress: overrides?.macAddress?.trim() || '',
+        onuSerial: overrides?.onuSerial?.trim() || '',
+        oltPort: overrides?.oltPort?.trim() || '',
+        status: 'active',
+        notes: `Provisioned from Lead #${targetTicket.id.slice(-6).toUpperCase()}: ${targetTicket.summary}`,
+        syncMikrotik: true,
+        recordSetupIncome: setupFee > 0,
+      },
+      overrides?.actorName || 'Lead Provisioning'
+    );
+
+    const resolvedNote = `Provisioned as PPPoE subscriber "${upserted.subscriber.username}" (${upserted.subscriber.packageName}, Expiry: ${upserted.subscriber.expiryDate})${
+      upserted.mikrotikMessage ? ` · MikroTik: ${upserted.mikrotikMessage}` : ''
+    }`;
+    const updatedTickets = this.updateTicketStatus(targetTicket.id, 'resolved', {
+      resolutionNote: resolvedNote,
+      resolvedBy: overrides?.actorName || 'Provisioning Desk',
+    });
+    const updatedTicket =
+      updatedTickets.find((t) => t.id === targetTicket.id) || targetTicket;
+
+    if (
+      overrides?.sendWelcome !== false &&
+      phone &&
+      phone !== '01700000000' &&
+      (this.whatsappSession.isConnected() ||
+        Boolean(this.config.messaging?.whatsappWebhookUrl?.trim()) ||
+        Boolean(this.config.messaging?.smsGatewayUrl?.trim()))
+    ) {
+      const biz = this.config.trainerProfile?.businessName?.trim() || 'ISP Support';
+      const baseUrl = (overrides?.origin || process.env.APP_URL || '')
+        .trim()
+        .replace(/\/+$/, '');
+      const portalHint = baseUrl
+        ? `\nপোর্টাল: ${baseUrl}/?portal=${encodeURIComponent(this.tenantUid)}`
+        : '';
+      const welcomeText = `স্বাগতম ${upserted.subscriber.name}! ${biz}-এ আপনার নতুন ফাইবার সংযোগ চালু হয়েছে।\nPPPoE ID: ${upserted.subscriber.username}\nপ্যাকেজ: ${upserted.subscriber.packageName} (৳${upserted.subscriber.monthlyFee}/মাস)\nমেয়াদ: ${upserted.subscriber.expiryDate}${portalHint}`;
+      const ch: 'whatsapp' | 'sms' =
+        this.whatsappSession.isConnected() ||
+        Boolean(this.config.messaging?.whatsappWebhookUrl?.trim())
+          ? 'whatsapp'
+          : 'sms';
+      void this.sendCustomerMessage({
+        channel: ch,
+        phoneNumber: phone,
+        customerName: upserted.subscriber.name,
+        username: upserted.subscriber.username,
+        text: welcomeText,
+      }).catch(() => {});
+    }
+
+    this.broadcast({ type: 'billing:update', payload: { updatedAt: new Date().toISOString() } });
+    return {
+      subscriber: upserted.subscriber,
+      ticket: updatedTicket,
+      ...(upserted.mikrotikMessage ? { mikrotikMessage: upserted.mikrotikMessage } : {}),
+    };
+  }
+
+  async runMikrotikAutoImport(options?: {
+    routerId?: string;
+    defaultPackageId?: string;
+    updateExisting?: boolean;
+    importProfilesAsPackages?: boolean;
+  }): Promise<{
+    imported: number;
+    updated: number;
+    skipped: number;
+    packagesCreated: number;
+    totalMikrotikSecrets: number;
+    summaryText: string;
+  }> {
+    const result = await this.billingEngine.importFromMikrotik({
+      routerId: options?.routerId,
+      defaultPackageId: options?.defaultPackageId,
+      updateExisting:
+        options?.updateExisting ??
+        Boolean(this.config.mikrotik?.autoSyncEditsFromRouter),
+      importProfilesAsPackages:
+        options?.importProfilesAsPackages ??
+        this.config.mikrotik?.importProfilesAsPackages !== false,
+    });
+    const summaryText = `Total ${result.totalMikrotikSecrets} secrets · ${result.imported} imported · ${result.updated} updated · ${result.packagesCreated} profile package(s) created`;
+    this.config = saveConfig(
+      this.tenantUid,
+      {
+        mikrotik: {
+          ...this.config.mikrotik,
+          lastAutoImportAt: new Date().toISOString(),
+          lastAutoImportSummary: summaryText,
+        },
+      },
+      this.config
+    );
+    this.broadcast({ type: 'snapshot', payload: this.getSnapshot() });
+    this.broadcast({ type: 'billing:update', payload: { updatedAt: new Date().toISOString() } });
+    this.log('SYSTEM', 'info', `[MikroTik Auto-Import] ${summaryText}`);
+    return { ...result, summaryText };
   }
 
   async executeMikrotikControl(params: {
+    routerId?: string;
     action: 'kick' | 'clear_mac' | 'enable' | 'disable' | 'change_profile';
     username: string;
     profile?: string;
@@ -2279,18 +2855,23 @@ export class VoiceAgentManager {
     if (!cleanUser) {
       throw new Error('Customer PPPoE username is required.');
     }
+    const subHint = this.billingEngine.findSubscriberByHint(cleanUser);
+    const mk = this.resolveMikrotikConfigFor(
+      params.routerId || subHint?.routerId,
+      subHint?.zone
+    ).config;
     let result;
     if (params.action === 'kick') {
-      result = await kickMikrotikPppoeSession(this.config.mikrotik, cleanUser);
+      result = await kickMikrotikPppoeSession(mk, cleanUser);
     } else if (params.action === 'clear_mac') {
-      result = await clearMikrotikMacLock(this.config.mikrotik, cleanUser);
+      result = await clearMikrotikMacLock(mk, cleanUser);
     } else if (params.action === 'enable') {
-      result = await setMikrotikSecretDisabled(this.config.mikrotik, cleanUser, false);
+      result = await setMikrotikSecretDisabled(mk, cleanUser, false);
     } else if (params.action === 'disable') {
-      result = await setMikrotikSecretDisabled(this.config.mikrotik, cleanUser, true);
+      result = await setMikrotikSecretDisabled(mk, cleanUser, true);
     } else if (params.action === 'change_profile') {
       result = await changeMikrotikPppoeProfile(
-        this.config.mikrotik,
+        mk,
         cleanUser,
         String(params.profile || '').trim()
       );
@@ -3741,7 +4322,8 @@ export class VoiceAgentManager {
   private async finalizeVerifiedPayment(
     paymentId: string,
     overrideUsername?: string,
-    skipMikrotikReconnect = false
+    skipMikrotikReconnect = false,
+    preferredInvoiceId?: string
   ): Promise<PaymentTransactionRecord> {
     const payment = this.payments.find((p) => p.id === paymentId);
     if (!payment) {
@@ -3839,6 +4421,7 @@ export class VoiceAgentManager {
         amount: updatedPayment.amount,
         provider: updatedPayment.provider,
         trxId: updatedPayment.trxId,
+        ...(preferredInvoiceId ? { invoiceId: preferredInvoiceId } : {}),
       })
       .catch(() => {});
 
@@ -3902,6 +4485,533 @@ export class VoiceAgentManager {
       payments: this.payments,
       smsInbox: this.paymentSmsInbox,
     };
+  }
+
+  // ==========================================
+  // Payment Gateway API Integration
+  // ==========================================
+  getPublicPaymentGatewayConfig(): PublicPaymentGatewayConfig {
+    return toPublicPaymentGatewayConfig(this.config.paymentGateway);
+  }
+
+  updatePaymentGatewayConfig(
+    incoming: Partial<PaymentGatewayConfig>
+  ): PublicPaymentGatewayConfig {
+    const nextGw = sanitizePaymentGatewayConfig(
+      incoming,
+      this.config.paymentGateway
+    );
+    this.config = saveConfig(
+      this.tenantUid,
+      { paymentGateway: nextGw },
+      this.config
+    );
+    this.broadcast({ type: 'snapshot', payload: this.getSnapshot() });
+    this.log(
+      'SYSTEM',
+      'info',
+      `Updated Payment Gateway API config (${nextGw.enabled ? nextGw.provider : 'disabled'})`
+    );
+    return toPublicPaymentGatewayConfig(this.config.paymentGateway);
+  }
+
+  async testPaymentGateway(
+    override?: Partial<PaymentGatewayConfig>
+  ): Promise<{ ok: boolean; provider: string; message: string }> {
+    const cfg = override
+      ? sanitizePaymentGatewayConfig(override, this.config.paymentGateway)
+      : this.config.paymentGateway;
+    if (!cfg) {
+      throw new Error('Payment gateway config is not initialized.');
+    }
+    const res = await testPaymentGatewayConnection(cfg);
+    this.log('SYSTEM', 'info', `[Payment Gateway Test] ${res.message}`);
+    return res;
+  }
+
+  listGatewaySessions(): PaymentGatewayCheckoutSession[] {
+    return this.gatewaySessions.slice(0, 100);
+  }
+
+  async createPaymentGatewayCheckout(params: {
+    origin: string;
+    invoiceId?: string;
+    subscriberId?: string;
+    username?: string;
+    customerName?: string;
+    customerPhone?: string;
+    amount?: number;
+  }): Promise<{
+    session: PaymentGatewayCheckoutSession;
+    checkoutUrl: string;
+  }> {
+    const gw = this.config.paymentGateway;
+    if (!gw || !gw.enabled || gw.provider === 'none') {
+      throw new Error(
+        'Payment Gateway API is not enabled. Configure a gateway provider in ISP Billing -> Payment Gateway first.'
+      );
+    }
+
+    const inv = params.invoiceId
+      ? this.billingEngine.getInvoiceById(params.invoiceId)
+      : undefined;
+    if (params.invoiceId && !inv) {
+      throw new Error('Invoice not found.');
+    }
+    if (inv && inv.status === 'void') {
+      throw new Error('Cannot pay a void invoice.');
+    }
+
+    const sub =
+      (inv?.subscriberId
+        ? this.billingEngine.getSubscriberById(inv.subscriberId)
+        : undefined) ||
+      (params.subscriberId
+        ? this.billingEngine.getSubscriberById(params.subscriberId)
+        : undefined) ||
+      (params.username
+        ? this.billingEngine.findSubscriberByHint(params.username)
+        : undefined) ||
+      (params.customerPhone
+        ? this.billingEngine.findSubscriberByHint(params.customerPhone)
+        : undefined);
+
+    const smartHit =
+      !sub && (params.username || params.customerPhone)
+        ? searchSmartIspCustomers(
+            params.username || params.customerPhone || '',
+            this.smartIspCustomers
+          )[0]
+        : undefined;
+
+    const resolvedUsername =
+      inv?.username || sub?.username || smartHit?.username || params.username?.trim() || 'subscriber';
+    const resolvedName =
+      inv?.customerName || sub?.name || smartHit?.name || params.customerName?.trim() || resolvedUsername;
+    const resolvedPhone =
+      inv?.phoneNumber || sub?.phoneNumber || smartHit?.phoneNumber || params.customerPhone?.trim() || '';
+
+    const rawAmount =
+      params.amount !== undefined && Number.isFinite(Number(params.amount)) && Number(params.amount) > 0
+        ? Math.round(Number(params.amount))
+        : inv && inv.balanceDue > 0
+          ? Math.round(inv.balanceDue)
+          : sub && sub.dueAmount > 0
+            ? Math.round(sub.dueAmount)
+            : sub
+              ? Math.max(0, Math.round(sub.monthlyFee - sub.discount))
+              : 0;
+
+    if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+      throw new Error('Valid positive payment amount (BDT) is required.');
+    }
+
+    const sessionId = `pgw_${crypto.randomBytes(8).toString('hex')}`;
+    const initiated = await initiateGatewayCheckout({
+      cfg: gw,
+      tenantUid: this.tenantUid,
+      origin: params.origin,
+      sessionId,
+      amount: rawAmount,
+      customerName: resolvedName,
+      customerPhone: resolvedPhone,
+      username: resolvedUsername,
+      invoiceNo: inv?.invoiceNo,
+    });
+
+    const nowSessionIso = new Date().toISOString();
+    const session: PaymentGatewayCheckoutSession = {
+      id: sessionId,
+      provider: gw.provider,
+      amount: rawAmount,
+      currency: gw.currency || 'BDT',
+      status: 'created',
+      ...(inv?.id ? { invoiceId: inv.id, invoiceNo: inv.invoiceNo } : {}),
+      ...(sub?.id ? { subscriberId: sub.id } : {}),
+      username: resolvedUsername,
+      customerName: resolvedName,
+      customerPhone: resolvedPhone,
+      checkoutUrl: initiated.checkoutUrl,
+      ...(initiated.gatewayPaymentId
+        ? { gatewayPaymentId: initiated.gatewayPaymentId }
+        : {}),
+      createdAt: nowSessionIso,
+      updatedAt: nowSessionIso,
+    };
+
+    this.gatewaySessions = saveGatewaySessions(this.tenantUid, [
+      session,
+      ...this.gatewaySessions,
+    ]);
+    this.broadcast({ type: 'billing:update', payload: { updatedAt: new Date().toISOString() } });
+    this.log(
+      'SYSTEM',
+      'info',
+      `[Payment Gateway] Initiated ${gw.provider} session ${session.id} for ${resolvedUsername} (৳${rawAmount})`
+    );
+    return { session, checkoutUrl: initiated.checkoutUrl };
+  }
+
+  async sendInvoicePaymentReminder(params: {
+    invoiceId: string;
+    channel?: CustomerMessageChannel;
+    origin: string;
+    resellerZone?: string;
+  }): Promise<{
+    ok: boolean;
+    invoiceNo: string;
+    payUrl: string;
+    channel: CustomerMessageChannel;
+    delivered: boolean;
+    message: string;
+  }> {
+    const inv = this.billingEngine.getInvoiceById(params.invoiceId);
+    if (!inv) {
+      throw new Error('Invoice not found.');
+    }
+    if (
+      params.resellerZone &&
+      (inv.zone || '').toLowerCase() !== params.resellerZone.trim().toLowerCase()
+    ) {
+      throw new Error('Forbidden: invoice outside reseller zone.');
+    }
+    if (inv.status === 'paid' || inv.status === 'void' || inv.balanceDue <= 0) {
+      throw new Error('Only unpaid or partial invoices can be reminded.');
+    }
+    const phone = String(inv.phoneNumber || '').trim();
+    if (!phone) {
+      throw new Error(`Subscriber ${inv.username} has no phone number.`);
+    }
+
+    const portalBase = params.origin.replace(/\/+$/, '');
+    const portalUrl = `${portalBase}/?portal=${encodeURIComponent(this.tenantUid)}&user=${encodeURIComponent(inv.username)}`;
+    let payUrl = portalUrl;
+
+    const gw = this.config.paymentGateway;
+    if (gw?.enabled && gw.provider !== 'none') {
+      try {
+        const checkout = await this.createPaymentGatewayCheckout({
+          origin: params.origin,
+          invoiceId: inv.id,
+          amount: inv.balanceDue,
+        });
+        if (checkout.checkoutUrl) {
+          payUrl = checkout.checkoutUrl;
+        }
+      } catch {
+        // fallback cleanly to customer portal URL
+      }
+    }
+
+    const targetChannel: CustomerMessageChannel =
+      params.channel === 'sms' ? 'sms' : 'whatsapp';
+    const business = this.config.trainerProfile.businessName || 'ISP Billing';
+    const text = `প্রিয় ${inv.customerName} (${inv.username}), আপনার ${inv.billingMonth} মাসের ইন্টারনেট বিল ${inv.invoiceNo} বকেয়া রয়েছে ৳${inv.balanceDue} (শেষ তারিখ: ${inv.dueDate})। অনলাইনে দ্রুত বিল পরিশোধ করতে নিচের লিংকে ক্লিক করুন:\n${payUrl}\n— ${business}`;
+
+    const logEntry = await this.sendCustomerMessage({
+      channel: targetChannel,
+      phoneNumber: phone,
+      customerName: inv.customerName,
+      username: inv.username,
+      text,
+    });
+
+    return {
+      ok: true,
+      invoiceNo: inv.invoiceNo,
+      payUrl,
+      channel: targetChannel,
+      delivered: logEntry.status === 'sent',
+      message:
+        logEntry.status === 'sent'
+          ? `Sent ${targetChannel.toUpperCase()} payment reminder to ${inv.username} (${phone}).`
+          : `Logged ${targetChannel.toUpperCase()} reminder for ${inv.username} (${logEntry.error || 'gateway pending'}).`,
+    };
+  }
+
+  async sendBulkDueReminders(params: {
+    month?: string;
+    status?: 'unpaid' | 'partial' | 'all_due';
+    zone?: string;
+    channel?: CustomerMessageChannel;
+    origin: string;
+    limit?: number;
+  }): Promise<{
+    totalMatched: number;
+    sent: number;
+    failed: number;
+    skippedNoPhone: number;
+  }> {
+    const allInvs = this.billingEngine.listInvoices({
+      month: params.month || 'all',
+      zone: params.zone || 'all',
+    });
+    const dueInvs = allInvs.filter((inv) => {
+      if (inv.balanceDue <= 0 || inv.status === 'paid' || inv.status === 'void') {
+        return false;
+      }
+      if (params.status === 'unpaid') return inv.status === 'unpaid';
+      if (params.status === 'partial') return inv.status === 'partial';
+      return inv.status === 'unpaid' || inv.status === 'partial';
+    });
+
+    const maxBatch = Math.max(1, Math.min(80, Math.round(params.limit ?? 50)));
+    const targetList = dueInvs.slice(0, maxBatch);
+    let sent = 0;
+    let failed = 0;
+    let skippedNoPhone = 0;
+
+    for (const inv of targetList) {
+      if (!inv.phoneNumber || !inv.phoneNumber.trim()) {
+        skippedNoPhone += 1;
+        continue;
+      }
+      try {
+        const res = await this.sendInvoicePaymentReminder({
+          invoiceId: inv.id,
+          channel: params.channel,
+          origin: params.origin,
+        });
+        if (res.delivered) {
+          sent += 1;
+        } else {
+          failed += 1;
+        }
+      } catch {
+        failed += 1;
+      }
+    }
+
+    this.log(
+      'SYSTEM',
+      'info',
+      `[Bulk Due Reminder] Matched ${dueInvs.length}, Sent ${sent}, Failed ${failed}, No-Phone ${skippedNoPhone}`
+    );
+
+    return {
+      totalMatched: dueInvs.length,
+      sent,
+      failed,
+      skippedNoPhone,
+    };
+  }
+
+  async createPortalGatewayCheckout(params: {
+    token: string;
+    origin: string;
+    invoiceId?: string;
+    amount?: number;
+  }): Promise<{
+    session: PaymentGatewayCheckoutSession;
+    checkoutUrl: string;
+  }> {
+    const key = this.verifyPortalToken(params.token);
+    const customer = this.resolvePortalCustomerByKey(key);
+    if (!customer) throw new Error('Subscriber account not found.');
+
+    if (params.invoiceId) {
+      const inv = this.billingEngine.getInvoiceById(params.invoiceId);
+      const custUser = (customer.username || '').trim().toLowerCase();
+      const invUser = (inv?.username || '').trim().toLowerCase();
+      const p1 = normalizePhoneKey(customer.phoneNumber || '');
+      const p2 = normalizePhoneKey(inv?.phoneNumber || '');
+      const ownsInvoice =
+        Boolean(inv) &&
+        ((custUser && custUser !== '-' && invUser === custUser) ||
+          (p1.length >= 8 && p1 === p2));
+      if (!ownsInvoice) {
+        throw new Error('Invoice does not belong to your subscriber account.');
+      }
+    }
+
+    return this.createPaymentGatewayCheckout({
+      origin: params.origin,
+      invoiceId: params.invoiceId,
+      username: customer.username !== '-' ? customer.username : undefined,
+      customerName: customer.name,
+      customerPhone: customer.phoneNumber,
+      amount: params.amount,
+    });
+  }
+
+  async completeGatewayCallback(params: {
+    sessionId: string;
+    outcome?: string;
+    callbackPayload: Record<string, string>;
+    viaIpn?: boolean;
+    providedSecret?: string;
+  }): Promise<{
+    ok: boolean;
+    status: PaymentGatewayCheckoutSession['status'];
+    session: PaymentGatewayCheckoutSession;
+    trxId?: string;
+    message: string;
+  }> {
+    const gw = this.config.paymentGateway;
+    if (!gw || !gw.enabled || gw.provider === 'none') {
+      throw new Error('Payment Gateway API is not configured.');
+    }
+
+    if (
+      params.viaIpn &&
+      !verifyWebhookSecretHeader(gw.webhookSecret, params.providedSecret)
+    ) {
+      throw new Error('Invalid payment gateway webhook secret.');
+    }
+
+    const session = this.gatewaySessions.find((s) => s.id === params.sessionId);
+    if (!session) {
+      throw new Error('Payment checkout session not found.');
+    }
+
+    if (session.status === 'paid') {
+      return {
+        ok: true,
+        status: 'paid',
+        session,
+        trxId: session.trxId,
+        message: `Payment already verified (TrxID: ${session.trxId || session.id}).`,
+      };
+    }
+
+    const cleanOutcome = String(params.outcome || '').toLowerCase().trim();
+    if (cleanOutcome === 'cancelled' || cleanOutcome === 'cancel') {
+      const updated: PaymentGatewayCheckoutSession = {
+        ...session,
+        status: 'cancelled',
+        errorMessage: 'Payment cancelled by customer.',
+        updatedAt: new Date().toISOString(),
+      };
+      this.gatewaySessions = saveGatewaySessions(
+        this.tenantUid,
+        this.gatewaySessions.map((s) => (s.id === session.id ? updated : s))
+      );
+      return {
+        ok: false,
+        status: 'cancelled',
+        session: updated,
+        message: 'Payment was cancelled.',
+      };
+    }
+
+    const verified = await verifyGatewayTransactionWithProvider({
+      cfg: gw,
+      session,
+      callbackPayload: params.callbackPayload,
+    });
+
+    if (!verified.paid) {
+      const nextStatus: PaymentGatewayCheckoutSession['status'] =
+        cleanOutcome === 'failed' || cleanOutcome === 'failure'
+          ? 'failed'
+          : session.status;
+      const updated: PaymentGatewayCheckoutSession = {
+        ...session,
+        status: nextStatus,
+        ...(verified.gatewayPaymentId
+          ? { gatewayPaymentId: verified.gatewayPaymentId }
+          : {}),
+        ...(verified.reason ? { errorMessage: verified.reason } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      this.gatewaySessions = saveGatewaySessions(
+        this.tenantUid,
+        this.gatewaySessions.map((s) => (s.id === session.id ? updated : s))
+      );
+      return {
+        ok: false,
+        status: nextStatus,
+        session: updated,
+        message: verified.reason || 'Payment could not be verified with gateway.',
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const resolvedTrxId =
+      normalizeTrxId(verified.trxId || session.id) || session.id.toUpperCase();
+    const paidAmount = Math.round(verified.amount || session.amount);
+
+    let paymentRecord = this.payments.find(
+      (p) =>
+        (session.paymentRecordId && p.id === session.paymentRecordId) ||
+        normalizeTrxId(p.trxId) === resolvedTrxId
+    );
+
+    if (!paymentRecord) {
+      paymentRecord = {
+        id: `pay_${crypto.randomBytes(5).toString('hex')}`,
+        provider: mapGatewayToPaymentProvider(gw.provider),
+        trxId: resolvedTrxId,
+        amount: paidAmount,
+        ...(session.customerName ? { customerName: session.customerName } : {}),
+        ...(session.username ? { username: session.username } : {}),
+        ...(session.customerPhone ? { customerPhone: session.customerPhone } : {}),
+        source: 'gateway_api',
+        status: 'verified',
+        rawText: `${getPaymentGatewayLabel(gw.provider)} Session ${session.id}`,
+        verifiedAt: nowIso,
+        createdAt: nowIso,
+      };
+      this.payments = savePayments(this.tenantUid, [
+        paymentRecord,
+        ...this.payments,
+      ]);
+    }
+
+    const finalized = await this.finalizeVerifiedPayment(
+      paymentRecord.id,
+      session.username,
+      !gw.autoReconnectOnGatewayPay,
+      session.invoiceId
+    );
+
+    const updatedSession: PaymentGatewayCheckoutSession = {
+      ...session,
+      status: 'paid',
+      trxId: resolvedTrxId,
+      amount: paidAmount,
+      ...(verified.gatewayPaymentId
+        ? { gatewayPaymentId: verified.gatewayPaymentId }
+        : {}),
+      paymentRecordId: finalized.id,
+      paidAt: nowIso,
+      updatedAt: nowIso,
+      errorMessage: undefined,
+    };
+
+    this.gatewaySessions = saveGatewaySessions(
+      this.tenantUid,
+      this.gatewaySessions.map((s) => (s.id === session.id ? updatedSession : s))
+    );
+    this.broadcast({
+      type: 'billing:update',
+      payload: { updatedAt: new Date().toISOString() },
+    });
+
+    this.log(
+      'SYSTEM',
+      'info',
+      `[Payment Gateway] Verified ${resolvedTrxId} (৳${paidAmount}) for ${session.username || 'subscriber'} -> ${finalized.status}`
+    );
+
+    return {
+      ok: true,
+      status: 'paid',
+      session: updatedSession,
+      trxId: resolvedTrxId,
+      message:
+        finalized.status === 'reconnected'
+          ? `Payment verified (${resolvedTrxId}) & PPPoE line reconnected!`
+          : `Payment verified (${resolvedTrxId}) successfully.`,
+    };
+  }
+
+  async verifyGatewaySessionManually(sessionId: string) {
+    return this.completeGatewayCallback({
+      sessionId,
+      callbackPayload: {},
+      viaIpn: false,
+    });
   }
 
   rejectPayment(paymentId: string): {
@@ -4604,6 +5714,42 @@ export class VoiceAgentManager {
     const qLower = raw.toLowerCase();
     const qPhoneKey = normalizePhoneKey(raw);
 
+    const billingSub = this.billingEngine.findSubscriberByHint(raw);
+    if (billingSub) {
+      const remDays =
+        billingSub.expiryDate && /^\d{4}-\d{2}-\d{2}/.test(billingSub.expiryDate)
+          ? Math.ceil(
+              (Date.parse(`${billingSub.expiryDate}T23:59:59Z`) - Date.now()) /
+                86_400_000
+            )
+          : undefined;
+      const key =
+        billingSub.username && billingSub.username !== '-'
+          ? `u:${billingSub.username.trim().toLowerCase()}`
+          : `p:${normalizePhoneKey(billingSub.phoneNumber)}`;
+      return {
+        customerKey: key,
+        summary: {
+          name: billingSub.name,
+          username: billingSub.username,
+          phoneNumber: billingSub.phoneNumber,
+          packageName: billingSub.packageName,
+          billAmount: String(Math.max(0, billingSub.monthlyFee - billingSub.discount)),
+          dueAmount: String(billingSub.dueAmount || 0),
+          expiredDate: billingSub.expiryDate,
+          remainingDays: remDays,
+          status:
+            billingSub.status === 'suspended' || billingSub.status === 'left'
+              ? 'disabled'
+              : billingSub.status,
+          onlineStatus: billingSub.onlineStatus || 'unknown',
+          onuStatus: 'unknown',
+          uptime: billingSub.uptime,
+          zone: billingSub.zone,
+        },
+      };
+    }
+
     const exactSmart = this.smartIspCustomers.find((c) => {
       const userMatch =
         c.username &&
@@ -4771,6 +5917,16 @@ export class VoiceAgentManager {
       ...(this.config.outageNotice?.enabled
         ? { outageNotice: this.config.outageNotice }
         : {}),
+      ...(this.config.paymentGateway?.enabled &&
+      this.config.paymentGateway.provider !== 'none'
+        ? {
+            paymentGateway: {
+              enabled: true,
+              provider: this.config.paymentGateway.provider,
+              label: getPaymentGatewayLabel(this.config.paymentGateway.provider),
+            },
+          }
+        : {}),
       ispPackages: (this.config.ispPackages || []).filter((p) => p.active),
       coverageAreas: this.config.coverageAreas || [],
       customer,
@@ -4920,6 +6076,154 @@ export class VoiceAgentManager {
       throw new Error('Invoice does not belong to this subscriber.');
     }
     return this.getBillingInvoicePdf(inv.id);
+  }
+
+  async runCustomerPortalSelfDiagnostic(
+    token: string
+  ): Promise<CustomerPortalSelfDiagnosticResult> {
+    const key = this.verifyPortalToken(token);
+    const customer = this.resolvePortalCustomerByKey(key);
+    if (!customer) {
+      throw new Error('Subscriber account not found.');
+    }
+
+    const hint =
+      customer.username && customer.username !== '-'
+        ? customer.username
+        : customer.phoneNumber;
+    const sub = this.billingEngine.findSubscriberByHint(hint);
+
+    if (sub) {
+      const fullDiag = await this.diagnoseSubscriberFiber(sub.id);
+      const dueAmt = Math.max(0, Number(sub.dueAmount || 0));
+      const canSelfReconnect =
+        sub.status === 'active' && dueAmt <= 0 && !fullDiag.pppoeDisabled;
+      return {
+        pppoeOnline: fullDiag.pppoeOnline,
+        ...(fullDiag.pppoeUptime ? { pppoeUptime: fullDiag.pppoeUptime } : {}),
+        ...(fullDiag.pppoeDisabled !== undefined
+          ? { pppoeDisabled: fullDiag.pppoeDisabled }
+          : {}),
+        onuStatus: fullDiag.onuStatus,
+        ...(fullDiag.rxPowerDbm !== undefined ? { rxPowerDbm: fullDiag.rxPowerDbm } : {}),
+        ...(fullDiag.txPowerDbm !== undefined ? { txPowerDbm: fullDiag.txPowerDbm } : {}),
+        diagnosisCode: fullDiag.diagnosisCode,
+        diagnosisBn: fullDiag.diagnosisBn,
+        diagnosisEn: fullDiag.diagnosisEn,
+        canSelfReconnect,
+        checkedAt: fullDiag.checkedAt,
+      };
+    }
+
+    const line = await this.checkCustomerLineStatus(hint).catch(() => null);
+    const billingStatus = (customer.status || '').toLowerCase();
+    const dueNum = Number(customer.dueAmount || 0);
+    const onlineStatus = line?.onlineStatus || customer.onlineStatus || 'unknown';
+    const onuStatus = line?.onuStatus || customer.onuStatus || 'unknown';
+    const rxParsed =
+      line?.onuPower || customer.onuPower
+        ? Number.parseFloat(String(line?.onuPower || customer.onuPower))
+        : Number.NaN;
+    const diag = diagnoseFiberConnection({
+      billingStatus: billingStatus === 'suspended' ? 'disabled' : billingStatus,
+      onlineStatus: onlineStatus as 'online' | 'offline' | 'unknown',
+      onuStatus: onuStatus as 'online' | 'offline' | 'los' | 'power_off' | 'unknown',
+      rxPowerDbm: Number.isFinite(rxParsed) ? rxParsed : undefined,
+      onuPower: line?.onuPower || customer.onuPower,
+      rxWarnDbm: this.config.olt?.rxWarnDbm,
+      rxCriticalDbm: this.config.olt?.rxCriticalDbm,
+    });
+    const hasPppoeUser = Boolean(customer.username && customer.username !== '-');
+    return {
+      pppoeOnline: onlineStatus === 'online',
+      ...(line?.uptime || customer.uptime
+        ? { pppoeUptime: line?.uptime || customer.uptime }
+        : {}),
+      pppoeDisabled: billingStatus === 'disabled' || billingStatus === 'suspended',
+      onuStatus: onuStatus as CustomerPortalSelfDiagnosticResult['onuStatus'],
+      ...(Number.isFinite(rxParsed) ? { rxPowerDbm: rxParsed } : {}),
+      diagnosisCode: diag.diagnosisCode,
+      diagnosisBn: diag.diagnosisBn,
+      diagnosisEn: diag.diagnosisEn,
+      canSelfReconnect:
+        hasPppoeUser &&
+        billingStatus === 'active' &&
+        (!Number.isFinite(dueNum) || dueNum <= 0),
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  async selfHealPortalSession(token: string): Promise<{
+    ok: boolean;
+    message: string;
+    portal: PublicPortalDashboardData;
+  }> {
+    const key = this.verifyPortalToken(token);
+    const customer = this.resolvePortalCustomerByKey(key);
+    if (!customer) {
+      throw new Error('Subscriber account not found.');
+    }
+
+    const hint =
+      customer.username && customer.username !== '-'
+        ? customer.username
+        : customer.phoneNumber;
+    const sub = this.billingEngine.findSubscriberByHint(hint);
+
+    const status = (sub?.status || customer.status || '').toLowerCase();
+    const dueNum = sub ? Math.max(0, sub.dueAmount || 0) : Number(customer.dueAmount || 0);
+    if (status !== 'active' || (Number.isFinite(dueNum) && dueNum > 0)) {
+      throw new Error(
+        'Self-reconnect is only available for active accounts with no unpaid due. Please clear any pending bill first.'
+      );
+    }
+
+    const pppoeUser = (sub?.username || customer.username || '').trim();
+    if (!pppoeUser || pppoeUser === '-') {
+      throw new Error('No PPPoE username linked to this subscriber account.');
+    }
+
+    const routerId = sub?.routerId;
+    const mk = this.resolveMikrotikConfigFor(routerId, sub?.zone || customer.zone).config;
+    if (!mk.enabled) {
+      throw new Error('Router self-heal is not configured by your ISP yet. Please submit a support ticket.');
+    }
+
+    let macMsg = '';
+    try {
+      const macRes = await this.executeMikrotikControl({
+        routerId,
+        action: 'clear_mac',
+        username: pppoeUser,
+      });
+      macMsg = macRes.message || '';
+    } catch {
+      // continue to session kick
+    }
+
+    try {
+      await this.executeMikrotikControl({
+        routerId,
+        action: 'kick',
+        username: pppoeUser,
+      });
+    } catch {
+      // ok if not currently active
+    }
+
+    this.log(
+      'SYSTEM',
+      'info',
+      `[Portal Self-Heal] Customer "${pppoeUser}" cleared MAC lock & kicked stuck PPPoE session.${macMsg ? ` (${macMsg})` : ''}`
+    );
+
+    const refreshed = this.resolvePortalCustomerByKey(key) || customer;
+    return {
+      ok: true,
+      message:
+        'MAC lock cleared & stuck session reset on the router. Please wait 15–30 seconds for your Wi-Fi router to reconnect.',
+      portal: this.buildPortalDashboard(refreshed, token),
+    };
   }
 
   // Field Technician Mobile Job View (/tech/:uid?token=...)
@@ -5137,6 +6441,203 @@ export class VoiceAgentManager {
     }
 
     return this.getTechPortalJobs(token);
+  }
+
+  // Field Bill Collector Mobile Portal (/?collect=<uid>&token=...)
+  private signCollectorToken(ruleId: string): string {
+    const sig = crypto
+      .createHmac('sha256', this.getWebChatSigningKey())
+      .update(`collect-zone-v1:${this.tenantUid}:${ruleId}`)
+      .digest('base64url');
+    return `${ruleId}.${sig}`;
+  }
+
+  getCollectorPortalLinks(): CollectorPortalLinkItem[] {
+    const rules = this.config.zoneRoutes || [];
+    const items: CollectorPortalLinkItem[] = rules.map((r) => {
+      const token = this.signCollectorToken(r.id);
+      return {
+        ruleId: r.id,
+        zone: r.zone || 'General',
+        collectorName: r.technicianName || 'Zone Collector',
+        token,
+        relativeUrl: `/?collect=${encodeURIComponent(this.tenantUid)}&token=${encodeURIComponent(token)}`,
+      };
+    });
+    const allToken = this.signCollectorToken('__ALL__');
+    items.unshift({
+      ruleId: '__ALL__',
+      zone: 'All Zones (Master Collector)',
+      collectorName: 'Supervisor Collector',
+      token: allToken,
+      relativeUrl: `/?collect=${encodeURIComponent(this.tenantUid)}&token=${encodeURIComponent(allToken)}`,
+    });
+    return items;
+  }
+
+  verifyCollectorToken(token: string): {
+    ruleId: string;
+    zone: string;
+    collectorName: string;
+    isAllZones: boolean;
+  } {
+    const clean = String(token || '').trim();
+    const dotIdx = clean.indexOf('.');
+    if (dotIdx <= 0) {
+      throw new Error('Invalid collector portal link.');
+    }
+    const ruleId = clean.slice(0, dotIdx);
+    const providedSig = clean.slice(dotIdx + 1);
+    const expectedSig = crypto
+      .createHmac('sha256', this.getWebChatSigningKey())
+      .update(`collect-zone-v1:${this.tenantUid}:${ruleId}`)
+      .digest('base64url');
+
+    const a = Buffer.from(providedSig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      throw new Error('Unauthorized or expired collector portal link.');
+    }
+
+    if (ruleId === '__ALL__') {
+      return {
+        ruleId,
+        zone: 'All Zones',
+        collectorName: 'Master Collector',
+        isAllZones: true,
+      };
+    }
+
+    const rule = (this.config.zoneRoutes || []).find((r) => r.id === ruleId);
+    if (!rule) {
+      throw new Error('Collector zone rule no longer exists.');
+    }
+    return {
+      ruleId: rule.id,
+      zone: rule.zone || 'General',
+      collectorName: rule.technicianName || 'Zone Collector',
+      isAllZones: false,
+    };
+  }
+
+  private isZoneScopedMatch(zone: string | undefined, targetZone: string): boolean {
+    const zLower = (zone || '').trim().toLowerCase();
+    const tLower = targetZone.trim().toLowerCase();
+    if (!tLower) return true;
+    return zLower === tLower || zLower.includes(tLower);
+  }
+
+  getCollectorPortalData(token: string): CollectorPortalData {
+    const scope = this.verifyCollectorToken(token);
+    const allInvoices = this.billingEngine.listInvoices();
+    const scopedInvoices = scope.isAllZones
+      ? allInvoices
+      : allInvoices.filter((inv) => this.isZoneScopedMatch(inv.zone, scope.zone));
+
+    const pendingInvoices = scopedInvoices.filter(
+      (i) => (i.status === 'unpaid' || i.status === 'partial') && i.balanceDue > 0
+    );
+    const paidInvoices = scopedInvoices.filter((i) => i.status === 'paid' || i.status === 'partial');
+    const todayIso = getBstDateIso();
+    const todayPrefix = todayIso;
+    const todayCollectedInvoices = paidInvoices.filter((i) => {
+      if (!i.paidAt) return false;
+      const bstDate = getBstDateKey(new Date(i.paidAt)) || i.paidAt.slice(0, 10);
+      return bstDate === todayPrefix;
+    });
+
+    const todayCollectedAmount = todayCollectedInvoices.reduce(
+      (sum, inv) => sum + (inv.paidAmount || 0),
+      0
+    );
+    const totalDueAmount = pendingInvoices.reduce(
+      (sum, inv) => sum + (inv.balanceDue || 0),
+      0
+    );
+
+    const allSubs = this.billingEngine.listSubscribers();
+    const scopedSubs = scope.isAllZones
+      ? allSubs
+      : allSubs.filter((s) => this.isZoneScopedMatch(s.zone, scope.zone));
+    const expiringSubscribers = scopedSubs.filter((s) => {
+      if (s.status === 'left') return false;
+      const rem = computeDaysUntilExpiry(s.expiryDate);
+      return rem !== null && rem <= 5;
+    });
+
+    return {
+      businessName:
+        this.config.trainerProfile?.businessName?.trim() || 'Fiber Internet ISP',
+      zone: scope.zone,
+      collectorName: scope.collectorName,
+      isAllZones: scope.isAllZones,
+      todayCollectedAmount,
+      todayCollectedCount: todayCollectedInvoices.length,
+      pendingInvoiceCount: pendingInvoices.length,
+      totalDueAmount,
+      invoices: pendingInvoices.slice(0, 200),
+      recentCollections: todayCollectedInvoices.slice(0, 25),
+      expiringSubscribers: expiringSubscribers.slice(0, 50),
+    };
+  }
+
+  async collectInvoiceViaCollectorPortal(
+    token: string,
+    params: {
+      invoiceId: string;
+      amount?: number;
+      method?: 'cash' | 'bkash' | 'nagad';
+      trxId?: string;
+      notes?: string;
+    }
+  ): Promise<{ portal: CollectorPortalData; collectedInvoiceNo: string; mikrotikMessage?: string }> {
+    const scope = this.verifyCollectorToken(token);
+    const inv = this.billingEngine.getInvoiceById(params.invoiceId);
+    if (!inv) {
+      throw new Error('Invoice not found.');
+    }
+    if (!scope.isAllZones && !this.isZoneScopedMatch(inv.zone, scope.zone)) {
+      throw new Error('Forbidden: this invoice belongs to another zone.');
+    }
+    const cleanMethod =
+      params.method === 'bkash' || params.method === 'nagad' ? params.method : 'cash';
+    const collectAmount =
+      params.amount && Number.isFinite(Number(params.amount)) && Number(params.amount) > 0
+        ? Math.round(Number(params.amount))
+        : inv.balanceDue;
+
+    const result = await this.billingEngine.collectInvoicePayment(inv.id, {
+      amount: collectAmount,
+      method: cleanMethod,
+      collectorName: `${scope.collectorName} (Field)`,
+      trxId: params.trxId,
+      notes: params.notes,
+    });
+    this.log(
+      'SYSTEM',
+      'info',
+      `[Field Collector] ${scope.collectorName} collected ৳${collectAmount} (${cleanMethod}) for ${inv.invoiceNo} (${inv.username})`
+    );
+    return {
+      portal: this.getCollectorPortalData(token),
+      collectedInvoiceNo: result.invoice.invoiceNo,
+      ...(result.mikrotikMessage ? { mikrotikMessage: result.mikrotikMessage } : {}),
+    };
+  }
+
+  getCollectorInvoicePdf(
+    token: string,
+    invoiceId: string
+  ): { filename: string; buffer: Buffer } {
+    const scope = this.verifyCollectorToken(token);
+    const inv = this.billingEngine.getInvoiceById(invoiceId);
+    if (!inv) {
+      throw new Error('Invoice not found.');
+    }
+    if (!scope.isAllZones && !this.isZoneScopedMatch(inv.zone, scope.zone)) {
+      throw new Error('Forbidden: invoice is outside your assigned collector zone.');
+    }
+    return this.getBillingInvoicePdf(inv.id);
   }
 
   getPublicBookingData(): PublicBookingPageData {
@@ -5878,7 +7379,10 @@ export class VoiceAgentManager {
     });
   }
 
-  async runSmartReminderFunnel(manualTrigger = false): Promise<{
+  async runSmartReminderFunnel(
+    manualTrigger = false,
+    origin?: string
+  ): Promise<{
     scanned: number;
     waSent: number;
     smsSent: number;
@@ -5897,6 +7401,8 @@ export class VoiceAgentManager {
     const smsDays = msgCfg?.reminderSmsDaysBefore ?? 1;
     const todayKey = getBstDateKey(new Date()) || new Date().toISOString().slice(0, 10);
     const sentMap = this.loadFunnelSentMap();
+    const baseUrl = (origin || process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    const business = this.config.trainerProfile?.businessName?.trim() || 'ISP Billing';
 
     const pool: Array<{
       name: string;
@@ -5909,6 +7415,26 @@ export class VoiceAgentManager {
       packageName?: string;
     }> = [];
     const seen = new Set<string>();
+
+    for (const sub of this.billingEngine.listSubscribers()) {
+      if (!sub.phoneNumber || sub.status === 'suspended' || sub.status === 'left') continue;
+      if (isPhoneInDndList(sub.phoneNumber, this.config.dndNumbers)) continue;
+      const pk = normalizePhoneKey(sub.phoneNumber);
+      if (pk.length < 8 || seen.has(pk)) continue;
+      seen.add(pk);
+      const netMonthly = Math.max(0, (sub.monthlyFee || 0) - (sub.discount || 0));
+      const payable = Math.max(sub.dueAmount || 0, netMonthly);
+      pool.push({
+        name: sub.name,
+        username: sub.username,
+        phoneNumber: sub.phoneNumber,
+        expiredDate: sub.expiryDate,
+        remainingDays: computeDaysUntilExpiry(sub.expiryDate),
+        status: sub.status,
+        billAmount: payable > 0 ? String(payable) : undefined,
+        packageName: sub.packageName,
+      });
+    }
 
     for (const c of this.smartIspCustomers) {
       if (!c.phoneNumber || c.status === 'disabled') continue;
@@ -5960,6 +7486,15 @@ export class VoiceAgentManager {
         voiceDueCount++;
       }
       const pk = normalizePhoneKey(item.phoneNumber);
+      const portalPayUrl =
+        baseUrl && item.username
+          ? `${baseUrl}/?portal=${encodeURIComponent(this.tenantUid)}&user=${encodeURIComponent(item.username)}`
+          : '';
+      const portalLine = portalPayUrl ? `\nঅনলাইন পেমেন্ট: ${portalPayUrl}` : '';
+      const preExpiryText =
+        portalPayUrl
+          ? `প্রিয় ${item.name} (${item.username}), আপনার ইন্টারনেট সংযোগের মেয়াদ ${item.expiredDate} তারিখে শেষ হবে${rem !== null && rem >= 0 ? ` (${rem} দিন বাকি)` : ''}। বিল ৳${item.billAmount || 'নির্ধারিত'} পরিশোধ করে সংযোগ সচল রাখুন।${portalLine}\n— ${business}`
+          : undefined;
 
       if (
         waReady &&
@@ -5976,13 +7511,17 @@ export class VoiceAgentManager {
               phoneNumber: item.phoneNumber,
               customerName: item.name,
               username: item.username,
-              templateKind: 'payment',
-              templateCtx: {
-                packageName: item.packageName,
-                bill: item.billAmount,
-                due: item.billAmount,
-                expiredDate: item.expiredDate,
-              },
+              ...(preExpiryText
+                ? { text: preExpiryText }
+                : {
+                    templateKind: 'payment',
+                    templateCtx: {
+                      packageName: item.packageName,
+                      bill: item.billAmount,
+                      due: item.billAmount,
+                      expiredDate: item.expiredDate,
+                    },
+                  }),
             });
             if (log.status === 'sent') {
               sentMap[dedupKey] = new Date().toISOString();
@@ -6010,13 +7549,17 @@ export class VoiceAgentManager {
               phoneNumber: item.phoneNumber,
               customerName: item.name,
               username: item.username,
-              templateKind: 'payment',
-              templateCtx: {
-                packageName: item.packageName,
-                bill: item.billAmount,
-                due: item.billAmount,
-                expiredDate: item.expiredDate,
-              },
+              ...(preExpiryText
+                ? { text: preExpiryText }
+                : {
+                    templateKind: 'payment',
+                    templateCtx: {
+                      packageName: item.packageName,
+                      bill: item.billAmount,
+                      due: item.billAmount,
+                      expiredDate: item.expiredDate,
+                    },
+                  }),
             });
             if (log.status === 'sent') {
               sentMap[dedupKey] = new Date().toISOString();
@@ -8509,6 +10052,44 @@ export class VoiceAgentManager {
 
     // Standalone ISP Billing Cycle Scheduler (expiry check + auto invoice generation + grace suspension)
     void this.billingEngine.runCycleSchedulerTick().catch(() => {});
+
+    // Scheduled MikroTik PPPoE Auto-Import & Router Edit Sync
+    const mkCfg = this.config.mikrotik;
+    if (
+      mkCfg?.enabled &&
+      mkCfg?.autoImportEnabled &&
+      mkCfg.host &&
+      mkCfg.username &&
+      mkCfg.password &&
+      !this.mikrotikAutoImportInFlight
+    ) {
+      const intervalMin = Math.max(
+        5,
+        Math.min(1440, Number(mkCfg.autoImportIntervalMinutes) || 15)
+      );
+      const lastMkMs = mkCfg.lastAutoImportAt
+        ? Date.parse(mkCfg.lastAutoImportAt)
+        : 0;
+      const refMkMs = Math.max(
+        Number.isFinite(lastMkMs) ? lastMkMs : 0,
+        this.lastMikrotikAutoImportMs
+      );
+      if (!refMkMs || Date.now() - refMkMs >= intervalMin * 60_000) {
+        this.lastMikrotikAutoImportMs = Date.now();
+        this.mikrotikAutoImportInFlight = true;
+        void this.runMikrotikAutoImport()
+          .catch((err) => {
+            this.log(
+              'SYSTEM',
+              'warn',
+              `Scheduled MikroTik PPPoE auto-import failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+          })
+          .finally(() => {
+            this.mikrotikAutoImportInFlight = false;
+          });
+      }
+    }
 
     // Automatic scheduled callback execution (even when campaign itself is idle/completed)
     if (

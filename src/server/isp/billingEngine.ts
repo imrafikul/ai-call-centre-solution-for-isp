@@ -49,6 +49,7 @@ import {
   changeMikrotikPppoeProfile,
   deleteMikrotikSecret,
   fetchMikrotikActiveSessions,
+  fetchMikrotikProfileDetails,
   fetchMikrotikSecrets,
   setMikrotikSecretDisabled,
   upsertMikrotikSecret,
@@ -56,7 +57,7 @@ import {
 
 export interface BillingEngineCallbacks {
   getBusinessName: () => string;
-  getMikrotikConfig: () => MikrotikConfig;
+  getMikrotikConfig: (routerId?: string, zone?: string) => MikrotikConfig;
   getIspPackages: () => IspPackageItem[];
   getSmartIspCustomers: () => SmartIspCustomerRecord[];
   syncSmartIspRecords: (merged: SmartIspCustomerRecord[]) => void;
@@ -480,6 +481,10 @@ export class IspBillingEngine {
         input.assignedResellerName !== undefined
           ? input.assignedResellerName
           : existing?.assignedResellerName,
+      routerId:
+        input.routerId !== undefined
+          ? String(input.routerId || '').trim().slice(0, 64) || undefined
+          : existing?.routerId,
       mikrotikProfile:
         String(
           input.mikrotikProfile ||
@@ -515,11 +520,14 @@ export class IspBillingEngine {
     }
 
     let mikrotikMessage: string | undefined;
-    const mk = this.cb.getMikrotikConfig();
+    const mk = this.cb.getMikrotikConfig(record.routerId, record.zone);
     if (input.syncMikrotik && mk.enabled && record.connectionType === 'pppoe') {
       try {
         const res = await upsertMikrotikSecret(mk, {
           username: record.username,
+          ...(existing && existing.username !== record.username
+            ? { previousUsername: existing.username }
+            : {}),
           password: record.pppoePassword || record.username,
           profile:
             record.status === 'suspended' && this.settings.expiredMikrotikProfile
@@ -528,8 +536,8 @@ export class IspBillingEngine {
           service: 'pppoe',
           disabled: record.status === 'suspended' || record.status === 'left',
           comment: `${record.customerCode} | ${record.name} | ${record.phoneNumber} | ${record.zone}`,
-          callerId: record.macAddress || undefined,
-          remoteAddress: record.ipAddress || undefined,
+          callerId: existing ? record.macAddress || '' : record.macAddress || undefined,
+          remoteAddress: existing ? record.ipAddress || '' : record.ipAddress || undefined,
         });
         mikrotikMessage = res.message;
       } catch (err) {
@@ -556,7 +564,7 @@ export class IspBillingEngine {
     );
 
     let mikrotikMessage: string | undefined;
-    const mk = this.cb.getMikrotikConfig();
+    const mk = this.cb.getMikrotikConfig(target.routerId, target.zone);
     if (removeFromMikrotik && mk.enabled && target.username) {
       try {
         const res = await deleteMikrotikSecret(mk, target.username);
@@ -589,7 +597,7 @@ export class IspBillingEngine {
     );
 
     let mikrotikMessage: string | undefined;
-    const mk = this.cb.getMikrotikConfig();
+    const mk = this.cb.getMikrotikConfig(sub.routerId, sub.zone);
     if (syncMikrotik && mk.enabled && sub.connectionType === 'pppoe') {
       try {
         if (targetStatus === 'active') {
@@ -627,7 +635,7 @@ export class IspBillingEngine {
   async syncSubscriberToMikrotik(id: string): Promise<string> {
     const sub = this.subscribers.find((s) => s.id === id);
     if (!sub) throw new Error('Subscriber not found.');
-    const mk = this.cb.getMikrotikConfig();
+    const mk = this.cb.getMikrotikConfig(sub.routerId, sub.zone);
     if (!mk.enabled) {
       throw new Error('Enable MikroTik RouterOS integration in Configuration first.');
     }
@@ -647,11 +655,11 @@ export class IspBillingEngine {
     return res.message;
   }
 
-  async refreshMikrotikSessions(): Promise<{
+  async refreshMikrotikSessions(routerId?: string): Promise<{
     onlineCount: number;
     sessions: MikrotikActiveSessionSummary[];
   }> {
-    const mk = this.cb.getMikrotikConfig();
+    const mk = this.cb.getMikrotikConfig(routerId);
     if (!mk.enabled) {
       throw new Error('MikroTik RouterOS integration is not enabled.');
     }
@@ -690,28 +698,101 @@ export class IspBillingEngine {
     return { onlineCount: sessions.length, sessions };
   }
 
-  async importFromMikrotik(defaultPackageId?: string): Promise<{
+  async importFromMikrotik(
+    optionsOrDefaultPackageId?:
+      | string
+      | {
+          defaultPackageId?: string;
+          updateExisting?: boolean;
+          importProfilesAsPackages?: boolean;
+          routerId?: string;
+        }
+  ): Promise<{
     imported: number;
+    updated: number;
     skipped: number;
+    packagesCreated: number;
     totalMikrotikSecrets: number;
   }> {
-    const mk = this.cb.getMikrotikConfig();
+    const opts =
+      typeof optionsOrDefaultPackageId === 'string'
+        ? { defaultPackageId: optionsOrDefaultPackageId }
+        : optionsOrDefaultPackageId || {};
+    const mk = this.cb.getMikrotikConfig(opts.routerId);
     if (!mk.enabled) {
       throw new Error('Enable MikroTik RouterOS integration in Configuration first.');
     }
-    const [secrets, activeSessions] = await Promise.all([
+    const [secrets, activeSessions, mkProfiles] = await Promise.all([
       fetchMikrotikSecrets(mk),
       fetchMikrotikActiveSessions(mk).catch(() => []),
+      opts.importProfilesAsPackages !== false
+        ? fetchMikrotikProfileDetails(mk).catch(() => [])
+        : Promise.resolve([]),
     ]);
+
+    let packagesCreated = 0;
+    if (opts.importProfilesAsPackages !== false && mkProfiles.length > 0) {
+      const nextPackages = [...this.packages];
+      const nowIsoPkg = new Date().toISOString();
+      for (const prof of mkProfiles) {
+        const pName = prof.name.trim();
+        if (
+          !pName ||
+          pName === 'default' ||
+          pName === 'default-encryption' ||
+          (this.settings.expiredMikrotikProfile &&
+            pName.toLowerCase() ===
+              this.settings.expiredMikrotikProfile.trim().toLowerCase())
+        ) {
+          continue;
+        }
+        const existsPkg = nextPackages.some(
+          (p) =>
+            p.mikrotikProfile.trim().toLowerCase() === pName.toLowerCase() ||
+            p.name.trim().toLowerCase() === pName.toLowerCase()
+        );
+        if (!existsPkg) {
+          const mbpsMatch =
+            pName.match(/(\d+)\s*m/i) ||
+            (prof.rateLimit || '').match(/(\d+)\s*m/i);
+          const speedVal = mbpsMatch ? `${mbpsMatch[1]} Mbps` : '10 Mbps';
+          const estPrice = mbpsMatch
+            ? Math.max(400, Math.min(5000, Number(mbpsMatch[1]) * 50))
+            : 500;
+          nextPackages.push({
+            id: crypto.randomBytes(4).toString('hex'),
+            name: pName,
+            speedMbps: speedVal,
+            monthlyPrice: estPrice,
+            resellerPrice: Math.round(estPrice * 0.8),
+            setupFee: 0,
+            mikrotikProfile: pName,
+            graceDays: this.settings.defaultGraceDays ?? 3,
+            vatPercent: 0,
+            features: prof.rateLimit ? `Rate: ${prof.rateLimit}` : 'Auto-imported from MikroTik',
+            active: true,
+            createdAt: nowIsoPkg,
+            updatedAt: nowIsoPkg,
+          });
+          packagesCreated++;
+        }
+      }
+      if (packagesCreated > 0) {
+        this.packages = saveBillingPackages(this.tenantUid, nextPackages);
+      }
+    }
+
     const activeByName = new Map<string, MikrotikActiveSessionSummary>();
     for (const a of activeSessions) activeByName.set(a.name.trim().toLowerCase(), a);
 
-    const existingUsers = new Set(
-      this.subscribers.map((s) => s.username.trim().toLowerCase())
-    );
+    const existingByUser = new Map<string, number>();
+    this.subscribers.forEach((s, idx) => {
+      existingByUser.set(s.username.trim().toLowerCase(), idx);
+    });
+
     const fallbackPkg =
-      (defaultPackageId
-        ? this.packages.find((p) => p.id === defaultPackageId)
+      (opts.defaultPackageId
+        ? this.packages.find((p) => p.id === opts.defaultPackageId)
         : undefined) || this.packages[0];
 
     const todayIso = getBstDateIso();
@@ -722,17 +803,18 @@ export class IspBillingEngine {
     );
     const nowIso = new Date().toISOString();
     let imported = 0;
+    let updated = 0;
     let skipped = 0;
     const currentList = [...this.subscribers];
 
     for (const sec of secrets) {
       const userLower = sec.name.trim().toLowerCase();
-      if (!userLower || existingUsers.has(userLower)) {
+      if (!userLower) {
         skipped++;
         continue;
       }
-      existingUsers.add(userLower);
 
+      const active = activeByName.get(userLower);
       const pkgMatch =
         this.packages.find(
           (p) =>
@@ -740,14 +822,75 @@ export class IspBillingEngine {
             p.name.trim().toLowerCase() === sec.profile.toLowerCase()
         ) || fallbackPkg;
 
-      const active = activeByName.get(userLower);
+      const existingIdx = existingByUser.get(userLower);
+      if (existingIdx !== undefined) {
+        if (opts.updateExisting) {
+          const prevSub = currentList[existingIdx];
+          const nextOnline: 'online' | 'offline' = active ? 'online' : 'offline';
+          const nextIp = active?.address || sec.remoteAddress || prevSub.ipAddress || '';
+          const nextMac = active?.callerId || sec.callerId || prevSub.macAddress || '';
+          const isExpiredProfile =
+            Boolean(this.settings.expiredMikrotikProfile) &&
+            sec.profile.trim().toLowerCase() ===
+              this.settings.expiredMikrotikProfile.trim().toLowerCase();
+          const nextStatus: BillingSubscriberStatus = sec.disabled || isExpiredProfile
+            ? 'suspended'
+            : prevSub.status === 'suspended'
+              ? 'active'
+              : prevSub.status;
+          const nextProfile = isExpiredProfile
+            ? prevSub.mikrotikProfile
+            : sec.profile || prevSub.mikrotikProfile;
+
+          const hasChanges =
+            prevSub.onlineStatus !== nextOnline ||
+            prevSub.uptime !== active?.uptime ||
+            (nextIp && prevSub.ipAddress !== nextIp) ||
+            (nextMac && prevSub.macAddress !== nextMac) ||
+            (sec.password && prevSub.pppoePassword !== sec.password) ||
+            (nextProfile && prevSub.mikrotikProfile !== nextProfile) ||
+            prevSub.status !== nextStatus;
+
+          if (hasChanges) {
+            currentList[existingIdx] = {
+              ...prevSub,
+              ...(sec.password ? { pppoePassword: sec.password } : {}),
+              ...(nextProfile ? { mikrotikProfile: nextProfile } : {}),
+              ...(pkgMatch && !isExpiredProfile && pkgMatch.id !== prevSub.packageId
+                ? {
+                    packageId: pkgMatch.id,
+                    packageName: pkgMatch.name,
+                    monthlyFee: pkgMatch.monthlyPrice,
+                  }
+                : {}),
+              ipAddress: nextIp,
+              macAddress: nextMac,
+              status: nextStatus,
+              onlineStatus: nextOnline,
+              uptime: active?.uptime,
+              updatedAt: nowIso,
+            };
+            updated++;
+          } else {
+            skipped++;
+          }
+        } else {
+          skipped++;
+        }
+        continue;
+      }
+      existingByUser.set(userLower, 0);
+
       const phoneMatch = (sec.comment || '').match(/(?:\+?88)?(01[3-9]\d{8})/);
       const phone = phoneMatch ? phoneMatch[1] : '01700000000';
 
       const sub: BillingSubscriber = {
         id: crypto.randomBytes(5).toString('hex'),
         customerCode: generateNextCustomerCode(currentList),
-        name: sec.comment && !/^01\d+$/.test(sec.comment) ? sec.comment.slice(0, 60) : sec.name,
+        name:
+          sec.comment && !/^01\d+$/.test(sec.comment)
+            ? sec.comment.split('|')[1]?.trim() || sec.comment.slice(0, 60)
+            : sec.name,
         username: sec.name,
         pppoePassword: sec.password || sec.name,
         connectionType: 'pppoe',
@@ -766,10 +909,15 @@ export class IspBillingEngine {
         status: sec.disabled ? 'suspended' : 'active',
         dueAmount: 0,
         advanceBalance: 0,
+        ...(opts.routerId && opts.routerId !== 'primary'
+          ? { routerId: opts.routerId }
+          : {}),
         mikrotikProfile: sec.profile || pkgMatch?.mikrotikProfile || 'default',
         onlineStatus: active ? 'online' : 'offline',
         uptime: active?.uptime,
-        notes: sec.comment ? `Imported from MikroTik: ${sec.comment}` : 'Imported from MikroTik',
+        notes: sec.comment
+          ? `Imported from MikroTik: ${sec.comment}`
+          : 'Imported from MikroTik',
         createdAt: nowIso,
         updatedAt: nowIso,
       };
@@ -777,12 +925,69 @@ export class IspBillingEngine {
       imported++;
     }
 
-    if (imported > 0) {
+    if (imported > 0 || updated > 0 || packagesCreated > 0) {
       this.subscribers = saveBillingSubscribers(this.tenantUid, currentList);
       this.persistAndNotify(true);
     }
 
-    return { imported, skipped, totalMikrotikSecrets: secrets.length };
+    return {
+      imported,
+      updated,
+      skipped,
+      packagesCreated,
+      totalMikrotikSecrets: secrets.length,
+    };
+  }
+
+  syncDirectMikrotikSecretEdit(params: {
+    previousUsername?: string;
+    username: string;
+    password?: string;
+    profile?: string;
+    disabled?: boolean;
+    callerId?: string;
+    remoteAddress?: string;
+  }): BillingSubscriber | null {
+    const targetKey = (params.previousUsername || params.username).trim().toLowerCase();
+    const idx = this.subscribers.findIndex(
+      (s) => s.username.trim().toLowerCase() === targetKey
+    );
+    if (idx === -1) return null;
+    const prev = this.subscribers[idx];
+    const pkgMatch = params.profile
+      ? this.packages.find(
+          (p) =>
+            p.mikrotikProfile.trim().toLowerCase() === params.profile!.trim().toLowerCase() ||
+            p.name.trim().toLowerCase() === params.profile!.trim().toLowerCase()
+        )
+      : undefined;
+    const updatedSub: BillingSubscriber = {
+      ...prev,
+      username: params.username.trim(),
+      ...(params.password !== undefined && params.password.trim()
+        ? { pppoePassword: params.password.trim() }
+        : {}),
+      ...(params.profile ? { mikrotikProfile: params.profile.trim() } : {}),
+      ...(pkgMatch
+        ? {
+            packageId: pkgMatch.id,
+            packageName: pkgMatch.name,
+            monthlyFee: pkgMatch.monthlyPrice,
+          }
+        : {}),
+      ...(typeof params.disabled === 'boolean'
+        ? { status: params.disabled ? 'suspended' : 'active' }
+        : {}),
+      ...(params.callerId !== undefined ? { macAddress: params.callerId.trim() } : {}),
+      ...(params.remoteAddress !== undefined
+        ? { ipAddress: params.remoteAddress.trim() }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    const next = this.subscribers.map((s, i) => (i === idx ? updatedSub : s));
+    this.subscribers = saveBillingSubscribers(this.tenantUid, next);
+    this.persistAndNotify(true);
+    return updatedSub;
   }
 
   importFromSmartIspDirectory(): { imported: number; skipped: number } {
@@ -867,6 +1072,495 @@ export class IspBillingEngine {
     }
 
     return { imported, skipped };
+  }
+
+  private parseCsvRows(csvText: string): string[][] {
+    const cleanText = String(csvText || '').replace(/^\uFEFF/, '');
+    const rows: string[][] = [];
+    let currentRow: string[] = [];
+    let currentVal = '';
+    let inQuotes = false;
+
+    for (let i = 0; i < cleanText.length; i++) {
+      const ch = cleanText[i];
+      const next = cleanText[i + 1];
+      if (inQuotes) {
+        if (ch === '"' && next === '"') {
+          currentVal += '"';
+          i++;
+        } else if (ch === '"') {
+          inQuotes = false;
+        } else {
+          currentVal += ch;
+        }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        currentRow.push(currentVal.trim());
+        currentVal = '';
+      } else if (ch === '\r' && next === '\n') {
+        currentRow.push(currentVal.trim());
+        if (currentRow.some((c) => c !== '')) rows.push(currentRow);
+        currentRow = [];
+        currentVal = '';
+        i++;
+      } else if (ch === '\n' || ch === '\r') {
+        currentRow.push(currentVal.trim());
+        if (currentRow.some((c) => c !== '')) rows.push(currentRow);
+        currentRow = [];
+        currentVal = '';
+      } else {
+        currentVal += ch;
+      }
+    }
+    if (currentVal.length > 0 || currentRow.length > 0) {
+      currentRow.push(currentVal.trim());
+      if (currentRow.some((c) => c !== '')) rows.push(currentRow);
+    }
+    return rows;
+  }
+
+  private normalizeImportedExpiryDate(
+    rawExpiry: string,
+    rawRemDays: string,
+    todayIso: string
+  ): string {
+    const expClean = String(rawExpiry || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}/.test(expClean)) {
+      return expClean.slice(0, 10);
+    }
+    const dmy = expClean.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+    if (dmy) {
+      const day = dmy[1].padStart(2, '0');
+      const mon = dmy[2].padStart(2, '0');
+      const yr = dmy[3].length === 2 ? `20${dmy[3]}` : dmy[3];
+      return `${yr}-${mon}-${day}`;
+    }
+    const remMatch = String(rawRemDays || '').trim().match(/^-?\d+/);
+    if (remMatch) {
+      const days = Math.max(-365, Math.min(3650, Number(remMatch[0])));
+      const baseMs = Date.parse(`${todayIso}T00:00:00Z`);
+      if (Number.isFinite(baseMs)) {
+        return new Date(baseMs + days * 86_400_000).toISOString().slice(0, 10);
+      }
+    }
+    return addMonthsToDateIso(todayIso, 1, this.settings.defaultBillingDay);
+  }
+
+  async importSubscribersFromCsv(params: {
+    csvText: string;
+    defaultPackageId?: string;
+    updateExisting?: boolean;
+    importMissingPackages?: boolean;
+    syncMikrotik?: boolean;
+    zoneOverride?: string;
+    routerId?: string;
+  }): Promise<{
+    totalRows: number;
+    imported: number;
+    updated: number;
+    skipped: number;
+    packagesCreated: number;
+    mikrotikSynced: number;
+    errors: string[];
+  }> {
+    const rawCsv = String(params.csvText || '');
+    if (!rawCsv.trim()) {
+      throw new Error('CSV content is empty.');
+    }
+    if (rawCsv.length > 2 * 1024 * 1024) {
+      throw new Error('CSV file is too large (max 2 MB per import).');
+    }
+
+    const matrix = this.parseCsvRows(rawCsv);
+    if (matrix.length < 2) {
+      throw new Error('CSV must include a header row and at least one subscriber row.');
+    }
+
+    const headers = matrix[0].map((h) => h.toLowerCase().replace(/[^a-z0-9]/g, ''));
+    const dataRows = matrix.slice(1, 2001);
+
+    const findCol = (aliases: string[]): number => {
+      for (const alias of aliases) {
+        const idx = headers.indexOf(alias);
+        if (idx !== -1) return idx;
+      }
+      for (const alias of aliases) {
+        const idx = headers.findIndex((h) => h.includes(alias));
+        if (idx !== -1) return idx;
+      }
+      return -1;
+    };
+
+    const colUser = findCol(['cid', 'username', 'pppoe', 'pppoeusername', 'userid', 'clientid']);
+    const colName = findCol(['name', 'customername', 'subscribername', 'clientname', 'fullname']);
+    const colPhone = findCol(['mobile', 'phone', 'phonenumber', 'contact', 'cell']);
+    const colPkg = findCol(['package', 'packagename', 'plan', 'profile', 'speed']);
+    const colFee = findCol(['monthlyfee', 'fee', 'price', 'bill', 'amount', 'monthlyprice']);
+    const colExpiry = findCol(['expirydate', 'expiry', 'expiredate', 'expired', 'validuntil']);
+    const colRemDays = findCol(['rdays', 'remainingdays', 'remdays', 'days']);
+    const colZone = findCol(['zone', 'area', 'sector', 'pop']);
+    const colAddr = findCol(['address', 'location', 'road', 'house']);
+    const colIp = findCol(['ip', 'ipaddress', 'remoteaddress']);
+    const colMac = findCol(['macaddress', 'mac', 'callerid']);
+    const colOnu = findCol(['onuserial', 'onu', 'onumac']);
+    const colOlt = findCol(['oltport', 'olt', 'pon']);
+    const colStatus = findCol(['status', 'state']);
+    const colDue = findCol(['due', 'dueamount', 'balance']);
+    const colPass = findCol(['password', 'pppoepassword', 'pass']);
+    const colNid = findCol(['nid', 'nationalid']);
+
+    if (colName === -1 && colUser === -1) {
+      throw new Error(
+        'Could not detect Name or Username/C.ID column in CSV header.'
+      );
+    }
+
+    const todayIso = getBstDateIso();
+    const nowIso = new Date().toISOString();
+    const list = [...this.subscribers];
+    const nextPackages = [...this.packages];
+    const fallbackPkg =
+      (params.defaultPackageId
+        ? nextPackages.find((p) => p.id === params.defaultPackageId)
+        : undefined) || nextPackages[0];
+
+    const indexByUser = new Map<string, number>();
+    list.forEach((s, i) => {
+      if (s.username) indexByUser.set(s.username.trim().toLowerCase(), i);
+    });
+
+    let imported = 0;
+    let updated = 0;
+    let skipped = 0;
+    let packagesCreated = 0;
+    const errors: string[] = [];
+    const importedForMk: BillingSubscriber[] = [];
+
+    for (let rIdx = 0; rIdx < dataRows.length; rIdx++) {
+      const row = dataRows[rIdx];
+      const getVal = (colIdx: number) =>
+        colIdx >= 0 && colIdx < row.length ? String(row[colIdx] || '').trim() : '';
+
+      const rawName = getVal(colName);
+      const rawUser = getVal(colUser);
+      const rawPhone = getVal(colPhone);
+      const cleanPhone = rawPhone.replace(/[^\d+]/g, '').slice(0, 24) || '01700000000';
+      const fallbackUser =
+        rawUser ||
+        (cleanPhone !== '01700000000'
+          ? `user_${cleanPhone.slice(-8)}`
+          : rawName.toLowerCase().replace(/[^a-z0-9]+/g, '_'));
+      const username = fallbackUser.replace(/\s+/g, '_').slice(0, 80);
+      const name = (rawName || username).slice(0, 120);
+
+      if (!username || username === '-') {
+        skipped++;
+        continue;
+      }
+
+      const rawPkg = getVal(colPkg);
+      const rawFee = getVal(colFee);
+      const parsedFeeNum = Number(rawFee.replace(/[^\d.]/g, ''));
+      const pkgNumFromName = rawPkg.match(/(\d{3,4})\b/);
+      const derivedFee =
+        Number.isFinite(parsedFeeNum) && parsedFeeNum > 0
+          ? Math.round(parsedFeeNum)
+          : pkgNumFromName
+            ? Math.round(Number(pkgNumFromName[1]))
+            : undefined;
+
+      let matchedPkg = rawPkg
+        ? nextPackages.find(
+            (p) =>
+              p.name.trim().toLowerCase() === rawPkg.toLowerCase() ||
+              p.mikrotikProfile.trim().toLowerCase() === rawPkg.toLowerCase()
+          )
+        : undefined;
+
+      if (
+        !matchedPkg &&
+        rawPkg &&
+        params.importMissingPackages !== false
+      ) {
+        const feeToUse = derivedFee || 500;
+        const speedMatch = rawPkg.match(/(\d+)\s*m/i);
+        const createdPkg: BillingPackage = {
+          id: crypto.randomBytes(4).toString('hex'),
+          name: rawPkg.slice(0, 80),
+          speedMbps: speedMatch ? `${speedMatch[1]} Mbps` : '10 Mbps',
+          monthlyPrice: feeToUse,
+          resellerPrice: Math.round(feeToUse * 0.8),
+          setupFee: 0,
+          mikrotikProfile: rawPkg.slice(0, 80),
+          graceDays: this.settings.defaultGraceDays ?? 3,
+          vatPercent: 0,
+          features: 'Imported from CSV',
+          active: true,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        nextPackages.push(createdPkg);
+        matchedPkg = createdPkg;
+        packagesCreated++;
+      }
+
+      const pkg = matchedPkg || fallbackPkg;
+      const monthlyFee = derivedFee || pkg?.monthlyPrice || 500;
+      const expiryDate = this.normalizeImportedExpiryDate(
+        getVal(colExpiry),
+        getVal(colRemDays),
+        todayIso
+      );
+      const rawStatus = getVal(colStatus).toLowerCase();
+      const status: BillingSubscriberStatus =
+        rawStatus.includes('susp') || rawStatus.includes('disab') || rawStatus === 'off'
+          ? 'suspended'
+          : rawStatus.includes('exp')
+            ? 'expired'
+            : rawStatus.includes('left')
+              ? 'left'
+              : colRemDays >= 0 &&
+                  getVal(colRemDays) === '0' &&
+                  !rawStatus.includes('act')
+                ? 'expired'
+                : 'active';
+
+      const rawDue = Number(getVal(colDue).replace(/[^\d.]/g, ''));
+      const dueAmount = Number.isFinite(rawDue) && rawDue > 0 ? Math.round(rawDue) : 0;
+      const zone =
+        (params.zoneOverride?.trim() || getVal(colZone) || 'General').slice(0, 80);
+      const address = getVal(colAddr).slice(0, 240);
+      const ipAddress = getVal(colIp).slice(0, 64);
+      const macAddress = getVal(colMac).slice(0, 64);
+      const onuSerial = getVal(colOnu).slice(0, 64);
+      const oltPort = getVal(colOlt).slice(0, 64);
+      const pppoePassword = (getVal(colPass) || username).slice(0, 80);
+      const nid = getVal(colNid).slice(0, 40);
+
+      const userKey = username.toLowerCase();
+      const existingIdx = indexByUser.get(userKey);
+
+      if (existingIdx !== undefined) {
+        if (!params.updateExisting) {
+          skipped++;
+          continue;
+        }
+        const prev = list[existingIdx];
+        if (
+          params.zoneOverride &&
+          (prev.zone || '').trim().toLowerCase() !== params.zoneOverride.trim().toLowerCase()
+        ) {
+          errors.push(`Row ${rIdx + 2} (${username}): skipped outside reseller zone.`);
+          skipped++;
+          continue;
+        }
+        const updatedRecord: BillingSubscriber = {
+          ...prev,
+          name: name || prev.name,
+          phoneNumber: cleanPhone !== '01700000000' ? cleanPhone : prev.phoneNumber,
+          zone: zone || prev.zone,
+          ...(address ? { address } : {}),
+          ...(nid ? { nid } : {}),
+          ...(pkg ? { packageId: pkg.id, packageName: pkg.name } : {}),
+          monthlyFee,
+          ...(ipAddress ? { ipAddress } : {}),
+          ...(macAddress ? { macAddress } : {}),
+          ...(onuSerial ? { onuSerial } : {}),
+          ...(oltPort ? { oltPort } : {}),
+          ...(params.routerId ? { routerId: params.routerId } : {}),
+          mikrotikProfile: pkg?.mikrotikProfile || prev.mikrotikProfile,
+          expiryDate,
+          status,
+          ...(dueAmount > 0 ? { dueAmount } : {}),
+          updatedAt: nowIso,
+        };
+        list[existingIdx] = updatedRecord;
+        updated++;
+        if (params.syncMikrotik) importedForMk.push(updatedRecord);
+        continue;
+      }
+
+      const created: BillingSubscriber = {
+        id: crypto.randomBytes(5).toString('hex'),
+        customerCode: generateNextCustomerCode(list),
+        name,
+        username,
+        pppoePassword,
+        connectionType: 'pppoe',
+        packageId: pkg?.id,
+        packageName: pkg?.name || rawPkg || 'Standard',
+        monthlyFee,
+        discount: 0,
+        setupFee: 0,
+        phoneNumber: cleanPhone,
+        nid,
+        address,
+        zone,
+        ipAddress,
+        macAddress,
+        onuSerial,
+        oltPort,
+        billingCycle: this.settings.defaultBillingCycle,
+        billingDay: this.settings.defaultBillingDay,
+        expiryDate,
+        status,
+        dueAmount,
+        advanceBalance: 0,
+        ...(params.routerId ? { routerId: params.routerId } : {}),
+        mikrotikProfile: pkg?.mikrotikProfile || rawPkg || 'default',
+        onlineStatus: 'unknown',
+        notes: 'Imported via CSV',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      list.unshift(created);
+      indexByUser.set(userKey, 0);
+      // Re-index existing positions shifted by unshift is unnecessary since we only check presence unless duplicate in same CSV; update map cleanly:
+      for (const [k, idxVal] of indexByUser.entries()) {
+        if (k !== userKey) indexByUser.set(k, idxVal + 1);
+      }
+      imported++;
+      if (params.syncMikrotik) importedForMk.push(created);
+    }
+
+    if (packagesCreated > 0) {
+      this.packages = saveBillingPackages(this.tenantUid, nextPackages);
+    }
+    if (imported > 0 || updated > 0) {
+      this.subscribers = saveBillingSubscribers(this.tenantUid, list);
+      this.persistAndNotify(true);
+    }
+
+    let mikrotikSynced = 0;
+    if (params.syncMikrotik && importedForMk.length > 0) {
+      for (const sub of importedForMk.slice(0, 50)) {
+        try {
+          await this.syncSubscriberToMikrotik(sub.id);
+          mikrotikSynced++;
+        } catch (err) {
+          errors.push(
+            `MikroTik push (${sub.username}): ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
+      }
+    }
+
+    return {
+      totalRows: dataRows.length,
+      imported,
+      updated,
+      skipped,
+      packagesCreated,
+      mikrotikSynced,
+      errors: errors.slice(0, 20),
+    };
+  }
+
+  async bulkActionSubscribers(
+    params: {
+      ids: string[];
+      action:
+        | 'suspend'
+        | 'activate'
+        | 'sync_mikrotik'
+        | 'change_package'
+        | 'assign_router';
+      packageId?: string;
+      routerId?: string;
+    },
+    resellerZone?: string
+  ): Promise<{
+    totalRequested: number;
+    succeeded: number;
+    failed: number;
+    errors: string[];
+  }> {
+    const cleanIds = Array.from(
+      new Set((params.ids || []).map((id) => String(id || '').trim()).filter(Boolean))
+    ).slice(0, 250);
+    if (cleanIds.length === 0) {
+      throw new Error('Select at least one subscriber.');
+    }
+
+    let pkgTarget: BillingPackage | undefined;
+    if (params.action === 'change_package') {
+      pkgTarget = this.packages.find((p) => p.id === params.packageId);
+      if (!pkgTarget) {
+        throw new Error('Select a valid target package.');
+      }
+    }
+
+    let succeeded = 0;
+    let failed = 0;
+    const errors: string[] = [];
+
+    for (const id of cleanIds) {
+      const sub = this.getSubscriberById(id);
+      if (!sub) {
+        failed++;
+        errors.push(`ID ${id}: not found`);
+        continue;
+      }
+      if (
+        resellerZone &&
+        (sub.zone || '').trim().toLowerCase() !== resellerZone.trim().toLowerCase()
+      ) {
+        failed++;
+        errors.push(`${sub.username}: outside reseller zone`);
+        continue;
+      }
+
+      try {
+        if (params.action === 'suspend') {
+          await this.toggleSubscriberStatus(sub.id, 'suspended', true);
+        } else if (params.action === 'activate') {
+          await this.toggleSubscriberStatus(sub.id, 'active', true);
+        } else if (params.action === 'sync_mikrotik') {
+          await this.syncSubscriberToMikrotik(sub.id);
+        } else if (params.action === 'change_package' && pkgTarget) {
+          await this.upsertSubscriber(
+            {
+              id: sub.id,
+              packageId: pkgTarget.id,
+              packageName: pkgTarget.name,
+              monthlyFee: pkgTarget.monthlyPrice,
+              mikrotikProfile: pkgTarget.mikrotikProfile,
+              syncMikrotik: true,
+            },
+            'Bulk Action'
+          );
+        } else if (params.action === 'assign_router') {
+          await this.upsertSubscriber(
+            {
+              id: sub.id,
+              routerId:
+                params.routerId && params.routerId !== 'primary'
+                  ? params.routerId
+                  : undefined,
+            },
+            'Bulk Action'
+          );
+        } else {
+          throw new Error('Unsupported bulk action.');
+        }
+        succeeded++;
+      } catch (err) {
+        failed++;
+        errors.push(
+          `${sub.username}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    return {
+      totalRequested: cleanIds.length,
+      succeeded,
+      failed,
+      errors: errors.slice(0, 20),
+    };
   }
 
   // ==========================================
@@ -1429,7 +2123,7 @@ export class IspBillingEngine {
     );
 
     let mikrotikMessage: string | undefined;
-    const mk = this.cb.getMikrotikConfig();
+    const mk = this.cb.getMikrotikConfig(sub.routerId, sub.zone);
     if (mk.enabled && sub.connectionType === 'pppoe') {
       try {
         if (sub.mikrotikProfile) {
@@ -1544,7 +2238,7 @@ export class IspBillingEngine {
         this.subscribers.map((s) => (s.id === sub.id ? updatedSub! : s))
       );
 
-      const mk = this.cb.getMikrotikConfig();
+      const mk = this.cb.getMikrotikConfig(sub.routerId, sub.zone);
       if (
         newStatus === 'paid' &&
         this.settings.autoReconnectOnInvoicePay &&
@@ -1610,6 +2304,7 @@ export class IspBillingEngine {
     amount?: number | null;
     provider: string;
     trxId: string;
+    invoiceId?: string;
   }): Promise<void> {
     const sub =
       (params.username ? this.findSubscriberByHint(params.username) : undefined) ||
@@ -1623,11 +2318,19 @@ export class IspBillingEngine {
           ? 'rocket'
           : 'bkash';
 
-    const openInv = this.invoices.find(
-      (i) =>
-        i.subscriberId === sub.id &&
-        (i.status === 'unpaid' || i.status === 'partial')
-    );
+    const openInv =
+      (params.invoiceId
+        ? this.invoices.find(
+            (i) =>
+              i.id === params.invoiceId &&
+              (i.status === 'unpaid' || i.status === 'partial')
+          )
+        : undefined) ||
+      this.invoices.find(
+        (i) =>
+          i.subscriberId === sub.id &&
+          (i.status === 'unpaid' || i.status === 'partial')
+      );
 
     const paidAmt =
       typeof params.amount === 'number' && params.amount > 0
@@ -1715,23 +2418,36 @@ export class IspBillingEngine {
   // ==========================================
   // Automated Daily Cycle Scheduler
   // ==========================================
-  async runCycleSchedulerTick(): Promise<void> {
+  async runCycleSchedulerTick(force = false): Promise<{
+    suspendedCount: number;
+    expiredMarkedCount: number;
+    invoicesGenerated: number;
+  }> {
     const nowMs = Date.now();
-    if (nowMs - this.lastCycleCheckMs < 15 * 60_000) return;
+    if (!force && nowMs - this.lastCycleCheckMs < 15 * 60_000) {
+      return { suspendedCount: 0, expiredMarkedCount: 0, invoicesGenerated: 0 };
+    }
     this.lastCycleCheckMs = nowMs;
-    if (this.subscribers.length === 0) return;
+    if (this.subscribers.length === 0) {
+      return { suspendedCount: 0, expiredMarkedCount: 0, invoicesGenerated: 0 };
+    }
 
     const todayIso = getBstDateIso();
     const monthKey = todayIso.slice(0, 7);
     const dayOfMonth = Number(todayIso.slice(8, 10));
 
-    // 1. Mark overdue active subscribers as expired
+    // 1. Mark overdue active subscribers as expired or auto-suspend past grace period
     let changed = false;
-    const mk = this.cb.getMikrotikConfig();
+    let suspendedCount = 0;
+    let expiredMarkedCount = 0;
 
     const nextSubs: BillingSubscriber[] = [];
     for (const sub of this.subscribers) {
-      if (sub.status === 'active' && sub.expiryDate && sub.expiryDate < todayIso) {
+      if (
+        (sub.status === 'active' || (force && sub.status === 'expired')) &&
+        sub.expiryDate &&
+        sub.expiryDate < todayIso
+      ) {
         const daysPast = -(computeDaysUntilExpiry(sub.expiryDate) ?? 0);
         const pkg = sub.packageId
           ? this.packages.find((p) => p.id === sub.packageId)
@@ -1740,11 +2456,13 @@ export class IspBillingEngine {
 
         if (this.settings.autoSuspendExpired && daysPast > grace) {
           changed = true;
+          suspendedCount++;
           nextSubs.push({
             ...sub,
             status: 'suspended',
             updatedAt: new Date().toISOString(),
           });
+          const mk = this.cb.getMikrotikConfig(sub.routerId, sub.zone);
           if (mk.enabled && sub.connectionType === 'pppoe') {
             if (this.settings.expiredMikrotikProfile) {
               void changeMikrotikPppoeProfile(
@@ -1763,13 +2481,16 @@ export class IspBillingEngine {
           continue;
         }
 
-        changed = true;
-        nextSubs.push({
-          ...sub,
-          status: 'expired',
-          updatedAt: new Date().toISOString(),
-        });
-        continue;
+        if (sub.status === 'active') {
+          changed = true;
+          expiredMarkedCount++;
+          nextSubs.push({
+            ...sub,
+            status: 'expired',
+            updatedAt: new Date().toISOString(),
+          });
+          continue;
+        }
       }
       nextSubs.push(sub);
     }
@@ -1779,17 +2500,19 @@ export class IspBillingEngine {
       this.persistAndNotify(true);
     }
 
-    // 2. Auto-generate monthly bills on configured billing day
+    let invoicesGenerated = 0;
+    // 2. Auto-generate monthly bills on configured billing day (or when forced if auto-gen enabled)
     if (
       this.settings.autoGenerateMonthlyBills &&
       dayOfMonth >= this.settings.defaultBillingDay &&
-      this.lastAutoMonthGenerated !== monthKey
+      (force || this.lastAutoMonthGenerated !== monthKey)
     ) {
       this.lastAutoMonthGenerated = monthKey;
       const result = await this.generateMonthlyInvoices({
         billingMonth: monthKey,
         sendNotifications: true,
       });
+      invoicesGenerated = result.createdCount;
       if (result.createdCount > 0) {
         this.cb.log(
           'info',
@@ -1797,6 +2520,8 @@ export class IspBillingEngine {
         );
       }
     }
+
+    return { suspendedCount, expiredMarkedCount, invoicesGenerated };
   }
 
   // ==========================================

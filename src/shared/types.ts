@@ -173,6 +173,12 @@ export interface MikrotikConfig {
   verifyTls: boolean;
   allowAiControl?: boolean;
   autoReconnectOnPayment?: boolean;
+  autoImportEnabled?: boolean;
+  autoImportIntervalMinutes?: number;
+  autoSyncEditsFromRouter?: boolean;
+  importProfilesAsPackages?: boolean;
+  lastAutoImportAt?: string | null;
+  lastAutoImportSummary?: string | null;
 }
 
 export type PublicMikrotikConfig = Omit<MikrotikConfig, 'password'> & {
@@ -271,6 +277,61 @@ export type PaymentVerifyStatus =
   | 'reconnected'
   | 'rejected';
 
+export type PaymentGatewayProvider =
+  | 'none'
+  | 'bkash_tokenized'
+  | 'sslcommerz'
+  | 'uddoktapay'
+  | 'aamarpay'
+  | 'custom_api';
+
+export interface PaymentGatewayConfig {
+  enabled: boolean;
+  provider: PaymentGatewayProvider;
+  sandbox: boolean;
+  baseUrl?: string;
+  storeId?: string;
+  storePassword?: string;
+  apiKey?: string;
+  username?: string;
+  password?: string;
+  webhookSecret?: string;
+  currency?: string;
+  autoReconnectOnGatewayPay: boolean;
+}
+
+export type PublicPaymentGatewayConfig = Omit<
+  PaymentGatewayConfig,
+  'storePassword' | 'apiKey' | 'password' | 'webhookSecret'
+> & {
+  storePasswordSet: boolean;
+  apiKeySet: boolean;
+  passwordSet: boolean;
+  webhookSecretSet: boolean;
+};
+
+export interface PaymentGatewayCheckoutSession {
+  id: string;
+  provider: PaymentGatewayProvider;
+  subscriberId?: string;
+  invoiceId?: string;
+  invoiceNo?: string;
+  username: string;
+  customerName: string;
+  customerPhone: string;
+  amount: number;
+  currency: string;
+  status: 'created' | 'redirected' | 'paid' | 'failed' | 'cancelled';
+  gatewayPaymentId?: string;
+  trxId?: string;
+  paymentRecordId?: string;
+  checkoutUrl?: string;
+  errorMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+  paidAt?: string;
+}
+
 export interface PaymentTransactionRecord {
   id: string;
   provider: PaymentProvider;
@@ -279,7 +340,7 @@ export interface PaymentTransactionRecord {
   senderPhone?: string;
   rawSms?: string;
   rawText?: string;
-  source: 'sms_webhook' | 'whatsapp' | 'voice' | 'manual';
+  source: 'sms_webhook' | 'whatsapp' | 'voice' | 'manual' | 'gateway_api';
   customerName?: string;
   username?: string;
   customerPhone?: string;
@@ -378,6 +439,11 @@ export interface PublicPortalDashboardData {
   portalToken: string;
   bkashMerchantNumber?: string;
   nagadNumber?: string;
+  paymentGateway?: {
+    enabled: boolean;
+    provider: PaymentGatewayProvider;
+    label: string;
+  };
   outageNotice?: OutageNoticeConfig;
   ispPackages: IspPackageItem[];
   coverageAreas: string[];
@@ -497,7 +563,9 @@ export interface AgentConfig {
   smartIsp: SmartIspConfig;
   messaging: MessagingConfig;
   mikrotik: MikrotikConfig;
+  mikrotikRouters?: MikrotikRouterProfile[];
   olt?: OltConfig;
+  paymentGateway?: PaymentGatewayConfig;
   techOtpRequired?: boolean;
   zoneRoutes: ZoneRouteRule[];
   ispPackages: IspPackageItem[];
@@ -507,7 +575,14 @@ export interface AgentConfig {
 
 export type PublicAgentConfig = Omit<
   AgentConfig,
-  'sipPassword' | 'telegramBotToken' | 'smartIsp' | 'messaging' | 'mikrotik' | 'olt'
+  | 'sipPassword'
+  | 'telegramBotToken'
+  | 'smartIsp'
+  | 'messaging'
+  | 'mikrotik'
+  | 'mikrotikRouters'
+  | 'olt'
+  | 'paymentGateway'
 > & {
   sipPasswordSet: boolean;
   telegramBotTokenSet: boolean;
@@ -515,7 +590,9 @@ export type PublicAgentConfig = Omit<
   smartIsp: PublicSmartIspConfig;
   messaging: PublicMessagingConfig;
   mikrotik: PublicMikrotikConfig;
+  mikrotikRouters?: PublicMikrotikRouterProfile[];
   olt?: PublicOltConfig;
+  paymentGateway?: PublicPaymentGatewayConfig;
 };
 
 export type TicketStatus = 'open' | 'in_progress' | 'resolved';
@@ -1011,6 +1088,7 @@ export interface BillingSubscriber {
   advanceBalance: number;
   assignedResellerUid?: string;
   assignedResellerName?: string;
+  routerId?: string;
   mikrotikProfile?: string;
   onlineStatus?: 'online' | 'offline' | 'unknown';
   uptime?: string;
@@ -1147,6 +1225,20 @@ export interface MikrotikPppSecretSummary {
   disabled: boolean;
   comment?: string;
   lastLoggedOut?: string;
+  online?: boolean;
+  activeIp?: string;
+  activeUptime?: string;
+  activeCallerId?: string;
+}
+
+export interface MikrotikPppProfileSummary {
+  id: string;
+  name: string;
+  rateLimit?: string;
+  localAddress?: string;
+  remoteAddress?: string;
+  onlyOne?: string;
+  comment?: string;
 }
 
 export interface MikrotikActiveSessionSummary {
@@ -1158,4 +1250,136 @@ export interface MikrotikActiveSessionSummary {
   uptime?: string;
 }
 
+export interface MikrotikIpPoolSummary {
+  id: string;
+  name: string;
+  ranges: string;
+}
+
+export interface MikrotikRouterHealth {
+  identity: string;
+  version: string;
+  boardName: string;
+  architecture?: string;
+  uptime?: string;
+  cpuLoad: number;
+  cpuCount: number;
+  freeMemoryMb: number;
+  totalMemoryMb: number;
+  activePppCount: number;
+  totalSecretsCount: number;
+  profileCount: number;
+  ipPools: MikrotikIpPoolSummary[];
+}
+
+export interface MikrotikTrafficSample {
+  username: string;
+  interfaceName: string;
+  rxBitsPerSecond: number;
+  txBitsPerSecond: number;
+  rxPacketsPerSecond: number;
+  txPacketsPerSecond: number;
+  sampledAt: string;
+}
+
+export interface MikrotikLogEntry {
+  id: string;
+  time: string;
+  topics: string;
+  message: string;
+}
+
+export interface MikrotikRouterProfile {
+  id: string;
+  name: string;
+  zone: string;
+  enabled: boolean;
+  host: string;
+  username: string;
+  password: string;
+  verifyTls: boolean;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type PublicMikrotikRouterProfile = Omit<MikrotikRouterProfile, 'password'> & {
+  passwordSet: boolean;
+};
+
+export interface MikrotikSimpleQueueSummary {
+  id: string;
+  name: string;
+  target: string;
+  maxLimit: string;
+  burstLimit?: string;
+  priority?: string;
+  bytes?: string;
+  disabled: boolean;
+  comment?: string;
+}
+
+export interface SubscriberFiberDiagnosticResult {
+  subscriberId: string;
+  username: string;
+  customerName: string;
+  routerName?: string;
+  mikrotikChecked: boolean;
+  pppoeOnline: boolean;
+  pppoeUptime?: string;
+  pppoeIp?: string;
+  pppoeCallerId?: string;
+  pppoeProfile?: string;
+  pppoeDisabled?: boolean;
+  mikrotikError?: string;
+  oltChecked: boolean;
+  onuStatus: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
+  rxPowerDbm?: number;
+  txPowerDbm?: number;
+  ponPort?: string;
+  onuId?: string;
+  distanceMeters?: number;
+  lastDownCause?: string;
+  oltError?: string;
+  diagnosisCode: FiberDiagnosisCode;
+  diagnosisBn: string;
+  diagnosisEn: string;
+  checkedAt: string;
+}
+
+export interface CustomerPortalSelfDiagnosticResult {
+  pppoeOnline: boolean;
+  pppoeUptime?: string;
+  pppoeDisabled?: boolean;
+  onuStatus: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
+  rxPowerDbm?: number;
+  txPowerDbm?: number;
+  diagnosisCode: FiberDiagnosisCode;
+  diagnosisBn: string;
+  diagnosisEn: string;
+  canSelfReconnect: boolean;
+  checkedAt: string;
+}
+
+export interface CollectorPortalLinkItem {
+  ruleId: string;
+  zone: string;
+  collectorName: string;
+  token: string;
+  relativeUrl: string;
+}
+
+export interface CollectorPortalData {
+  businessName: string;
+  zone: string;
+  collectorName: string;
+  isAllZones: boolean;
+  todayCollectedAmount: number;
+  todayCollectedCount: number;
+  pendingInvoiceCount: number;
+  totalDueAmount: number;
+  invoices: BillingInvoice[];
+  recentCollections: BillingInvoice[];
+  expiringSubscribers: BillingSubscriber[];
+}
 
