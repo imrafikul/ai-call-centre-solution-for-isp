@@ -3389,6 +3389,128 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  app.post('/api/billing/subscribers/import-csv', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const rz = getResellerZoneFilter(req);
+      const result = await engine.importSubscribersFromCsv({
+        csvText: String(req.body?.csvText || ''),
+        defaultPackageId:
+          typeof req.body?.defaultPackageId === 'string'
+            ? req.body.defaultPackageId.trim()
+            : undefined,
+        updateExisting: Boolean(req.body?.updateExisting),
+        importMissingPackages: req.body?.importMissingPackages !== false,
+        syncMikrotik: !rz && Boolean(req.body?.syncMikrotik),
+        zoneOverride: rz || (typeof req.body?.zoneOverride === 'string' ? req.body.zoneOverride.trim() : undefined),
+        routerId:
+          typeof req.body?.routerId === 'string' && req.body.routerId !== 'primary'
+            ? req.body.routerId.trim()
+            : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed importing CSV subscribers.',
+      });
+    }
+  });
+
+  app.post('/api/billing/subscribers/bulk-action', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const ids = Array.isArray(req.body?.ids)
+        ? req.body.ids.map((x: unknown) => String(x || ''))
+        : [];
+      const action = String(req.body?.action || '').trim();
+      if (
+        action !== 'suspend' &&
+        action !== 'activate' &&
+        action !== 'sync_mikrotik' &&
+        action !== 'change_package' &&
+        action !== 'assign_router'
+      ) {
+        res.status(400).json({ error: 'Invalid bulk action.' });
+        return;
+      }
+      const result = await engine.bulkActionSubscribers(
+        {
+          ids,
+          action,
+          packageId:
+            typeof req.body?.packageId === 'string' ? req.body.packageId.trim() : undefined,
+          routerId:
+            typeof req.body?.routerId === 'string' ? req.body.routerId.trim() : undefined,
+        },
+        getResellerZoneFilter(req)
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Bulk subscriber action failed.',
+      });
+    }
+  });
+
+  app.post('/api/billing/run-cycle-now', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await getTenantManager(req).runBillingCycleNow();
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed running billing cycle.',
+      });
+    }
+  });
+
+  app.post('/api/billing/leads/:ticketId/convert', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const ticketId = String(req.params.ticketId || '').trim();
+      if (!ticketId) {
+        res.status(400).json({ error: 'Ticket ID is required.' });
+        return;
+      }
+      const result = await getTenantManager(req).convertConnectionLeadToSubscriber(
+        ticketId,
+        {
+          username:
+            typeof req.body?.username === 'string' ? req.body.username : undefined,
+          pppoePassword:
+            typeof req.body?.pppoePassword === 'string'
+              ? req.body.pppoePassword
+              : undefined,
+          packageId:
+            typeof req.body?.packageId === 'string' ? req.body.packageId : undefined,
+          zone: typeof req.body?.zone === 'string' ? req.body.zone : undefined,
+          routerId:
+            typeof req.body?.routerId === 'string' ? req.body.routerId : undefined,
+          ipAddress:
+            typeof req.body?.ipAddress === 'string' ? req.body.ipAddress : undefined,
+          macAddress:
+            typeof req.body?.macAddress === 'string' ? req.body.macAddress : undefined,
+          onuSerial:
+            typeof req.body?.onuSerial === 'string' ? req.body.onuSerial : undefined,
+          oltPort:
+            typeof req.body?.oltPort === 'string' ? req.body.oltPort : undefined,
+          setupFee:
+            req.body?.setupFee !== undefined && Number.isFinite(Number(req.body.setupFee))
+              ? Number(req.body.setupFee)
+              : undefined,
+          actorName:
+            req.authUser?.displayName || req.authUser?.username || 'Provisioning Desk',
+          sendWelcome: req.body?.sendWelcome !== false,
+          origin: resolveRequestOrigin(req),
+        }
+      );
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed converting lead to subscriber.',
+      });
+    }
+  });
+
   app.get('/api/billing/subscribers/export.xlsx', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const engine = getTenantManager(req).getBillingEngine();
@@ -4324,6 +4446,56 @@ async function bootstrap(): Promise<void> {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed submitting ticket.',
       });
+    }
+  });
+
+  app.post('/api/public/portal/:uid/self-diagnose', async (req, res) => {
+    try {
+      if (!checkPortalRate(req.ip || '')) {
+        res.status(429).json({ error: 'Too many diagnostic requests. Wait a minute.' });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid portal identifier.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-portal-token'] || req.body?.portalToken || ''
+      ).trim();
+      const result = await tenantPool
+        .getOrCreate(targetUid)
+        .runCustomerPortalSelfDiagnostic(token);
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed testing line.';
+      const code = /session|tampered|expired|missing|token/i.test(msg) ? 401 : 400;
+      res.status(code).json({ error: msg });
+    }
+  });
+
+  app.post('/api/public/portal/:uid/self-reconnect', async (req, res) => {
+    try {
+      if (!checkPortalRate(req.ip || '')) {
+        res.status(429).json({ error: 'Too many reconnect attempts. Wait a minute.' });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid portal identifier.' });
+        return;
+      }
+      const token = String(
+        req.headers['x-portal-token'] || req.body?.portalToken || ''
+      ).trim();
+      const result = await tenantPool
+        .getOrCreate(targetUid)
+        .selfHealPortalSession(token);
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Self-reconnect failed.';
+      const code = /session|tampered|expired|missing|token/i.test(msg) ? 401 : 400;
+      res.status(code).json({ error: msg });
     }
   });
 

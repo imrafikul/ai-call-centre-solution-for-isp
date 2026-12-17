@@ -2798,6 +2798,172 @@ export class VoiceAgentManager {
     };
   }
 
+  async runBillingCycleNow(): Promise<{
+    suspendedCount: number;
+    expiredMarkedCount: number;
+    invoicesGenerated: number;
+  }> {
+    const res = await this.billingEngine.runCycleSchedulerTick(true);
+    this.broadcast({ type: 'billing:update', payload: { updatedAt: new Date().toISOString() } });
+    this.log(
+      'SYSTEM',
+      'info',
+      `[Billing Cycle] Suspended: ${res.suspendedCount}, Expired: ${res.expiredMarkedCount}, Invoices Generated: ${res.invoicesGenerated}`
+    );
+    return res;
+  }
+
+  async convertConnectionLeadToSubscriber(
+    ticketId: string,
+    overrides?: {
+      username?: string;
+      pppoePassword?: string;
+      packageId?: string;
+      zone?: string;
+      routerId?: string;
+      ipAddress?: string;
+      macAddress?: string;
+      onuSerial?: string;
+      oltPort?: string;
+      setupFee?: number;
+      actorName?: string;
+      sendWelcome?: boolean;
+      origin?: string;
+    }
+  ): Promise<{
+    subscriber: import('../shared/types.ts').BillingSubscriber;
+    ticket: ComplaintRecord;
+    mikrotikMessage?: string;
+  }> {
+    const targetTicket = this.tickets.find((t) => t.id === ticketId);
+    if (!targetTicket) {
+      throw new Error('Ticket / lead not found.');
+    }
+
+    const packages = this.billingEngine.listPackages();
+    const pkgMatch =
+      (overrides?.packageId
+        ? packages.find((p) => p.id === overrides.packageId)
+        : undefined) ||
+      packages.find((p) =>
+        targetTicket.summary.toLowerCase().includes(p.name.toLowerCase())
+      ) ||
+      packages[0];
+
+    const phone =
+      normalizePhoneNumber(
+        targetTicket.phoneNumber || targetTicket.callerNumber || ''
+      ) || '01700000000';
+    const baseName = (targetTicket.customerName || 'Subscriber').trim();
+    const zoneMatch = targetTicket.summary.match(/Area:\s*([^|]+)/i);
+    const derivedZone =
+      overrides?.zone?.trim() ||
+      zoneMatch?.[1]?.trim() ||
+      targetTicket.address?.split(',')[0]?.trim() ||
+      'General';
+
+    let candidateUser = String(overrides?.username || '').trim().replace(/\s+/g, '_');
+    if (!candidateUser) {
+      const slug = baseName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 14);
+      const phoneTail = phone.replace(/\D/g, '').slice(-4) || crypto.randomBytes(2).toString('hex');
+      candidateUser = `${slug || 'sub'}_${phoneTail}`;
+      let suffix = 1;
+      const existingUsers = new Set(
+        this.billingEngine
+          .listSubscribers()
+          .map((s) => s.username.trim().toLowerCase())
+      );
+      while (existingUsers.has(candidateUser.toLowerCase())) {
+        candidateUser = `${slug || 'sub'}_${phoneTail}_${suffix++}`;
+      }
+    }
+
+    const setupFee =
+      overrides?.setupFee !== undefined && Number.isFinite(Number(overrides.setupFee))
+        ? Math.max(0, Math.round(Number(overrides.setupFee)))
+        : pkgMatch?.setupFee || 0;
+
+    const upserted = await this.billingEngine.upsertSubscriber(
+      {
+        name: baseName,
+        username: candidateUser,
+        pppoePassword: overrides?.pppoePassword?.trim() || candidateUser,
+        phoneNumber: phone,
+        address: targetTicket.address || derivedZone,
+        zone: derivedZone,
+        routerId:
+          overrides?.routerId && overrides.routerId !== 'primary'
+            ? overrides.routerId
+            : undefined,
+        packageId: pkgMatch?.id,
+        packageName: pkgMatch?.name || 'Standard',
+        monthlyFee: pkgMatch?.monthlyPrice || 500,
+        setupFee,
+        mikrotikProfile: pkgMatch?.mikrotikProfile || pkgMatch?.name || 'default',
+        ipAddress: overrides?.ipAddress?.trim() || '',
+        macAddress: overrides?.macAddress?.trim() || '',
+        onuSerial: overrides?.onuSerial?.trim() || '',
+        oltPort: overrides?.oltPort?.trim() || '',
+        status: 'active',
+        notes: `Provisioned from Lead #${targetTicket.id.slice(-6).toUpperCase()}: ${targetTicket.summary}`,
+        syncMikrotik: true,
+        recordSetupIncome: setupFee > 0,
+      },
+      overrides?.actorName || 'Lead Provisioning'
+    );
+
+    const resolvedNote = `Provisioned as PPPoE subscriber "${upserted.subscriber.username}" (${upserted.subscriber.packageName}, Expiry: ${upserted.subscriber.expiryDate})${
+      upserted.mikrotikMessage ? ` · MikroTik: ${upserted.mikrotikMessage}` : ''
+    }`;
+    const updatedTickets = this.updateTicketStatus(targetTicket.id, 'resolved', {
+      resolutionNote: resolvedNote,
+      resolvedBy: overrides?.actorName || 'Provisioning Desk',
+    });
+    const updatedTicket =
+      updatedTickets.find((t) => t.id === targetTicket.id) || targetTicket;
+
+    if (
+      overrides?.sendWelcome !== false &&
+      phone &&
+      phone !== '01700000000' &&
+      (this.whatsappSession.isConnected() ||
+        Boolean(this.config.messaging?.whatsappWebhookUrl?.trim()) ||
+        Boolean(this.config.messaging?.smsGatewayUrl?.trim()))
+    ) {
+      const biz = this.config.trainerProfile?.businessName?.trim() || 'ISP Support';
+      const baseUrl = (overrides?.origin || process.env.APP_URL || '')
+        .trim()
+        .replace(/\/+$/, '');
+      const portalHint = baseUrl
+        ? `\nপোর্টাল: ${baseUrl}/?portal=${encodeURIComponent(this.tenantUid)}`
+        : '';
+      const welcomeText = `স্বাগতম ${upserted.subscriber.name}! ${biz}-এ আপনার নতুন ফাইবার সংযোগ চালু হয়েছে।\nPPPoE ID: ${upserted.subscriber.username}\nপ্যাকেজ: ${upserted.subscriber.packageName} (৳${upserted.subscriber.monthlyFee}/মাস)\nমেয়াদ: ${upserted.subscriber.expiryDate}${portalHint}`;
+      const ch: 'whatsapp' | 'sms' =
+        this.whatsappSession.isConnected() ||
+        Boolean(this.config.messaging?.whatsappWebhookUrl?.trim())
+          ? 'whatsapp'
+          : 'sms';
+      void this.sendCustomerMessage({
+        channel: ch,
+        phoneNumber: phone,
+        customerName: upserted.subscriber.name,
+        username: upserted.subscriber.username,
+        text: welcomeText,
+      }).catch(() => {});
+    }
+
+    this.broadcast({ type: 'billing:update', payload: { updatedAt: new Date().toISOString() } });
+    return {
+      subscriber: upserted.subscriber,
+      ticket: updatedTicket,
+      ...(upserted.mikrotikMessage ? { mikrotikMessage: upserted.mikrotikMessage } : {}),
+    };
+  }
+
   async runMikrotikAutoImport(options?: {
     routerId?: string;
     defaultPackageId?: string;
@@ -5713,6 +5879,42 @@ export class VoiceAgentManager {
     if (!raw || raw.length < 3) return null;
     const qLower = raw.toLowerCase();
     const qPhoneKey = normalizePhoneKey(raw);
+
+    const billingSub = this.billingEngine.findSubscriberByHint(raw);
+    if (billingSub) {
+      const remDays =
+        billingSub.expiryDate && /^\d{4}-\d{2}-\d{2}/.test(billingSub.expiryDate)
+          ? Math.ceil(
+              (Date.parse(`${billingSub.expiryDate}T23:59:59Z`) - Date.now()) /
+                86_400_000
+            )
+          : undefined;
+      const key =
+        billingSub.username && billingSub.username !== '-'
+          ? `u:${billingSub.username.trim().toLowerCase()}`
+          : `p:${normalizePhoneKey(billingSub.phoneNumber)}`;
+      return {
+        customerKey: key,
+        summary: {
+          name: billingSub.name,
+          username: billingSub.username,
+          phoneNumber: billingSub.phoneNumber,
+          packageName: billingSub.packageName,
+          billAmount: String(Math.max(0, billingSub.monthlyFee - billingSub.discount)),
+          dueAmount: String(billingSub.dueAmount || 0),
+          expiredDate: billingSub.expiryDate,
+          remainingDays: remDays,
+          status:
+            billingSub.status === 'suspended' || billingSub.status === 'left'
+              ? 'disabled'
+              : billingSub.status,
+          onlineStatus: billingSub.onlineStatus || 'unknown',
+          onuStatus: 'unknown',
+          uptime: billingSub.uptime,
+          zone: billingSub.zone,
+        },
+      };
+    }
 
     const billingSub = this.billingEngine.findSubscriberByHint(raw);
     if (billingSub) {
