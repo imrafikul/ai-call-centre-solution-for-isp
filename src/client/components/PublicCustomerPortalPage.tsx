@@ -79,12 +79,6 @@ export function PublicCustomerPortalPage({ uid }: PublicCustomerPortalPageProps)
     useState<CustomerPortalSelfDiagnosticResult | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
 
-  // Self-service line diagnostics & reconnect
-  const [diagLoading, setDiagLoading] = useState(false);
-  const [diagResult, setDiagResult] =
-    useState<CustomerPortalSelfDiagnosticResult | null>(null);
-  const [reconnecting, setReconnecting] = useState(false);
-
   useEffect(() => {
     const sp = new URLSearchParams(window.location.search);
     const payStatus = sp.get('pay_status');
@@ -345,74 +339,6 @@ export function PublicCustomerPortalPage({ uid }: PublicCustomerPortalPageProps)
       );
     } finally {
       setSubmittingTicket(false);
-    }
-  };
-
-  const handleSelfDiagnose = async () => {
-    if (!portalToken) return;
-    setDiagLoading(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await fetch(
-        `/api/public/portal/${encodeURIComponent(uid)}/self-diagnose`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-portal-token': portalToken,
-          },
-          body: JSON.stringify({}),
-        }
-      );
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(body.error || 'Could not test line signal.');
-      }
-      setDiagResult(body as CustomerPortalSelfDiagnosticResult);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Failed running live line test.'
-      );
-    } finally {
-      setDiagLoading(false);
-    }
-  };
-
-  const handleSelfReconnect = async () => {
-    if (!portalToken) return;
-    setReconnecting(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await fetch(
-        `/api/public/portal/${encodeURIComponent(uid)}/self-reconnect`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-portal-token': portalToken,
-          },
-          body: JSON.stringify({}),
-        }
-      );
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(body.error || 'Could not reset stuck session.');
-      }
-      if (body.portal) {
-        setData(body.portal as PublicPortalDashboardData);
-      }
-      setNotice(
-        body.message ||
-          'Session reset & MAC lock cleared. Please wait 15–30 seconds for your router to reconnect.'
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Self-reconnect failed.'
-      );
-    } finally {
-      setReconnecting(false);
     }
   };
 

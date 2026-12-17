@@ -1807,7 +1807,8 @@ export default function App() {
                   (activeCall.matchedCustomerOnlineStatus &&
                     activeCall.matchedCustomerOnlineStatus !== 'unknown') ||
                   (activeCall.matchedCustomerOnuStatus &&
-                    activeCall.matchedCustomerOnuStatus !== 'unknown')) && (
+                    activeCall.matchedCustomerOnuStatus !== 'unknown') ||
+                  Boolean(activeCall.matchedCustomerOnuPower)) && (
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/70 px-5 py-3 text-xs text-emerald-950">
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                       <div>
@@ -1837,21 +1838,45 @@ export default function App() {
                             User: {activeCall.matchedCustomerOnlineStatus}
                           </span>
                         )}
-                      {activeCall.matchedCustomerOnuStatus &&
-                        activeCall.matchedCustomerOnuStatus !== 'unknown' && (
-                          <span
-                            className={`font-mono font-semibold uppercase ${
-                              activeCall.matchedCustomerOnuStatus === 'online'
-                                ? 'text-emerald-700'
-                                : 'text-red-700'
-                            }`}
-                          >
-                            ONU: {activeCall.matchedCustomerOnuStatus}
-                            {activeCall.matchedCustomerOnuPower
-                              ? ` (${activeCall.matchedCustomerOnuPower})`
-                              : ''}
-                          </span>
-                        )}
+                      {((activeCall.matchedCustomerOnuStatus &&
+                        activeCall.matchedCustomerOnuStatus !== 'unknown') ||
+                        Boolean(activeCall.matchedCustomerOnuPower)) && (
+                        <span
+                          className={`font-mono font-semibold uppercase ${
+                            activeCall.matchedCustomerOnuStatus === 'online'
+                              ? 'text-emerald-700'
+                              : activeCall.matchedCustomerOnuStatus &&
+                                  activeCall.matchedCustomerOnuStatus !== 'unknown'
+                                ? 'text-red-700'
+                                : 'text-slate-700'
+                          }`}
+                        >
+                          ONU: {activeCall.matchedCustomerOnuStatus || 'info'}
+                          {activeCall.matchedCustomerOnuPower
+                            ? ` (${activeCall.matchedCustomerOnuPower})`
+                            : ''}
+                        </span>
+                      )}
+                      {activeCall.matchedCustomerPonPort && (
+                        <span className="font-mono text-[11px] text-emerald-900">
+                          PON: {activeCall.matchedCustomerPonPort}
+                        </span>
+                      )}
+                      {activeCall.matchedCustomerOnuDistance && (
+                        <span className="font-mono text-[11px] text-emerald-900">
+                          Dist: {activeCall.matchedCustomerOnuDistance}
+                        </span>
+                      )}
+                      {activeCall.matchedCustomerOltName && (
+                        <span className="font-mono text-[11px] text-emerald-900">
+                          OLT: {activeCall.matchedCustomerOltName}
+                        </span>
+                      )}
+                      {activeCall.matchedCustomerOnuMac && (
+                        <span className="font-mono text-[11px] text-emerald-900">
+                          ONU MAC: {activeCall.matchedCustomerOnuMac}
+                        </span>
+                      )}
                     </div>
 
                     {(() => {

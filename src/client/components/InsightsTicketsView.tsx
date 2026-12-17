@@ -716,49 +716,6 @@ export function InsightsTicketsView({
     }
   };
 
-  const handleProvisionLeadTicket = async (ticketId: string) => {
-    setBusyTicketId(ticketId);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await authFetch(
-        `/api/billing/leads/${encodeURIComponent(ticketId)}/convert`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sendWelcome: true }),
-        }
-      );
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed provisioning subscriber from lead.');
-      }
-      if (data.ticket) {
-        onTicketsUpdated(
-          tickets.map((t) =>
-            t.id === ticketId ? (data.ticket as ComplaintRecord) : t
-          )
-        );
-      }
-      const sub = data.subscriber as
-        | { username?: string; packageName?: string; expiryDate?: string }
-        | undefined;
-      setNotice(
-        `Provisioned PPPoE subscriber "${sub?.username || 'new user'}" (${sub?.packageName || 'Standard'}, Expiry ${sub?.expiryDate || ''})${
-          data.mikrotikMessage ? ` · MikroTik: ${data.mikrotikMessage}` : ''
-        }.`
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Failed provisioning subscriber from lead.'
-      );
-    } finally {
-      setBusyTicketId(null);
-    }
-  };
-
   const handleAddDnd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!dndInput.trim()) return;

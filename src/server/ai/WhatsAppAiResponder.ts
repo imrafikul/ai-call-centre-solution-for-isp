@@ -23,6 +23,11 @@ export interface WhatsAppCustomerContext {
   onlineStatus: 'online' | 'offline' | 'unknown';
   onuStatus: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
   onuPower?: string;
+  oltName?: string;
+  onuMac?: string;
+  ponPort?: string;
+  onuDistance?: string;
+  onuUpdatedAt?: string;
   uptime?: string;
   lastLogout?: string;
   ipAddress?: string;
@@ -172,6 +177,9 @@ function buildBusinessContext(
         `- Zone: ${customerCtx.zone || '-'}`,
         `- Live User Online: ${customerCtx.onlineStatus}`,
         `- Live ONU Status: ${customerCtx.onuStatus}${customerCtx.onuPower ? ` (${customerCtx.onuPower})` : ''}`,
+        ...(customerCtx.ponPort ? [`- OLT / PON: ${customerCtx.oltName ? `${customerCtx.oltName} · ` : ''}${customerCtx.ponPort}`] : customerCtx.oltName ? [`- OLT: ${customerCtx.oltName}`] : []),
+        ...(customerCtx.onuMac ? [`- ONU MAC: ${customerCtx.onuMac}`] : []),
+        ...(customerCtx.onuDistance ? [`- ONU Distance: ${customerCtx.onuDistance}`] : []),
         ...(customerCtx.uptime ? [`- Session Uptime: ${customerCtx.uptime}`] : []),
       ].join('\n')
     );

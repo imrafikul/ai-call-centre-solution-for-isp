@@ -1612,7 +1612,12 @@ function buildTelephonySystemPrompt(
     if (callerProfile.onuStatus && callerProfile.onuStatus !== 'unknown') {
       lineStatusParts.push(`ONU: ${callerProfile.onuStatus.toUpperCase()}`);
     }
-    if (callerProfile.onuPower) lineStatusParts.push(`Optical: ${callerProfile.onuPower}`);
+    if (callerProfile.onuPower) lineStatusParts.push(`Optical Power: ${callerProfile.onuPower}`);
+    if (callerProfile.ponPort) lineStatusParts.push(`PON/VLAN: ${callerProfile.ponPort}`);
+    if (callerProfile.oltName) lineStatusParts.push(`OLT: ${callerProfile.oltName}`);
+    if (callerProfile.onuDistance) lineStatusParts.push(`Distance: ${callerProfile.onuDistance}`);
+    if (callerProfile.onuMac) lineStatusParts.push(`ONU MAC: ${callerProfile.onuMac}`);
+    if (callerProfile.onuUpdatedAt) lineStatusParts.push(`ONU Updated: ${callerProfile.onuUpdatedAt}`);
     if (callerProfile.uptime) lineStatusParts.push(`Uptime: ${callerProfile.uptime}`);
     if (callerProfile.lastLogout) lineStatusParts.push(`Last Logout: ${callerProfile.lastLogout}`);
     if (callerProfile.ipAddress) lineStatusParts.push(`IP: ${callerProfile.ipAddress}`);

@@ -79,9 +79,18 @@ interface LookupMatch {
   onlineStatus?: 'online' | 'offline' | 'unknown';
   onuStatus?: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
   onuPower?: string;
+  oltName?: string;
+  onuMac?: string;
+  ponPort?: string;
+  onuDistance?: string;
+  onuUpdatedAt?: string;
   uptime?: string;
   lastLogout?: string;
   ipAddress?: string;
+  activeMac?: string;
+  routerVendor?: string;
+  nasServer?: string;
+  dataUsed?: string;
   zone?: string;
 }
 
@@ -97,9 +106,13 @@ interface LineStatusCheckResult {
   onuPower?: string;
   rxPowerDbm?: number;
   txPowerDbm?: number;
+  oltName?: string;
+  onuMac?: string;
   ponPort?: string;
   onuId?: string;
+  onuDistance?: string;
   distanceMeters?: number;
+  onuUpdatedAt?: string;
   lastDownCause?: string;
   diagnosisCode?: string;
   diagnosisBn?: string;
@@ -107,6 +120,10 @@ interface LineStatusCheckResult {
   uptime?: string;
   lastLogout?: string;
   ipAddress?: string;
+  activeMac?: string;
+  routerVendor?: string;
+  nasServer?: string;
+  dataUsed?: string;
   dueAmount?: string;
   expiredDate?: string;
   packageName?: string;
@@ -1071,20 +1088,53 @@ export function IspBillingConnectCard({
                       </div>
                       <div className="text-[11px] text-slate-500">
                         Source: {lineCheckResult.source}
+                        {lineCheckResult.nasServer ? ` · Server: ${lineCheckResult.nasServer}` : ''}
                         {lineCheckResult.uptime ? ` · Uptime: ${lineCheckResult.uptime}` : ''}
                         {lineCheckResult.ipAddress ? ` · IP: ${lineCheckResult.ipAddress}` : ''}
-                        {lineCheckResult.ponPort ? ` · PON: ${lineCheckResult.ponPort}` : ''}
-                        {lineCheckResult.onuId ? ` · ONU #${lineCheckResult.onuId}` : ''}
-                        {typeof lineCheckResult.distanceMeters === 'number'
-                          ? ` · ${lineCheckResult.distanceMeters}m`
-                          : ''}
-                        {lineCheckResult.lastDownCause
-                          ? ` · Cause: ${lineCheckResult.lastDownCause}`
-                          : ''}
+                        {lineCheckResult.activeMac ? ` · Router MAC: ${lineCheckResult.activeMac}` : ''}
+                        {lineCheckResult.routerVendor ? ` (${lineCheckResult.routerVendor})` : ''}
+                        {lineCheckResult.dataUsed ? ` · Data: ${lineCheckResult.dataUsed}` : ''}
                         {lineCheckResult.lastLogout ? ` · Last logout: ${lineCheckResult.lastLogout}` : ''}
                         {lineCheckResult.mikrotikError ? ` · RouterOS note: ${lineCheckResult.mikrotikError}` : ''}
                         {lineCheckResult.oltError ? ` · OLT note: ${lineCheckResult.oltError}` : ''}
                       </div>
+                      {(lineCheckResult.oltName ||
+                        lineCheckResult.onuMac ||
+                        lineCheckResult.ponPort ||
+                        lineCheckResult.onuId ||
+                        lineCheckResult.onuPower ||
+                        typeof lineCheckResult.rxPowerDbm === 'number' ||
+                        lineCheckResult.onuDistance ||
+                        typeof lineCheckResult.distanceMeters === 'number' ||
+                        lineCheckResult.onuUpdatedAt ||
+                        lineCheckResult.lastDownCause) && (
+                        <div className="text-[11px] font-mono text-slate-600">
+                          ONU Info
+                          {lineCheckResult.oltName ? ` · OLT: ${lineCheckResult.oltName}` : ''}
+                          {lineCheckResult.ponPort ? ` · PON/VLAN: ${lineCheckResult.ponPort}` : ''}
+                          {lineCheckResult.onuMac
+                            ? ` · MAC: ${lineCheckResult.onuMac}`
+                            : lineCheckResult.onuId
+                              ? ` · ONU #${lineCheckResult.onuId}`
+                              : ''}
+                          {typeof lineCheckResult.rxPowerDbm === 'number'
+                            ? ` · Power: ${lineCheckResult.rxPowerDbm} dBm`
+                            : lineCheckResult.onuPower
+                              ? ` · Power: ${lineCheckResult.onuPower}`
+                              : ''}
+                          {lineCheckResult.onuDistance
+                            ? ` · Distance: ${lineCheckResult.onuDistance}`
+                            : typeof lineCheckResult.distanceMeters === 'number'
+                              ? ` · Distance: ${lineCheckResult.distanceMeters}m`
+                              : ''}
+                          {lineCheckResult.onuUpdatedAt
+                            ? ` · Updated: ${lineCheckResult.onuUpdatedAt}`
+                            : ''}
+                          {lineCheckResult.lastDownCause
+                            ? ` · Cause: ${lineCheckResult.lastDownCause}`
+                            : ''}
+                        </div>
+                      )}
                     </div>
                     <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] font-semibold uppercase">
                       <span
@@ -1107,7 +1157,13 @@ export function IspBillingConnectCard({
                               : 'text-slate-500'
                         }
                       >
-                        ONU: {lineCheckResult.onuStatus}
+                        ONU:{' '}
+                        {lineCheckResult.onuStatus !== 'unknown'
+                          ? lineCheckResult.onuStatus
+                          : lineCheckResult.onuPower ||
+                              typeof lineCheckResult.rxPowerDbm === 'number'
+                            ? 'detected'
+                            : 'unknown'}
                         {typeof lineCheckResult.rxPowerDbm === 'number'
                           ? ` (RX ${lineCheckResult.rxPowerDbm} dBm${
                               typeof lineCheckResult.txPowerDbm === 'number'
@@ -1292,11 +1348,24 @@ export function IspBillingConnectCard({
                           {m.phoneNumber}
                         </span>
                       )}
-                      {(m.uptime || m.ipAddress || m.lastLogout) && (
+                      {(m.uptime || m.ipAddress || m.lastLogout || m.nasServer || m.activeMac) && (
                         <div className="mt-0.5 text-[11px] text-slate-500 font-mono">
-                          {m.uptime ? `Uptime: ${m.uptime}` : ''}
-                          {m.ipAddress ? `${m.uptime ? ' · ' : ''}IP: ${m.ipAddress}` : ''}
-                          {m.lastLogout ? `${m.uptime || m.ipAddress ? ' · ' : ''}Last logout: ${m.lastLogout}` : ''}
+                          {m.nasServer ? `Server: ${m.nasServer}` : ''}
+                          {m.uptime ? `${m.nasServer ? ' · ' : ''}Uptime: ${m.uptime}` : ''}
+                          {m.ipAddress ? `${m.nasServer || m.uptime ? ' · ' : ''}IP: ${m.ipAddress}` : ''}
+                          {m.activeMac ? `${m.nasServer || m.uptime || m.ipAddress ? ' · ' : ''}MAC: ${m.activeMac}` : ''}
+                          {m.lastLogout ? `${m.nasServer || m.uptime || m.ipAddress || m.activeMac ? ' · ' : ''}Last logout: ${m.lastLogout}` : ''}
+                        </div>
+                      )}
+                      {(m.oltName || m.ponPort || m.onuMac || m.onuPower || m.onuDistance || m.onuUpdatedAt) && (
+                        <div className="mt-0.5 text-[11px] text-slate-600 font-mono">
+                          ONU
+                          {m.oltName ? ` · OLT: ${m.oltName}` : ''}
+                          {m.ponPort ? ` · PON: ${m.ponPort}` : ''}
+                          {m.onuMac ? ` · MAC: ${m.onuMac}` : ''}
+                          {m.onuPower ? ` · Power: ${m.onuPower}` : ''}
+                          {m.onuDistance ? ` · Dist: ${m.onuDistance}` : ''}
+                          {m.onuUpdatedAt ? ` · Upd: ${m.onuUpdatedAt}` : ''}
                         </div>
                       )}
                     </div>
@@ -1321,15 +1390,17 @@ export function IspBillingConnectCard({
                           PPP: {m.onlineStatus}
                         </span>
                       )}
-                      {m.onuStatus && m.onuStatus !== 'unknown' && (
+                      {((m.onuStatus && m.onuStatus !== 'unknown') || Boolean(m.onuPower)) && (
                         <span
                           className={`font-semibold uppercase ${
                             m.onuStatus === 'online'
                               ? 'text-emerald-700'
-                              : 'text-red-700'
+                              : m.onuStatus && m.onuStatus !== 'unknown'
+                                ? 'text-red-700'
+                                : 'text-slate-700'
                           }`}
                         >
-                          ONU: {m.onuStatus}
+                          ONU: {m.onuStatus && m.onuStatus !== 'unknown' ? m.onuStatus : 'info'}
                           {m.onuPower ? ` (${m.onuPower})` : ''}
                         </span>
                       )}
@@ -1438,19 +1509,29 @@ export function IspBillingConnectCard({
                               ) : (
                                 <span className="text-slate-400">PPP: —</span>
                               )}
-                              {c.onuStatus && c.onuStatus !== 'unknown' && (
+                              {((c.onuStatus && c.onuStatus !== 'unknown') || Boolean(c.onuPower)) && (
                                 <span
                                   className={`font-semibold uppercase ${
                                     c.onuStatus === 'online'
                                       ? 'text-emerald-700'
-                                      : 'text-red-700'
+                                      : c.onuStatus && c.onuStatus !== 'unknown'
+                                        ? 'text-red-700'
+                                        : 'text-slate-700'
                                   }`}
                                 >
-                                  ONU: {c.onuStatus}
+                                  ONU: {c.onuStatus && c.onuStatus !== 'unknown' ? c.onuStatus : 'info'}
                                   {c.onuPower ? ` (${c.onuPower})` : ''}
                                 </span>
                               )}
                             </div>
+                            {(c.ponPort || c.onuDistance || c.oltName || c.onuMac) && (
+                              <div className="mt-0.5 text-[10px] text-slate-500">
+                                {c.oltName ? `${c.oltName}` : ''}
+                                {c.ponPort ? `${c.oltName ? ' · ' : ''}PON ${c.ponPort}` : ''}
+                                {c.onuDistance ? ` · ${c.onuDistance}` : ''}
+                                {c.onuMac ? ` · ${c.onuMac}` : ''}
+                              </div>
+                            )}
                           </td>
                           <td className="px-3 py-2 font-mono text-[11px] font-semibold uppercase">
                             <span

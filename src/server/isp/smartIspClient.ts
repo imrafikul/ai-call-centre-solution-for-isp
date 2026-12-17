@@ -576,6 +576,42 @@ function decodeHtmlEntities(input: string): string {
     });
 }
 
+function stripHtmlNonRenderedSections(html: string): string {
+  const raw = String(html || '');
+  const withoutScripts = raw
+    .replace(
+      /<script(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*[^/])?>[\s\S]*?<\/script>/gi,
+      ' '
+    )
+    .replace(/<style(?:\s+[^>]*)?>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript(?:\s+[^>]*)?>[\s\S]*?<\/noscript>/gi, ' ');
+  const withoutComments = withoutScripts.replace(/<!--[\s\S]*?-->/g, ' ');
+  if (withoutScripts.length > 1000 && withoutComments.length < withoutScripts.length * 0.1) {
+    return withoutScripts;
+  }
+  return withoutComments;
+}
+
+function looksLikeJsCodeFragment(val: string): boolean {
+  const s = String(val || '').trim();
+  if (!s) return false;
+  return (
+    /escHtml\s*\(/i.test(s) ||
+    /['"]\s*\+\s*[a-zA-Z_$]/.test(s) ||
+    /[a-zA-Z_$][\w.]*\s*\+\s*['"]/.test(s) ||
+    /\$\{[^}]+\}/.test(s) ||
+    /=>|\bfunction\s*\(/.test(s)
+  );
+}
+
+function cleanDisplayValue(val?: string): string {
+  const s = String(val || '').trim();
+  if (!s) return '';
+  if (looksLikeJsCodeFragment(s)) return '';
+  if (/^(?:-|—|--|n\/a|na|null|undefined|loading\.{0,3})$/i.test(s)) return '';
+  return s;
+}
+
 function stripHtmlTags(cellHtml: string): string {
   return decodeHtmlEntities(
     cellHtml
@@ -686,13 +722,46 @@ function normalizeOnuStatus(
   return 'unknown';
 }
 
+export function parseOnuDbmValue(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const clean = stripHtmlTags(raw);
+  const m = clean.match(/(-?\d{1,2}(?:\.\d{1,2})?)\s*dBm/i);
+  if (m) {
+    const n = Number(m[1]);
+    return Number.isFinite(n) && n >= -50 && n <= 10 ? n : undefined;
+  }
+  const numOnly = clean.match(/^(-?\d{1,2}(?:\.\d{1,2})?)$/);
+  if (numOnly) {
+    const n = Number(numOnly[1]);
+    return Number.isFinite(n) && n >= -50 && n <= 10 ? n : undefined;
+  }
+  return undefined;
+}
+
+export function parseOnuDistanceMeters(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const clean = stripHtmlTags(raw).trim();
+  const kmMatch = clean.match(/(\d+(?:\.\d+)?)\s*km\b/i);
+  if (kmMatch) {
+    const n = Number(kmMatch[1]) * 1000;
+    return Number.isFinite(n) ? Math.round(n) : undefined;
+  }
+  const mMatch = clean.match(/(\d+(?:\.\d+)?)\s*m?\b/i);
+  if (mMatch) {
+    const n = Number(mMatch[1]);
+    return Number.isFinite(n) ? Math.round(n) : undefined;
+  }
+  return undefined;
+}
+
 function extractOnuPowerText(raw: string): string | undefined {
   const clean = stripHtmlTags(raw);
-  if (!clean) return undefined;
-  const dbmMatch = clean.match(/(-?\d{1,2}(?:\.\d{1,2})?\s*dBm)/i);
-  if (dbmMatch) return dbmMatch[1].replace(/\s+/g, ' ').trim();
+  if (!clean || looksLikeJsCodeFragment(clean)) return undefined;
+  const dbmMatch = clean.match(/(-?\d{1,2}(?:\.\d{1,2})?)\s*dBm/i);
+  if (dbmMatch) return `${dbmMatch[1]} dBm`;
   const numOnly = clean.match(/^(-\d{1,2}(?:\.\d{1,2})?)$/);
   if (numOnly) return `${numOnly[1]} dBm`;
+  if (/^(?:--|n\/a|na|-|—|0|loading\.{0,3})$/i.test(clean)) return undefined;
   return clean.length <= 32 ? clean : undefined;
 }
 
@@ -701,7 +770,7 @@ function extractInlineSignalFromHtml(html: string): {
   onuStatus?: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
   onuPower?: string;
 } {
-  const clean = stripHtmlTags(html);
+  const clean = stripHtmlTags(stripHtmlNonRenderedSections(html));
   const res: {
     onlineStatus?: 'online' | 'offline' | 'unknown';
     onuStatus?: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
@@ -735,7 +804,8 @@ function extractInlineSignalFromHtml(html: string): {
 }
 
 function extractTableHeaders(html: string): string[] {
-  const tables = html.match(/<table\b[\s\S]*?<\/table>/gi) || [];
+  const safeHtml = stripHtmlNonRenderedSections(html);
+  const tables = safeHtml.match(/<table\b[\s\S]*?<\/table>/gi) || [];
   let best: string[] = [];
   for (const table of tables) {
     const trMatches = table.match(/<tr\b[\s\S]*?<\/tr>/gi) || [];
@@ -919,6 +989,10 @@ function parseArrayRowWithHeaders(
   const onuStatus = onuIdx >= 0 ? normalizeOnuStatus(rawCell(onuIdx)) : 'unknown';
   const onuPower = onuPowerIdx >= 0 ? extractOnuPowerText(rawCell(onuPowerIdx)) : undefined;
 
+  const uptime = cleanDisplayValue(cell(uptimeIdx));
+  const lastLogout = cleanDisplayValue(cell(lastLogoutIdx));
+  const ipAddress = cleanDisplayValue(cell(ipIdx));
+
   return {
     id: `sisp_arr_${rowIndex + 1}_${Date.now().toString(36)}`,
     name: name || username || phoneNumber,
@@ -933,9 +1007,9 @@ function parseArrayRowWithHeaders(
     ...(onlineStatus !== 'unknown' ? { onlineStatus } : {}),
     ...(onuStatus !== 'unknown' ? { onuStatus } : {}),
     ...(onuPower ? { onuPower } : {}),
-    ...(cell(uptimeIdx) ? { uptime: cell(uptimeIdx) } : {}),
-    ...(cell(lastLogoutIdx) ? { lastLogout: cell(lastLogoutIdx) } : {}),
-    ...(cell(ipIdx) ? { ipAddress: cell(ipIdx) } : {}),
+    ...(uptime ? { uptime } : {}),
+    ...(lastLogout ? { lastLogout } : {}),
+    ...(ipAddress ? { ipAddress } : {}),
     zone: cell(zoneIdx) || undefined,
     syncedAt,
   };
@@ -1194,23 +1268,29 @@ export function parseRowsFromJson(
       'dbm'
     );
     const onuPower = extractOnuPowerText(rawOnuPower);
-    const uptime = pick('uptime', 'up_time', 'sessionTime', 'session_time');
-    const lastLogout = pick(
-      'lastLogout',
-      'last_logout',
-      'lastOffline',
-      'last_offline',
-      'lastSeen',
-      'last_seen',
-      'lastDisconnected'
+    const uptime = cleanDisplayValue(
+      pick('uptime', 'up_time', 'sessionTime', 'session_time')
     );
-    const ipAddress = pick(
-      'ipAddress',
-      'ip_address',
-      'framedIpAddress',
-      'remoteAddress',
-      'callerId',
-      'caller_id'
+    const lastLogout = cleanDisplayValue(
+      pick(
+        'lastLogout',
+        'last_logout',
+        'lastOffline',
+        'last_offline',
+        'lastSeen',
+        'last_seen',
+        'lastDisconnected'
+      )
+    );
+    const ipAddress = cleanDisplayValue(
+      pick(
+        'ipAddress',
+        'ip_address',
+        'framedIpAddress',
+        'remoteAddress',
+        'callerId',
+        'caller_id'
+      )
     );
 
     out.push({
@@ -1245,7 +1325,8 @@ export function parseSmartIspHtmlTables(
   html: string,
   syncedAt: string = new Date().toISOString()
 ): SmartIspCustomerRecord[] {
-  const tables = html.match(/<table\b[\s\S]*?<\/table>/gi) || [];
+  const safeHtml = stripHtmlNonRenderedSections(html);
+  const tables = safeHtml.match(/<table\b[\s\S]*?<\/table>/gi) || [];
   let bestCustomers: SmartIspCustomerRecord[] = [];
 
   for (const table of tables) {
@@ -1356,6 +1437,10 @@ export function parseSmartIspHtmlTables(
       const onuPower =
         onuPowerIdx >= 0 ? extractOnuPowerText(rawCell(onuPowerIdx)) : undefined;
 
+      const uptime = cleanDisplayValue(cell(uptimeIdx));
+      const lastLogout = cleanDisplayValue(cell(lastLogoutIdx));
+      const ipAddress = cleanDisplayValue(cell(ipIdx));
+
       parsed.push({
         id: `sisp_html_${r + 1}_${Date.now().toString(36)}`,
         name: name || username || phoneNumber,
@@ -1370,9 +1455,9 @@ export function parseSmartIspHtmlTables(
         ...(onlineStatus !== 'unknown' ? { onlineStatus } : {}),
         ...(onuStatus !== 'unknown' ? { onuStatus } : {}),
         ...(onuPower ? { onuPower } : {}),
-        ...(cell(uptimeIdx) ? { uptime: cell(uptimeIdx) } : {}),
-        ...(cell(lastLogoutIdx) ? { lastLogout: cell(lastLogoutIdx) } : {}),
-        ...(cell(ipIdx) ? { ipAddress: cell(ipIdx) } : {}),
+        ...(uptime ? { uptime } : {}),
+        ...(lastLogout ? { lastLogout } : {}),
+        ...(ipAddress ? { ipAddress } : {}),
         zone: cell(zoneIdx) || undefined,
         syncedAt,
       });
@@ -1902,70 +1987,392 @@ export async function syncSmartIspCustomers(
   );
 }
 
+function computeRemainingDaysFromExpiry(expiredDate: string): number | null {
+  const clean = String(expiredDate || '').trim();
+  if (!clean || clean === 'N/A' || clean === '-') return null;
+
+  let targetMs = Number.NaN;
+  const dmy = clean.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+  if (dmy) {
+    const day = Number(dmy[1]);
+    const month = Number(dmy[2]);
+    const rawYear = Number(dmy[3]);
+    const year = dmy[3].length === 2 ? 2000 + rawYear : rawYear;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      targetMs = Date.UTC(year, month - 1, day, 23, 59, 59) - 6 * 3600_000;
+    }
+  } else if (/^\d{4}-\d{2}-\d{2}/.test(clean)) {
+    const parsed = Date.parse(`${clean.slice(0, 10)}T23:59:59+06:00`);
+    if (Number.isFinite(parsed)) targetMs = parsed;
+  }
+
+  if (!Number.isFinite(targetMs)) return null;
+  return Math.ceil((targetMs - Date.now()) / 86_400_000);
+}
+
+interface ProfileTableExtraction {
+  pairs: Array<[string, string, string]>;
+  onuPairs: Array<[string, string, string]>;
+  serverPairs: Array<[string, string, string]>;
+  uptimeRowHtml: string;
+  onuSectionHtml: string;
+  hasOnuSection: boolean;
+}
+
+function extractProfileTablePairs(rawHtml: string): ProfileTableExtraction {
+  const html = stripHtmlNonRenderedSections(rawHtml);
+  const pairs: Array<[string, string, string]> = [];
+  const onuPairs: Array<[string, string, string]> = [];
+  const serverPairs: Array<[string, string, string]> = [];
+  let uptimeRowHtml = '';
+  let onuSectionHtml = '';
+  let hasOnuSection = false;
+
+  const seenPairKeys = new Set<string>();
+  const pushPair = (
+    target: Array<[string, string, string]>,
+    rawKey: string,
+    rawCellHtml: string,
+    allowEmptyValue = false
+  ) => {
+    const k = stripHtmlTags(rawKey).replace(/[:：]+$/, '').trim().toLowerCase();
+    const v = stripHtmlTags(rawCellHtml).trim();
+    if (!k || k.length > 50 || v.length > 200) return;
+    if (looksLikeJsCodeFragment(k) || looksLikeJsCodeFragment(v)) return;
+    if (!allowEmptyValue && !v) return;
+    const dedupeTag = `${target === onuPairs ? 'onu' : target === serverPairs ? 'srv' : 'gen'}:${k}:${v}`;
+    if (seenPairKeys.has(dedupeTag)) return;
+    seenPairKeys.add(dedupeTag);
+    pairs.push([k, v, rawCellHtml]);
+    if (target !== pairs) target.push([k, v, rawCellHtml]);
+  };
+
+  const processTr = (
+    tr: string,
+    isOnuTable: boolean,
+    bucket: Array<[string, string, string]>
+  ) => {
+    const cells = Array.from(tr.match(/<t[hd]\b[\s\S]*?<\/t[hd]>/gi) || []);
+    if (cells.length === 0) return;
+
+    const c0 = cells[0] ?? '';
+    const c1 = cells[1] ?? '';
+    const c2 = cells[2] ?? '';
+    const firstKey = stripHtmlTags(c0).replace(/[:：]+$/, '').trim().toLowerCase();
+    if (/^uptime$|^up\s*time$/.test(firstKey) && !uptimeRowHtml) {
+      uptimeRowHtml = tr;
+    }
+
+    if (cells.length === 2) {
+      pushPair(bucket, c0, c1, isOnuTable);
+    } else if (cells.length === 3) {
+      pushPair(bucket, c0, c1, isOnuTable);
+      const thirdText = stripHtmlTags(c2).trim();
+      if (thirdText || /online|offline|enabled|disabled|dot-|badge-|text-/i.test(c2)) {
+        pushPair(bucket, `__extra_${firstKey}`, c2, true);
+      }
+    } else if (cells.length >= 4) {
+      if (cells.length % 2 === 0) {
+        for (let i = 0; i + 1 < cells.length; i += 2) {
+          pushPair(bucket, cells[i] ?? '', cells[i + 1] ?? '', isOnuTable);
+        }
+      } else {
+        const thTdPairs = Array.from(
+          tr.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>\s*<td\b[^>]*>([\s\S]*?)<\/td>/gi)
+        );
+        if (thTdPairs.length > 0) {
+          for (const p of thTdPairs) {
+            pushPair(bucket, p[1] ?? '', p[2] ?? '', isOnuTable);
+          }
+        } else {
+          for (let i = 0; i + 1 < cells.length; i += 2) {
+            pushPair(bucket, cells[i] ?? '', cells[i + 1] ?? '', isOnuTable);
+          }
+        }
+        if (/^uptime$|^up\s*time$|^billing\s*status$|^status$/.test(firstKey) && c2) {
+          pushPair(bucket, `__extra_${firstKey}`, c2, true);
+        }
+      }
+    }
+  };
+
+  const tableMatches = html.matchAll(/<table\b[\s\S]*?<\/table>/gi);
+  for (const tm of tableMatches) {
+    const tableHtml = tm[0];
+    const tableIdx = tm.index ?? 0;
+    const preContext = html.slice(Math.max(0, tableIdx - 600), tableIdx);
+    const contextText = stripHtmlTags(`${preContext} ${tableHtml.slice(0, 500)}`).toLowerCase();
+
+    const isOnuTable =
+      /onu\s*information|laser\s*log|pon\s*id|\bolt\b/i.test(contextText) &&
+      (/power|distance|pon|olt/i.test(contextText));
+    const isServerTable =
+      /server\s*information|active\s*mac|save\s*mac|\buptime\b|last\s*logout/i.test(contextText);
+
+    if (isOnuTable) {
+      hasOnuSection = true;
+      onuSectionHtml += ' ' + tableHtml;
+    }
+
+    const bucket = isOnuTable ? onuPairs : isServerTable ? serverPairs : pairs;
+    const trMatches = tableHtml.match(/<tr\b[\s\S]*?<\/tr>/gi) || [];
+    for (const tr of trMatches) {
+      processTr(tr, isOnuTable, bucket);
+    }
+  }
+
+  // Fallback for nested tables or partial fragments: scan all <tr> elements globally
+  for (const trMatch of html.matchAll(/<tr\b[\s\S]*?<\/tr>/gi)) {
+    const tr = trMatch[0];
+    const trText = stripHtmlTags(tr).toLowerCase();
+    const looksOnuRow = /\bolt\b|pon\s*id|onu\s*mac|\bpower\b|\bdistance\b/i.test(trText);
+    const looksServerRow = /\buptime\b|last\s*logout|active\s*mac|save\s*mac|ip\s*address|data\s*used/i.test(trText);
+    if (looksOnuRow) {
+      hasOnuSection = true;
+      onuSectionHtml += ' ' + tr;
+    }
+    processTr(
+      tr,
+      looksOnuRow,
+      looksOnuRow ? onuPairs : looksServerRow ? serverPairs : pairs
+    );
+  }
+
+  // Fallback for non-table Bootstrap div/row or list layouts
+  if (pairs.length < 4) {
+    for (const dm of html.matchAll(
+      /<(div|li|p)\b[^>]*class=["'][^"']*(?:row|list-group-item|info-row|detail)[^"']*["'][^>]*>([\s\S]{5,600}?)<\/\1>/gi
+    )) {
+      const inner = dm[2] || '';
+      const children = Array.from(
+        inner.matchAll(/<(div|span|strong|b|label|small)\b[^>]*>([\s\S]*?)<\/\1>/gi)
+      );
+      if (children.length >= 2) {
+        const kText = stripHtmlTags(children[0]?.[2] ?? '').replace(/[:：]+$/, '').trim().toLowerCase();
+        const looksOnu = /^(?:olt|onu|pon|power|distance)$/.test(kText);
+        pushPair(looksOnu ? onuPairs : pairs, children[0]?.[2] ?? '', children[1]?.[2] ?? '', looksOnu);
+      }
+    }
+  }
+
+  return { pairs, onuPairs, serverPairs, uptimeRowHtml, onuSectionHtml, hasOnuSection };
+}
+
+function buildLineAndOnuMetricsFromExtraction(
+  ext: ProfileTableExtraction,
+  rawHtml: string
+): Partial<SmartIspCustomerRecord> {
+  const { pairs, onuPairs, serverPairs, uptimeRowHtml, onuSectionHtml, hasOnuSection } = ext;
+  const html = stripHtmlNonRenderedSections(rawHtml);
+
+  const findIn = (
+    list: Array<[string, string, string]>,
+    re: RegExp
+  ): string => {
+    const hit = list.find(([k]) => re.test(k));
+    return hit ? hit[1] : '';
+  };
+  const findRawIn = (
+    list: Array<[string, string, string]>,
+    re: RegExp
+  ): string => {
+    const hit = list.find(([k]) => re.test(k));
+    return hit ? hit[2] : '';
+  };
+  const findVal = (re: RegExp): string => findIn(pairs, re);
+  const findRawVal = (re: RegExp): string => findRawIn(pairs, re);
+
+  const onlineRaw =
+    findRawVal(/^__extra_uptime$|^__extra_up\s*time$/i) ||
+    findRawVal(/online|mikrotik|ppp\s*status|session|running|conn/i) ||
+    uptimeRowHtml;
+
+  const uptime = cleanDisplayValue(
+    findVal(/^uptime$|^up\s*time$|connected\s*for|session\s*time/i)
+  );
+  const lastLogout = cleanDisplayValue(
+    findVal(/last\s*logout|last\s*offline|last\s*seen/i)
+  );
+  const ipAddress = cleanDisplayValue(
+    findVal(/^ip$|ip\s*address|remote\s*ip|framed\s*ip/i)
+  );
+  const activeMac = cleanDisplayValue(
+    findIn(serverPairs, /^active\s*mac$|^save\s*mac$|^mac\s*address$/i) ||
+      findVal(/^active\s*mac$|^save\s*mac$/i)
+  );
+  const routerVendor = cleanDisplayValue(
+    findIn(serverPairs, /device\s*\/?\s*vendor|vendor/i) ||
+      findVal(/device\s*\/?\s*vendor|vendor/i)
+  );
+  const nasServer = cleanDisplayValue(
+    findIn(serverPairs, /^server$|^nas$/i) ||
+      findVal(/^server$|^nas$/i)
+  );
+  const dataUsed = cleanDisplayValue(
+    findIn(serverPairs, /^data\s*used$|total\s*data/i) ||
+      findVal(/^data\s*used$|total\s*data/i)
+  );
+
+  // ONU Information fields (preferring the dedicated Onu Information table when present)
+  const oltName = cleanDisplayValue(
+    findIn(onuPairs, /^olt(?:\s*name)?$/i) ||
+      findVal(/^olt(?:\s*name)?$/i)
+  );
+  const onuMac = cleanDisplayValue(
+    findIn(onuPairs, /^mac(?:\s*address)?$|^onu\s*mac$/i) ||
+      findVal(/^onu\s*mac$/i)
+  );
+  const ponPort = cleanDisplayValue(
+    findIn(onuPairs, /pon\s*id|pon\s*port|^pon$/i) ||
+      findVal(/pon\s*id|pon\s*port/i)
+  );
+  const onuUpdatedAt = cleanDisplayValue(
+    findIn(onuPairs, /^update(?:d)?(?:\s*at|\s*time)?$/i)
+  );
+  const onuDistance = cleanDisplayValue(
+    findIn(onuPairs, /^distance$|onu\s*distance|fiber\s*distance/i) ||
+      findVal(/onu\s*distance|fiber\s*distance|^distance$/i)
+  );
+  const onuRaw =
+    findRawIn(onuPairs, /onu\s*status|olt\s*status|pon\s*status|^status$|^state$/i) ||
+    findRawVal(/onu\s*status|onu\s*state|olt\s*status|pon\s*status|^onu$/i);
+  const onuPowerRaw =
+    findRawIn(onuPairs, /rx\s*power|onu\s*power|optical(?:\s*power)?|^power$|dbm|signal/i) ||
+    findRawVal(/rx\s*power|onu\s*power|optical(?:\s*power)?|^(?!.*power\s*off)power$|dbm|signal/i);
+
+  const inlineSignal = extractInlineSignalFromHtml(html);
+
+  let onlineStatus = normalizeOnlineStatus(onlineRaw);
+  if (onlineStatus === 'unknown' && uptimeRowHtml) {
+    onlineStatus = normalizeOnlineStatus(uptimeRowHtml);
+  }
+  if (
+    onlineStatus === 'unknown' &&
+    uptime &&
+    /\d+\s*[hmsd]|\d+:\d+/.test(uptime)
+  ) {
+    onlineStatus = 'online';
+  }
+  if (onlineStatus === 'unknown' && inlineSignal.onlineStatus) {
+    onlineStatus = inlineSignal.onlineStatus;
+  }
+
+  const onuPower =
+    extractOnuPowerText(onuPowerRaw) || inlineSignal.onuPower;
+  const onuPowerDbm = parseOnuDbmValue(onuPower);
+
+  let onuStatus = normalizeOnuStatus(onuRaw);
+  if (onuStatus === 'unknown' && onuPowerRaw) {
+    const fromPowerText = normalizeOnuStatus(onuPowerRaw);
+    if (
+      fromPowerText === 'los' ||
+      fromPowerText === 'power_off' ||
+      fromPowerText === 'offline'
+    ) {
+      onuStatus = fromPowerText;
+    }
+  }
+  if (onuStatus === 'unknown' && onuPowerDbm !== undefined) {
+    if (onuPowerDbm === 0 || onuPowerDbm <= -40) {
+      onuStatus = 'offline';
+    } else if (onuPowerDbm < 0 && onuPowerDbm > -40) {
+      onuStatus = 'online';
+    }
+  }
+  if (
+    onuStatus === 'unknown' &&
+    (hasOnuSection || oltName || onuMac || ponPort || onuDistance)
+  ) {
+    const strippedPower = stripHtmlTags(onuPowerRaw).trim().toLowerCase();
+    const onuText = stripHtmlTags(onuSectionHtml).toLowerCase();
+    if (/\blos\b|wire\s*down|fiber\s*cut/.test(onuText)) {
+      onuStatus = 'los';
+    } else if (/power\s*off|dying\s*gasp/.test(onuText)) {
+      onuStatus = 'power_off';
+    } else if (
+      strippedPower === '-' ||
+      strippedPower === '--' ||
+      strippedPower === 'n/a' ||
+      strippedPower === '0' ||
+      /\boffline\b|\bdown\b|no\s*data/.test(onuText)
+    ) {
+      onuStatus = 'offline';
+    }
+  }
+  if (onuStatus === 'unknown' && inlineSignal.onuStatus) {
+    onuStatus = inlineSignal.onuStatus;
+  }
+
+  return {
+    ...(onlineStatus !== 'unknown' ? { onlineStatus } : {}),
+    ...(onuStatus !== 'unknown' ? { onuStatus } : {}),
+    ...(onuPower ? { onuPower } : {}),
+    ...(oltName ? { oltName } : {}),
+    ...(onuMac ? { onuMac } : {}),
+    ...(ponPort ? { ponPort } : {}),
+    ...(onuDistance ? { onuDistance } : {}),
+    ...(onuUpdatedAt ? { onuUpdatedAt } : {}),
+    ...(uptime ? { uptime } : {}),
+    ...(lastLogout ? { lastLogout } : {}),
+    ...(ipAddress ? { ipAddress } : {}),
+    ...(activeMac ? { activeMac } : {}),
+    ...(routerVendor ? { routerVendor } : {}),
+    ...(nasServer ? { nasServer } : {}),
+    ...(dataUsed ? { dataUsed } : {}),
+  };
+}
+
 /**
- * Parses single-customer profile/detail HTML pages (e.g. <tr><th>Package</th><td>20 Mbps</td></tr>).
+ * Parses single-customer profile/detail HTML pages (e.g. SmartISP client-info.php with
+ * Account Information, Billing Information, Server Information, and Onu Information tables).
  */
 export function parseSmartIspProfilePage(
   html: string,
   fallbackQuery: string,
   syncedAt: string = new Date().toISOString()
 ): SmartIspCustomerRecord | null {
-  const pairs: Array<[string, string, string]> = [];
-  const trMatches = html.match(/<tr\b[\s\S]*?<\/tr>/gi) || [];
-  for (const tr of trMatches) {
-    const cells = tr.match(/<t[hd]\b[\s\S]*?<\/t[hd]>/gi) || [];
-    if (cells.length === 2) {
-      const k = stripHtmlTags(cells[0]).replace(/[:：]+$/, '').trim().toLowerCase();
-      const v = stripHtmlTags(cells[1]).trim();
-      if (k && v && k.length <= 50 && v.length <= 160) {
-        pairs.push([k, v, cells[1]]);
-      }
-    }
-  }
-
+  const ext = extractProfileTablePairs(html);
+  const { pairs } = ext;
   if (pairs.length < 2) return null;
 
   const findVal = (re: RegExp): string => {
     const hit = pairs.find(([k]) => re.test(k));
     return hit ? hit[1] : '';
   };
-  const findRawVal = (re: RegExp): string => {
-    const hit = pairs.find(([k]) => re.test(k));
-    return hit ? hit[2] : '';
-  };
 
-  const name = findVal(/client\s*name|customer\s*name|^name$|full\s*name/i);
-  const username = findVal(/user\s*name|pppoe|user\s*id|client\s*code|login/i);
+  const name = cleanDisplayValue(
+    findVal(/client\s*name|customer\s*name|^name$|full\s*name/i)
+  );
+  const username = cleanDisplayValue(
+    findVal(/user\s*name|pppoe|user\s*id|client\s*code|subscription\s*id|login/i)
+  );
   const phoneNumber = extractPhoneFromText(
     findVal(/mobile|phone|contact|cell/i) || ''
   );
-  const packageName = findVal(/package|plan|profile|bandwidth|speed/i);
-  const billAmount = findVal(/monthly\s*bill|m\.?\s*bill|^bill$|package\s*price|amount/i);
-  const dueAmount = findVal(/^due$|due\s*amount|balance|payable/i);
-  const expiredDate = findVal(/expir|exp\.?\s*date|bill\s*date|due\s*date/i);
-  const remainingDays = parseRemainingDaysVal(
+  const packageName = cleanDisplayValue(
+    findVal(/package|plan(?!\s*price)|profile|bandwidth|speed/i)
+  );
+  const billAmount = cleanDisplayValue(
+    findVal(/^bill$|monthly\s*bill|m\.?\s*bill|plan\s*price|package\s*price|amount/i)
+  );
+  const dueAmount = cleanDisplayValue(findVal(/^due$|due\s*amount|payable/i));
+  const expiredDate = cleanDisplayValue(
+    findVal(/expir|exp\.?\s*date|bill\s*date|due\s*date/i)
+  );
+  const parsedRemainingDays = parseRemainingDaysVal(
     findVal(/r\.?\s*days|rem\.?\s*days|remaining/i)
   );
-  const statusText = findVal(/^(?!.*onu).*status|state|billing\s*status/i);
-  const onlineRaw = findRawVal(/online|mikrotik|ppp\s*status|session|running|conn/i);
-  const onuRaw = findRawVal(/onu\s*status|onu\s*state|olt\s*status|pon\s*status|^onu$/i);
-  const onuPowerRaw = findVal(/rx\s*power|onu\s*power|optical|dbm|signal/i);
-  const uptime = findVal(/uptime|up\s*time|connected\s*for|session\s*time/i);
-  const lastLogout = findVal(/last\s*logout|last\s*offline|last\s*seen/i);
-  const ipAddress = findVal(/^ip$|ip\s*address|remote\s*ip|framed\s*ip/i);
-  const zone = findVal(/zone|area|pop|box/i);
+  const remainingDays =
+    parsedRemainingDays !== null
+      ? parsedRemainingDays
+      : computeRemainingDaysFromExpiry(expiredDate);
 
-  const inlineSignal = extractInlineSignalFromHtml(html);
-  const onlineStatus =
-    normalizeOnlineStatus(onlineRaw) !== 'unknown'
-      ? normalizeOnlineStatus(onlineRaw)
-      : inlineSignal.onlineStatus || 'unknown';
-  const onuStatus =
-    normalizeOnuStatus(onuRaw) !== 'unknown'
-      ? normalizeOnuStatus(onuRaw)
-      : inlineSignal.onuStatus || 'unknown';
-  const onuPower =
-    extractOnuPowerText(onuPowerRaw) || inlineSignal.onuPower;
+  const statusText =
+    findVal(/^billing\s*status$/i) ||
+    findVal(/^(?!.*onu)(?!.*online).*status|state/i);
+  const extraStatusText = findVal(/^__extra_billing\s*status$|^__extra_status$/i);
+  const combinedBillingStatus = `${statusText} ${extraStatusText}`.trim();
+  const zone = cleanDisplayValue(findVal(/^zone$|area|pop|box/i));
 
   // Must actually look like a customer profile containing at least 2 real fields
   const score =
@@ -1975,6 +2382,8 @@ export function parseSmartIspProfilePage(
     (billAmount || dueAmount ? 1 : 0) +
     (packageName ? 1 : 0);
   if (score < 2) return null;
+
+  const lineMetrics = buildLineAndOnuMetricsFromExtraction(ext, html);
 
   return {
     id: `sisp_live_${Date.now().toString(36)}`,
@@ -1986,16 +2395,819 @@ export function parseSmartIspProfilePage(
     dueAmount: dueAmount || undefined,
     expiredDate: expiredDate || 'N/A',
     remainingDays,
-    status: normalizeCustomerStatus(statusText, remainingDays),
-    ...(onlineStatus !== 'unknown' ? { onlineStatus } : {}),
-    ...(onuStatus !== 'unknown' ? { onuStatus } : {}),
-    ...(onuPower ? { onuPower } : {}),
-    ...(uptime ? { uptime } : {}),
-    ...(lastLogout ? { lastLogout } : {}),
-    ...(ipAddress ? { ipAddress } : {}),
+    status: normalizeCustomerStatus(combinedBillingStatus, remainingDays),
+    ...lineMetrics,
     zone: zone || undefined,
     syncedAt,
   };
+}
+
+function extractBalancedBraceBlock(source: string, openIdx: number): string {
+  if (source[openIdx] !== '{') return '';
+  let depth = 0;
+  let quote: '"' | "'" | '`' | null = null;
+  let escaped = false;
+  for (let i = openIdx; i < source.length; i++) {
+    const ch = source[i] ?? '';
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote) {
+      if (ch === '\\') {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return source.slice(openIdx, i + 1);
+      }
+    }
+  }
+  return '';
+}
+
+function extractJsScalarVars(
+  scripts: string[],
+  seed: Record<string, string>
+): Record<string, string> {
+  const vars: Record<string, string> = { ...seed };
+  for (const script of scripts) {
+    for (const m of script.matchAll(
+      /\b(?:const|let|var)\s+([a-zA-Z_$][\w$]*)\s*=\s*(['"`])([^'"`\n]{1,140})\2/g
+    )) {
+      if (m[1] && m[3] !== undefined && !vars[m[1]]) {
+        vars[m[1]] = m[3];
+      }
+    }
+    for (const m of script.matchAll(
+      /\b(?:const|let|var)\s+([a-zA-Z_$][\w$]*)\s*=\s*(\d{1,12})\b/g
+    )) {
+      if (m[1] && m[2] && !vars[m[1]]) {
+        vars[m[1]] = m[2];
+      }
+    }
+    for (const m of script.matchAll(
+      /\b(?:const|let|var)\s+([a-zA-Z_$][\w$]*)\s*=\s*new\s+URLSearchParams\([^)]*\)\.get\(\s*(['"`])([^'"`]+)\2\s*\)/g
+    )) {
+      const varName = m[1];
+      const paramName = m[3];
+      if (varName && paramName) {
+        const val = vars[paramName] || seed.subscriptionId || seed.clientId || '';
+        if (val) vars[varName] = val;
+      }
+    }
+  }
+  return vars;
+}
+
+function resolveJsStringExpr(
+  rawExpr: string,
+  jsVars: Record<string, string>
+): string {
+  const expr = String(rawExpr || '').trim();
+  if (!expr) return '';
+  // Template literal: `...${foo}...`
+  if (expr.startsWith('`') && expr.endsWith('`')) {
+    return expr.slice(1, -1).replace(/\$\{([^}]+)\}/g, (_, inner) =>
+      resolveJsStringExpr(inner, jsVars)
+    );
+  }
+  // Split string concatenation on + outside quotes
+  const parts: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | '`' | null = null;
+  let parenDepth = 0;
+  let escaped = false;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i] ?? '';
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote) {
+      current += ch;
+      if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      current += ch;
+    } else if (ch === '(') {
+      parenDepth++;
+      current += ch;
+    } else if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      current += ch;
+    } else if (ch === '+' && parenDepth === 0) {
+      parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+
+  if (parts.length > 1) {
+    return parts.map((p) => resolveJsStringExpr(p, jsVars)).join('');
+  }
+
+  const single = parts[0] || expr;
+  if (
+    (single.startsWith("'") && single.endsWith("'")) ||
+    (single.startsWith('"') && single.endsWith('"'))
+  ) {
+    return single.slice(1, -1);
+  }
+  const encMatch = single.match(/^encodeURIComponent\((.+)\)$/);
+  if (encMatch?.[1]) {
+    return encodeURIComponent(resolveJsStringExpr(encMatch[1], jsVars));
+  }
+  if (/^\d+$/.test(single)) return single;
+  if (/^[a-zA-Z_$][\w$]*$/.test(single)) {
+    return jsVars[single] ?? '';
+  }
+  return '';
+}
+
+function parseJsObjectDataMap(
+  objLiteral: string,
+  jsVars: Record<string, string>
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const inner = objLiteral.replace(/^\{|\}$/g, '').trim();
+  if (!inner) return out;
+  for (const m of inner.matchAll(
+    /(['"]?)([a-zA-Z_$][\w-]*)\1\s*:\s*([^,\n}]+(?:\([^)]*\))?)/g
+  )) {
+    const k = m[2]?.trim();
+    const rawVal = m[3]?.trim();
+    if (!k || !rawVal) continue;
+    let resolved = resolveJsStringExpr(rawVal, jsVars);
+    if (!resolved && /^(?:subscription|sub|client|user|acct|pppoe).*id$|^id$/i.test(k)) {
+      resolved = /client/i.test(k)
+        ? jsVars.clientId || jsVars.subscriptionId || ''
+        : jsVars.subscriptionId || jsVars.clientId || jsVars.username || '';
+    } else if (!resolved && /^(?:username|pppoe|user)$/i.test(k)) {
+      resolved = jsVars.username || jsVars.subscriptionId || '';
+    }
+    if (resolved) out[k] = resolved;
+  }
+  return out;
+}
+
+interface DiscoveredClientInfoRequest {
+  url: string;
+  method: 'GET' | 'POST';
+  data?: Record<string, string>;
+  priority: number;
+}
+
+export function extractClientInfoAjaxRequests(
+  html: string,
+  infoUrl: string,
+  panelOrigin: string,
+  jsVars: Record<string, string>,
+  extraScripts: string[] = []
+): DiscoveredClientInfoRequest[] {
+  const inlineScripts = Array.from(
+    html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)
+  ).map((m) => m[1] || '');
+  const scripts = [...inlineScripts, ...extraScripts].filter((s) => s.trim().length > 0);
+  if (scripts.length === 0) return [];
+
+  const mergedVars = extractJsScalarVars(scripts, jsVars);
+  const requests: DiscoveredClientInfoRequest[] = [];
+  const seen = new Set<string>();
+
+  const isSafeReadUrlAndAction = (
+    resolvedUrl: string,
+    data?: Record<string, string>
+  ): { safe: boolean; fullUrl: string; priority: number } => {
+    if (!resolvedUrl || /\$\{/.test(resolvedUrl) || /=\s*$/.test(resolvedUrl)) {
+      return { safe: false, fullUrl: '', priority: 0 };
+    }
+    try {
+      const parsed = new URL(resolvedUrl, infoUrl);
+      if (parsed.origin !== panelOrigin) {
+        return { safe: false, fullUrl: '', priority: 0 };
+      }
+      if (/\.(css|js|png|jpg|jpeg|gif|svg|ico|woff|ttf)$/i.test(parsed.pathname)) {
+        return { safe: false, fullUrl: '', priority: 0 };
+      }
+      const actionVal = (data?.action || parsed.searchParams.get('action') || '').toLowerCase();
+      const combinedPath = `${parsed.pathname}${parsed.search}`.toLowerCase();
+      if (
+        /\/(?:logout|delete|remove|disconnect|kick|unbind|suspend|disable|enable|renew|pay|recharge|update|edit|save|insert|create|upload|login|password|clientsearchbykeyword)/i.test(
+          combinedPath
+        ) ||
+        /^(?:delete|remove|disconnect|kick|unbind|suspend|disable|enable|renew|pay|recharge|update|edit|save|insert|create|clientsearchbykeyword)/i.test(
+          actionVal
+        )
+      ) {
+        return { safe: false, fullUrl: '', priority: 0 };
+      }
+      const relevanceStr = `${combinedPath} ${actionVal}`;
+      const priority =
+        /onu|olt|laser|optical|power|distance/i.test(relevanceStr)
+          ? 100
+          : /server|mikrotik|ppp|session|uptime|live|status/i.test(relevanceStr)
+            ? 80
+            : /client|info|detail/i.test(relevanceStr)
+              ? 40
+              : 10;
+      return { safe: true, fullUrl: parsed.toString(), priority };
+    } catch {
+      return { safe: false, fullUrl: '', priority: 0 };
+    }
+  };
+
+  const addReq = (
+    rawUrl: string,
+    method: 'GET' | 'POST',
+    data?: Record<string, string>
+  ) => {
+    const check = isSafeReadUrlAndAction(rawUrl, data);
+    if (!check.safe) return;
+    let finalUrl = check.fullUrl;
+    if (method === 'GET' && data && Object.keys(data).length > 0) {
+      const u = new URL(finalUrl);
+      for (const [k, v] of Object.entries(data)) {
+        if (!u.searchParams.has(k)) u.searchParams.set(k, v);
+      }
+      finalUrl = u.toString();
+    }
+    const dedupeKey = `${method}|${finalUrl}|${method === 'POST' && data ? new URLSearchParams(data).toString() : ''}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    requests.push({
+      url: finalUrl,
+      method,
+      ...(method === 'POST' && data && Object.keys(data).length > 0 ? { data } : {}),
+      priority: check.priority,
+    });
+  };
+
+  for (const script of scripts) {
+    // 1) $.ajax({ ... }) / jQuery.ajax({ ... })
+    for (const m of script.matchAll(/(?:\$|jQuery)\.ajax\s*\(\s*\{/g)) {
+      const braceStart = (m.index ?? 0) + m[0].length - 1;
+      const objBlock = extractBalancedBraceBlock(script, braceStart);
+      if (!objBlock) continue;
+      let resolvedUrl = '';
+      const urlMatch = objBlock.match(/\burl\s*:\s*([^,}]+)/);
+      if (urlMatch?.[1]) {
+        resolvedUrl = resolveJsStringExpr(urlMatch[1], mergedVars);
+      } else if (/\burl\s*,/.test(objBlock)) {
+        resolvedUrl = mergedVars.url || '';
+      }
+      if (!resolvedUrl) continue;
+      const methodMatch = objBlock.match(/\b(?:type|method)\s*:\s*(['"])(GET|POST)\1/i);
+      const method: 'GET' | 'POST' =
+        methodMatch?.[2]?.toUpperCase() === 'POST' ? 'POST' : 'GET';
+      let dataMap: Record<string, string> | undefined;
+      const dataIdx = objBlock.search(/\bdata\s*:\s*\{/);
+      if (dataIdx >= 0) {
+        const dBrace = objBlock.indexOf('{', dataIdx);
+        const dBlock = extractBalancedBraceBlock(objBlock, dBrace);
+        if (dBlock) dataMap = parseJsObjectDataMap(dBlock, mergedVars);
+      } else {
+        const strDataMatch = objBlock.match(/\bdata\s*:\s*([^,}]+)/);
+        if (strDataMatch?.[1]) {
+          const resolvedQs = resolveJsStringExpr(strDataMatch[1], mergedVars);
+          if (resolvedQs.includes('=')) {
+            dataMap = Object.fromEntries(new URLSearchParams(resolvedQs).entries());
+          }
+        }
+      }
+      addReq(resolvedUrl, method, dataMap);
+    }
+
+    // 2) $.post / $.get / $.getJSON / jQuery.post / jQuery.get
+    for (const m of script.matchAll(
+      /(?:\$|jQuery)\.(post|get|getJSON)\s*\(\s*((?:[^,()]+|\([^)]*\))+)(?:\s*,\s*(\{[^}]*\}))?/g
+    )) {
+      const fn = (m[1] || '').toLowerCase();
+      const method: 'GET' | 'POST' = fn === 'post' ? 'POST' : 'GET';
+      const resolvedUrl = resolveJsStringExpr(m[2] || '', mergedVars);
+      const dataMap = m[3] ? parseJsObjectDataMap(m[3], mergedVars) : undefined;
+      addReq(resolvedUrl, method, dataMap);
+    }
+
+    // 3) fetch(url, opts?)
+    for (const m of script.matchAll(
+      /\bfetch\s*\(\s*((?:[^,()]+|\([^)]*\))+)(?:\s*,\s*\{([\s\S]{0,600})\})?/g
+    )) {
+      const resolvedUrl = resolveJsStringExpr(m[1] || '', mergedVars);
+      const opts = m[2] || '';
+      const methodMatch = opts.match(/\bmethod\s*:\s*(['"])(GET|POST)\1/i);
+      const method: 'GET' | 'POST' =
+        methodMatch?.[2]?.toUpperCase() === 'POST' ? 'POST' : 'GET';
+      let dataMap: Record<string, string> | undefined;
+      const bodyObj = opts.match(/JSON\.stringify\s*\(\s*(\{[^}]*\})\s*\)/);
+      if (bodyObj?.[1]) {
+        dataMap = parseJsObjectDataMap(bodyObj[1], mergedVars);
+      }
+      addReq(resolvedUrl, method, dataMap);
+    }
+
+    // 4) XMLHttpRequest .open('GET'|'POST', url)
+    for (const m of script.matchAll(
+      /\.open\s*\(\s*(['"])(GET|POST)\1\s*,\s*((?:[^,()]+|\([^)]*\))+)/gi
+    )) {
+      const method: 'GET' | 'POST' =
+        (m[2] || '').toUpperCase() === 'POST' ? 'POST' : 'GET';
+      const resolvedUrl = resolveJsStringExpr(m[3] || '', mergedVars);
+      addReq(resolvedUrl, method);
+    }
+
+    // 5) Fallback: explicit controller/API PHP URLs mentioning ONU/OLT/Server/Live
+    for (const m of script.matchAll(
+      /(['"`])((?:\/?(?:app\/Controller|api|ajax)\/|[a-zA-Z0-9_-]*(?:onu|olt|laser|optical|server|mikrotik|ppp|live))[a-zA-Z0-9_./-]*\.php(?:\?[^'"`\s]*)?)\1/gi
+    )) {
+      const raw = m[2] || '';
+      if (!/onu|olt|laser|optical|server|mikrotik|ppp|live|uptime|signal/i.test(raw)) {
+        continue;
+      }
+      const sep = raw.includes('?') ? '&' : '?';
+      const subId = mergedVars.subscriptionId || mergedVars.clientId || '';
+      const withId =
+        subId && /=\s*$/.test(raw)
+          ? `${raw}${encodeURIComponent(subId)}`
+          : subId && !/subscriptionId=|clientId=|id=/i.test(raw)
+            ? `${raw}${sep}subscriptionId=${encodeURIComponent(subId)}`
+            : raw;
+      addReq(withId, 'GET');
+    }
+  }
+
+  return requests.sort((a, b) => b.priority - a.priority).slice(0, 8);
+}
+
+export function parseDynamicJsonProfileEnrichment(
+  rawText: string
+): Partial<SmartIspCustomerRecord> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  const out: Partial<SmartIspCustomerRecord> = {};
+  let rawVlan = '';
+
+  const pickStr = (obj: Record<string, unknown>, keys: string[]): string => {
+    for (const k of keys) {
+      const v = obj[k];
+      if (v === undefined || v === null) continue;
+      const s = cleanDisplayValue(stripHtmlTags(String(v)));
+      if (s) return s;
+    }
+    return '';
+  };
+
+  const inspectObject = (
+    obj: Record<string, unknown>,
+    depth: number,
+    inOnuContext: boolean
+  ) => {
+    if (depth > 4) return;
+
+    const nameVal = pickStr(obj, ['clientName', 'customerName', 'fullName', 'client_name']);
+    if (nameVal && !out.name) out.name = nameVal;
+
+    const usernameVal = pickStr(obj, [
+      'pppoeUsername',
+      'pppoe_username',
+      'pppoeUser',
+      'username',
+      'userName',
+      'subscriptionId',
+    ]);
+    if (usernameVal && !out.username) out.username = usernameVal;
+
+    const phoneVal = extractPhoneFromText(
+      pickStr(obj, ['mobileNo', 'mobile_no', 'mobile', 'phoneNumber', 'phone', 'contactNo'])
+    );
+    if (phoneVal && !out.phoneNumber) out.phoneNumber = phoneVal;
+
+    const pkgVal = pickStr(obj, ['packagePlan', 'packageName', 'planName', 'package']);
+    if (pkgVal && !out.packageName) out.packageName = pkgVal;
+
+    const billVal = pickStr(obj, ['monthlyBill', 'billAmount', 'planPrice', 'bill']);
+    if (billVal && !out.billAmount) out.billAmount = billVal;
+
+    const dueVal = pickStr(obj, ['dueAmount', 'due_amount', 'due', 'payable']);
+    if (dueVal && !out.dueAmount) out.dueAmount = dueVal;
+
+    const expVal = pickStr(obj, ['expiryDate', 'expiredDate', 'expireDate', 'expire_date']);
+    if (expVal && !out.expiredDate) out.expiredDate = expVal;
+
+    const zoneVal = pickStr(obj, ['zoneName', 'zone_name', 'zone', 'subZone', 'area']);
+    if (zoneVal && !out.zone) out.zone = zoneVal;
+
+    const oltName = pickStr(obj, ['oltName', 'olt_name', 'oltTitle', 'oltDevice', 'olt']);
+    if (oltName && !out.oltName) out.oltName = oltName;
+
+    const onuMac = pickStr(
+      obj,
+      inOnuContext
+        ? ['onuMac', 'onu_mac', 'ontMac', 'macAddress', 'mac']
+        : ['onuMac', 'onu_mac', 'ontMac']
+    );
+    if (onuMac && !out.onuMac) out.onuMac = onuMac;
+
+    const ponPort = pickStr(obj, ['ponPort', 'pon_port', 'ponId', 'pon_id', 'pon']);
+    if (ponPort && !out.ponPort) out.ponPort = ponPort;
+
+    const vlan = pickStr(obj, ['vlanId', 'vlan_id', 'vlan']);
+    if (vlan && !rawVlan) rawVlan = vlan;
+
+    const distRaw = pickStr(obj, ['onuDistance', 'onu_distance', 'fiberDistance', 'distance']);
+    if (distRaw && !out.onuDistance) {
+      out.onuDistance = /^\d+$/.test(distRaw) ? `${distRaw}M` : distRaw;
+    }
+
+    const updatedRaw = pickStr(obj, [
+      'onuUpdatedAt',
+      'updateTime',
+      'update_time',
+      'updatedAt',
+      'updated_at',
+      'lastUpdate',
+      'last_update',
+    ]);
+    if (updatedRaw && !out.onuUpdatedAt) out.onuUpdatedAt = updatedRaw;
+
+    const powerRaw = pickStr(obj, [
+      'onuPower',
+      'onu_power',
+      'rxPower',
+      'rx_power',
+      'rxDbm',
+      'rx_dbm',
+      'onuRx',
+      'onu_rx',
+      'ponPower',
+      'opticalPower',
+      'optical_power',
+      'laserPower',
+      'power',
+      'rx',
+      'dbm',
+      'signal',
+    ]);
+    if (powerRaw && !out.onuPower) {
+      const normalizedPower = extractOnuPowerText(powerRaw);
+      if (normalizedPower) out.onuPower = normalizedPower;
+    }
+
+    for (const htmlKey of ['html', 'content', 'table', 'body']) {
+      const htmlVal = obj[htmlKey];
+      if (typeof htmlVal === 'string' && /<t[rdh]\b/i.test(htmlVal)) {
+        const frag = parseDynamicHtmlFragmentEnrichment(htmlVal);
+        if (frag) {
+          Object.assign(out, { ...frag, ...out });
+        }
+      }
+    }
+
+    const explicitOnuStatus = pickStr(obj, [
+      'onuStatus',
+      'onu_status',
+      'laserStatus',
+      'operStatus',
+      'linkStatus',
+      ...(inOnuContext ? ['status', 'state'] : []),
+    ]);
+    if (
+      explicitOnuStatus &&
+      !/^(?:success|ok|error|fail|failed)$/i.test(explicitOnuStatus) &&
+      (!out.onuStatus || out.onuStatus === 'unknown')
+    ) {
+      const norm = normalizeOnuStatus(explicitOnuStatus);
+      if (norm !== 'unknown') out.onuStatus = norm;
+    }
+
+    const onlineRaw =
+      obj.onlineStatus ??
+      obj.online_status ??
+      obj.isOnline ??
+      obj.is_online ??
+      obj.online ??
+      obj.pppStatus ??
+      obj.mikrotikStatus;
+    if (onlineRaw !== undefined && (!out.onlineStatus || out.onlineStatus === 'unknown')) {
+      const normOnline = normalizeOnlineStatus(onlineRaw);
+      if (normOnline !== 'unknown') out.onlineStatus = normOnline;
+    }
+
+    const uptime = pickStr(obj, ['uptime', 'upTime', 'up_time', 'sessionTime']);
+    if (uptime && !out.uptime) out.uptime = uptime;
+
+    const lastLogout = pickStr(obj, ['lastLogout', 'last_logout', 'lastOffline']);
+    if (lastLogout && !out.lastLogout) out.lastLogout = lastLogout;
+
+    const ipAddress = pickStr(obj, ['ipAddress', 'ip_address', 'framedIp', 'remoteIp']);
+    if (ipAddress && !out.ipAddress) out.ipAddress = ipAddress;
+
+    const activeMac = pickStr(obj, ['activeMac', 'active_mac', 'callerId', 'caller_id']);
+    if (activeMac && !out.activeMac) out.activeMac = activeMac;
+
+    const routerVendor = pickStr(obj, ['routerVendor', 'deviceVendor', 'vendor']);
+    if (routerVendor && !out.routerVendor) out.routerVendor = routerVendor;
+
+    const nasServer = pickStr(obj, ['nasServer', 'serverName', 'server', 'nas']);
+    if (nasServer && !out.nasServer) out.nasServer = nasServer;
+
+    const dataUsed = pickStr(obj, ['dataUsed', 'data_used', 'totalData']);
+    if (dataUsed && !out.dataUsed) out.dataUsed = dataUsed;
+
+    for (const [k, child] of Object.entries(obj)) {
+      if (!child || typeof child !== 'object') continue;
+      const childInOnu = inOnuContext || /onu|olt|laser|optical/i.test(k);
+      if (Array.isArray(child)) {
+        if (child[0] && typeof child[0] === 'object') {
+          inspectObject(child[0] as Record<string, unknown>, depth + 1, childInOnu);
+        }
+      } else {
+        inspectObject(child as Record<string, unknown>, depth + 1, childInOnu);
+      }
+    }
+  };
+
+  if (Array.isArray(parsed)) {
+    if (parsed[0] && typeof parsed[0] === 'object') {
+      inspectObject(parsed[0] as Record<string, unknown>, 0, true);
+    }
+  } else {
+    const root = parsed as Record<string, unknown>;
+    const rootLooksOnu = Boolean(
+      root.oltName || root.onuMac || root.ponPort || root.power || root.rxPower || root.distance
+    );
+    inspectObject(root, 0, rootLooksOnu);
+  }
+
+  if (out.ponPort && rawVlan && !out.ponPort.toLowerCase().includes(rawVlan.toLowerCase())) {
+    const formattedVlan = /^v/i.test(rawVlan) ? rawVlan : `V${rawVlan}`;
+    out.ponPort = `${out.ponPort}, ${formattedVlan}`;
+  } else if (!out.ponPort && rawVlan) {
+    out.ponPort = /^v/i.test(rawVlan) ? rawVlan : `V${rawVlan}`;
+  }
+
+  const dbm = parseOnuDbmValue(out.onuPower);
+  if ((!out.onuStatus || out.onuStatus === 'unknown') && dbm !== undefined) {
+    out.onuStatus = dbm === 0 || dbm <= -40 ? 'offline' : 'online';
+  }
+  if ((!out.onuStatus || out.onuStatus === 'unknown') && out.onuPower) {
+    const fromPower = normalizeOnuStatus(out.onuPower);
+    if (fromPower !== 'unknown') out.onuStatus = fromPower;
+  }
+  if ((!out.onlineStatus || out.onlineStatus === 'unknown') && out.uptime) {
+    if (/\d+\s*[hmsd]|\d+:\d+/.test(out.uptime)) {
+      out.onlineStatus = 'online';
+    }
+  }
+
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function parseDynamicHtmlFragmentEnrichment(
+  rawHtml: string
+): Partial<SmartIspCustomerRecord> | null {
+  const safe = stripHtmlNonRenderedSections(rawHtml).trim();
+  if (!safe) return null;
+  const wrapped = /<table\b/i.test(safe)
+    ? safe
+    : `<table><tbody>${/<tr\b/i.test(safe) ? safe : ''}</tbody></table>`;
+  const parsedFull = parseSmartIspProfilePage(wrapped, '', new Date().toISOString());
+  if (parsedFull) return parsedFull;
+  const ext = extractProfileTablePairs(wrapped);
+  if (ext.pairs.length === 0) return null;
+  const metrics = buildLineAndOnuMetricsFromExtraction(ext, wrapped);
+  return Object.keys(metrics).length > 0 ? metrics : null;
+}
+
+function mergeDynamicEnrichment(
+  profile: SmartIspCustomerRecord,
+  enrichment: Partial<SmartIspCustomerRecord>
+): SmartIspCustomerRecord {
+  const next: SmartIspCustomerRecord = {
+    ...profile,
+    ...(enrichment.name && (!profile.name || profile.name === profile.username)
+      ? { name: enrichment.name }
+      : {}),
+    ...(enrichment.username && (!profile.username || profile.username === '-')
+      ? { username: enrichment.username }
+      : {}),
+    ...(enrichment.phoneNumber && !profile.phoneNumber
+      ? { phoneNumber: enrichment.phoneNumber }
+      : {}),
+    ...(enrichment.packageName && !profile.packageName
+      ? { packageName: enrichment.packageName }
+      : {}),
+    ...(enrichment.billAmount && !profile.billAmount
+      ? { billAmount: enrichment.billAmount }
+      : {}),
+    ...(enrichment.dueAmount && !profile.dueAmount
+      ? { dueAmount: enrichment.dueAmount }
+      : {}),
+    ...(enrichment.expiredDate && (!profile.expiredDate || profile.expiredDate === 'N/A')
+      ? {
+          expiredDate: enrichment.expiredDate,
+          remainingDays:
+            profile.remainingDays ?? computeRemainingDaysFromExpiry(enrichment.expiredDate),
+        }
+      : {}),
+    ...(enrichment.status && enrichment.status !== 'unknown' && profile.status === 'unknown'
+      ? { status: enrichment.status }
+      : {}),
+    ...(enrichment.zone && !profile.zone ? { zone: enrichment.zone } : {}),
+    ...(enrichment.oltName ? { oltName: enrichment.oltName } : {}),
+    ...(enrichment.onuMac ? { onuMac: enrichment.onuMac } : {}),
+    ...(enrichment.ponPort ? { ponPort: enrichment.ponPort } : {}),
+    ...(enrichment.onuDistance ? { onuDistance: enrichment.onuDistance } : {}),
+    ...(enrichment.onuUpdatedAt ? { onuUpdatedAt: enrichment.onuUpdatedAt } : {}),
+    ...(enrichment.onuPower ? { onuPower: enrichment.onuPower } : {}),
+    ...(enrichment.onuStatus && enrichment.onuStatus !== 'unknown'
+      ? { onuStatus: enrichment.onuStatus }
+      : {}),
+    ...(enrichment.uptime ? { uptime: enrichment.uptime } : {}),
+    ...(enrichment.lastLogout ? { lastLogout: enrichment.lastLogout } : {}),
+    ...(enrichment.ipAddress ? { ipAddress: enrichment.ipAddress } : {}),
+    ...(enrichment.activeMac ? { activeMac: enrichment.activeMac } : {}),
+    ...(enrichment.routerVendor ? { routerVendor: enrichment.routerVendor } : {}),
+    ...(enrichment.nasServer ? { nasServer: enrichment.nasServer } : {}),
+    ...(enrichment.dataUsed ? { dataUsed: enrichment.dataUsed } : {}),
+    ...(enrichment.onlineStatus && enrichment.onlineStatus !== 'unknown'
+      ? { onlineStatus: enrichment.onlineStatus }
+      : {}),
+  };
+
+  if ((!next.onuStatus || next.onuStatus === 'unknown') && next.onuPower) {
+    const dbm = parseOnuDbmValue(next.onuPower);
+    if (dbm !== undefined) {
+      next.onuStatus = dbm === 0 || dbm <= -40 ? 'offline' : 'online';
+    } else {
+      const fromText = normalizeOnuStatus(next.onuPower);
+      if (fromText !== 'unknown') next.onuStatus = fromText;
+    }
+  }
+  return next;
+}
+
+const externalScriptCache = new Map<string, { text: string; fetchedAt: number }>();
+
+async function fetchLocalCustomScriptBodies(
+  infoHtml: string,
+  infoUrl: string,
+  panelOrigin: string,
+  cookies: Map<string, string>
+): Promise<string[]> {
+  const candidates: string[] = [];
+  for (const m of infoHtml.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)) {
+    const rawSrc = m[1]?.trim();
+    if (!rawSrc) continue;
+    if (
+      /jquery|bootstrap|datatables|chart|select2|sweetalert|toastr|moment|popper|fontawesome|adminlte|pace|overlayscrollbars|apexcharts|echarts|summernote|codemirror|feather|lucide|alpine|tailwind/i.test(
+        rawSrc
+      )
+    ) {
+      continue;
+    }
+    try {
+      const u = new URL(rawSrc, infoUrl);
+      if (u.origin === panelOrigin && !candidates.includes(u.toString())) {
+        candidates.push(u.toString());
+      }
+    } catch {
+      // ignore invalid script src
+    }
+    if (candidates.length >= 3) break;
+  }
+  if (candidates.length === 0) return [];
+
+  const now = Date.now();
+  const bodies: string[] = [];
+  await Promise.allSettled(
+    candidates.map(async (srcUrl) => {
+      const cached = externalScriptCache.get(srcUrl);
+      if (cached && now - cached.fetchedAt < 10 * 60 * 1000) {
+        bodies.push(cached.text);
+        return;
+      }
+      try {
+        const res = await safeSessionFetch(srcUrl, cookies, {
+          method: 'GET',
+          headers: { Referer: infoUrl },
+        });
+        if (res.status >= 200 && res.status < 300 && res.text && res.text.length < 350_000) {
+          externalScriptCache.set(srcUrl, { text: res.text, fetchedAt: now });
+          bodies.push(res.text);
+        }
+      } catch {
+        // ignore optional script fetch failure
+      }
+    })
+  );
+  return bodies;
+}
+
+async function enrichProfileFromClientInfoScripts(
+  profile: SmartIspCustomerRecord,
+  infoHtml: string,
+  infoUrl: string,
+  panelOrigin: string,
+  cookies: Map<string, string>,
+  subscriptionIdParam: string
+): Promise<SmartIspCustomerRecord> {
+  const clientIdMatch = stripHtmlNonRenderedSections(infoHtml).match(
+    /Client\s*ID\s*:?\s*<\/t[hd]>\s*<t[hd][^>]*>\s*([^<\s]+)/i
+  );
+  const clientId = clientIdMatch?.[1]?.trim() || '';
+  const jsVarsSeed = {
+    subscriptionId: subscriptionIdParam || profile.username,
+    subId: subscriptionIdParam || profile.username,
+    sub_id: subscriptionIdParam || profile.username,
+    clientId: clientId || subscriptionIdParam || profile.username,
+    client_id: clientId || subscriptionIdParam || profile.username,
+    cid: clientId || subscriptionIdParam || profile.username,
+    id: clientId || subscriptionIdParam || profile.username,
+    username: profile.username,
+    user: profile.username,
+    pppoe: profile.username,
+    pppoeUser: profile.username,
+  };
+
+  let requests = extractClientInfoAjaxRequests(infoHtml, infoUrl, panelOrigin, jsVarsSeed);
+  const hasHighValueReq = requests.some((r) => r.priority >= 80);
+  if (!hasHighValueReq) {
+    const extScripts = await fetchLocalCustomScriptBodies(
+      infoHtml,
+      infoUrl,
+      panelOrigin,
+      cookies
+    );
+    if (extScripts.length > 0) {
+      requests = extractClientInfoAjaxRequests(
+        infoHtml,
+        infoUrl,
+        panelOrigin,
+        jsVarsSeed,
+        extScripts
+      );
+    }
+  }
+  if (requests.length === 0) return profile;
+
+  let merged = profile;
+  const results = await Promise.allSettled(
+    requests.map(async (req) => {
+      try {
+        const res = await safeSessionFetch(req.url, cookies, {
+          method: req.method,
+          headers: {
+            Referer: infoUrl,
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(req.method === 'POST' && req.data
+              ? { 'Content-Type': 'application/x-www-form-urlencoded' }
+              : {}),
+          },
+          ...(req.method === 'POST' && req.data
+            ? { body: new URLSearchParams(req.data).toString() }
+            : {}),
+        });
+        if (res.status < 200 || res.status >= 300) return null;
+        if (looksLikeLoginPage(res.text, res.finalUrl)) return null;
+        const trimmed = res.text.trimStart();
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+          return parseDynamicJsonProfileEnrichment(res.text);
+        }
+        return parseDynamicHtmlFragmentEnrichment(res.text);
+      } catch {
+        return null;
+      }
+    })
+  );
+
+  for (const r of results) {
+    if (r.status === 'fulfilled' && r.value) {
+      merged = mergeDynamicEnrichment(merged, r.value);
+    }
+  }
+  return merged;
 }
 
 /**
@@ -2036,6 +3248,124 @@ export async function liveVerifySmartIspCustomer(
 
   const encoded = encodeURIComponent(cleanQuery);
 
+  const scoreProfileRichness = (p: SmartIspCustomerRecord): number =>
+    (p.onuPower ? 5 : 0) +
+    (p.oltName ? 3 : 0) +
+    (p.ponPort ? 3 : 0) +
+    (p.onuMac ? 2 : 0) +
+    (p.uptime ? 2 : 0) +
+    (p.expiredDate && p.expiredDate !== 'N/A' ? 2 : 0) +
+    (p.packageName ? 1 : 0) +
+    (p.billAmount || p.dueAmount ? 1 : 0) +
+    (p.phoneNumber ? 1 : 0) +
+    (p.ipAddress ? 1 : 0);
+
+  const fetchClientInfoPage = async (
+    candidateIds: Array<string | number | undefined>,
+    fallbackLabel: string,
+    fallbackName?: string
+  ): Promise<SmartIspCustomerRecord | null> => {
+    const tried = new Set<string>();
+    let bestProfile: SmartIspCustomerRecord | null = null;
+    let bestRichness = -1;
+
+    for (const rawId of candidateIds) {
+      const cleanId = stripHtmlTags(String(rawId ?? '')).trim();
+      if (!cleanId || tried.has(cleanId)) continue;
+      tried.add(cleanId);
+
+      const infoUrl = new URL(
+        `/client-info.php?subscriptionId=${encodeURIComponent(cleanId)}`,
+        panelOrigin
+      ).toString();
+      try {
+        let infoRes = await safeSessionFetch(infoUrl, cookies, {
+          method: 'GET',
+          headers: { Referer: panelOrigin },
+        });
+        if (
+          cfg.authMode !== 'api_key' &&
+          looksLikeLoginPage(infoRes.text, infoRes.finalUrl)
+        ) {
+          const fresh = await loginToSmartIspPanel(uid, cfg, true);
+          cookies = fresh.cookies;
+          infoRes = await safeSessionFetch(infoUrl, cookies, {
+            method: 'GET',
+            headers: { Referer: fresh.panelOrigin },
+          });
+        }
+        if (
+          infoRes.status >= 200 &&
+          infoRes.status < 300 &&
+          !looksLikeLoginPage(infoRes.text, infoRes.finalUrl)
+        ) {
+          const staticProfile = parseSmartIspProfilePage(
+            infoRes.text,
+            fallbackLabel || cleanId,
+            syncedAt
+          );
+          const seedProfile: SmartIspCustomerRecord = staticProfile || {
+            id: `sisp_live_${Date.now().toString(36)}`,
+            name: fallbackName || fallbackLabel || cleanId,
+            username: fallbackLabel || cleanId,
+            phoneNumber: extractPhoneFromText(fallbackLabel),
+            expiredDate: 'N/A',
+            remainingDays: null,
+            status: 'unknown',
+            syncedAt,
+          };
+
+          const enriched = await enrichProfileFromClientInfoScripts(
+            seedProfile,
+            infoRes.text,
+            infoUrl,
+            panelOrigin,
+            cookies,
+            cleanId
+          );
+
+          const hasRealData =
+            Boolean(staticProfile) ||
+            Boolean(
+              enriched.onuPower ||
+                enriched.oltName ||
+                enriched.ponPort ||
+                enriched.onuMac ||
+                enriched.uptime ||
+                enriched.ipAddress ||
+                (enriched.expiredDate && enriched.expiredDate !== 'N/A') ||
+                enriched.packageName
+            );
+
+          if (hasRealData) {
+            const richness = scoreProfileRichness(enriched);
+            if (richness > bestRichness) {
+              bestRichness = richness;
+              bestProfile = enriched;
+            }
+            if (enriched.onuPower || (enriched.oltName && enriched.expiredDate !== 'N/A')) {
+              return bestProfile;
+            }
+          } else {
+            const extPreview = extractProfileTablePairs(infoRes.text);
+            console.warn(
+              `[SmartISP Live] No profile fields parsed from ${infoUrl} (html=${infoRes.text.length}B, pairs=${extPreview.pairs.length}, onuPairs=${extPreview.onuPairs.length}, serverPairs=${extPreview.serverPairs.length})`
+            );
+          }
+        } else {
+          console.warn(
+            `[SmartISP Live] client-info fetch skipped ${infoUrl} (status=${infoRes.status}, finalUrl=${infoRes.finalUrl})`
+          );
+        }
+      } catch (err) {
+        console.warn(
+          `[SmartISP Live] client-info error ${infoUrl}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+    return bestProfile;
+  };
+
   // Fast-path: SmartISP native live keyword search + client-info.php profile verification
   if (
     !cfg.liveSearchPath?.trim() &&
@@ -2051,7 +3381,7 @@ export async function liveVerifySmartIspCustomer(
         keyword: cleanQuery,
         action: 'clientSearchByKeyword',
       });
-      const sRes = await safeSessionFetch(searchUrl, cookies, {
+      let sRes = await safeSessionFetch(searchUrl, cookies, {
         method: 'POST',
         body: bodyParams.toString(),
         headers: {
@@ -2060,6 +3390,19 @@ export async function liveVerifySmartIspCustomer(
           Referer: panelOrigin,
         },
       });
+      if (looksLikeLoginPage(sRes.text, sRes.finalUrl)) {
+        const fresh = await loginToSmartIspPanel(uid, cfg, true);
+        cookies = fresh.cookies;
+        sRes = await safeSessionFetch(searchUrl, cookies, {
+          method: 'POST',
+          body: bodyParams.toString(),
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'X-Requested-With': 'XMLHttpRequest',
+            Referer: fresh.panelOrigin,
+          },
+        });
+      }
       if (sRes.status >= 200 && sRes.status < 300) {
         const sj = JSON.parse(sRes.text) as {
           status?: string;
@@ -2068,35 +3411,23 @@ export async function liveVerifySmartIspCustomer(
         if (sj?.status === 'success' && Array.isArray(sj.data) && sj.data.length > 0) {
           const verifiedMatches: SmartIspCustomerRecord[] = [];
           for (const hit of sj.data.slice(0, 3)) {
-            if (!hit?.id) continue;
-            const infoUrl = new URL(
-              `/client-info.php?subscriptionId=${encodeURIComponent(String(hit.id))}`,
-              panelOrigin
-            ).toString();
-            try {
-              const infoRes = await safeSessionFetch(infoUrl, cookies, {
-                method: 'GET',
-                headers: { Referer: panelOrigin },
-              });
-              if (infoRes.status >= 200 && infoRes.status < 300) {
-                const profile = parseSmartIspProfilePage(
-                  infoRes.text,
-                  String(hit.subscriptionId || cleanQuery),
-                  syncedAt
-                );
-                if (profile) {
-                  verifiedMatches.push(profile);
-                  continue;
-                }
-              }
-            } catch {
-              // fallback to basic hit below
+            if (!hit?.id && !hit?.subscriptionId) continue;
+            const subLabel = stripHtmlTags(String(hit.subscriptionId || cleanQuery));
+            const hitName = hit.clientName ? stripHtmlTags(String(hit.clientName)) : undefined;
+            const profile = await fetchClientInfoPage(
+              [hit.subscriptionId, hit.id],
+              subLabel,
+              hitName
+            );
+            if (profile) {
+              verifiedMatches.push(profile);
+              continue;
             }
             if (hit.subscriptionId || hit.clientName) {
               verifiedMatches.push({
-                id: `sisp_kw_${String(hit.id)}`,
+                id: `sisp_kw_${String(hit.id ?? hit.subscriptionId)}`,
                 name: stripHtmlTags(String(hit.clientName || hit.subscriptionId || cleanQuery)),
-                username: stripHtmlTags(String(hit.subscriptionId || cleanQuery)),
+                username: subLabel || cleanQuery,
                 phoneNumber: extractPhoneFromText(cleanQuery),
                 expiredDate: 'N/A',
                 remainingDays: null,
@@ -2107,14 +3438,18 @@ export async function liveVerifySmartIspCustomer(
           }
           if (verifiedMatches.length > 0) {
             // If SmartISP client-info didn't include online/ONU status, probe live PPPoE client list quickly to enrich
-            const needsOnlineEnrich = verifiedMatches.some(
+            const needsOnlineEnrichList = verifiedMatches.filter(
               (m) => !m.onlineStatus || m.onlineStatus === 'unknown'
             );
-            if (needsOnlineEnrich && verifiedMatches[0]?.username) {
+            if (needsOnlineEnrichList.length > 0) {
+              const enrichSearchTerm =
+                needsOnlineEnrichList.length === 1
+                  ? needsOnlineEnrichList[0]?.username || cleanQuery
+                  : cleanQuery;
               try {
                 const pppRes = await safeSessionFetch(
                   new URL(
-                    `/app/Controller/ajaxDataFetchClientList.php?draw=1&start=0&length=10&search[value]=${encodeURIComponent(verifiedMatches[0].username)}`,
+                    `/app/Controller/ajaxDataFetchClientList.php?draw=1&start=0&length=10&search[value]=${encodeURIComponent(enrichSearchTerm)}`,
                     panelOrigin
                   ).toString(),
                   cookies,
@@ -2138,10 +3473,18 @@ export async function liveVerifySmartIspCustomer(
                             normalizePhoneKey(vm.phoneNumber))
                     );
                     if (matchRow) {
-                      if (!vm.onlineStatus && matchRow.onlineStatus) {
+                      if (
+                        (!vm.onlineStatus || vm.onlineStatus === 'unknown') &&
+                        matchRow.onlineStatus &&
+                        matchRow.onlineStatus !== 'unknown'
+                      ) {
                         vm.onlineStatus = matchRow.onlineStatus;
                       }
-                      if (!vm.onuStatus && matchRow.onuStatus) {
+                      if (
+                        (!vm.onuStatus || vm.onuStatus === 'unknown') &&
+                        matchRow.onuStatus &&
+                        matchRow.onuStatus !== 'unknown'
+                      ) {
                         vm.onuStatus = matchRow.onuStatus;
                       }
                       if (!vm.onuPower && matchRow.onuPower) {
@@ -2171,7 +3514,18 @@ export async function liveVerifySmartIspCustomer(
         }
       }
     } catch {
-      // Fall through to generic URL search
+      // Fall through to direct client-info.php / generic URL search
+    }
+
+    // Direct client-info.php lookup if query looks like a subscriptionId / username (e.g. neon202)
+    if (!/\s/.test(cleanQuery) && cleanQuery.length >= 2) {
+      const directProfile = await fetchClientInfoPage([cleanQuery], cleanQuery);
+      if (directProfile) {
+        return {
+          matches: [directProfile],
+          verifiedPath: '/client-info.php',
+        };
+      }
     }
   }
 
@@ -2287,6 +3641,43 @@ export async function liveVerifySmartIspCustomer(
     if (parsedRows.length > 0) {
       const matched = searchSmartIspCustomers(cleanQuery, parsedRows);
       if (matched.length > 0) {
+        if (
+          cfg.softwareType === 'smartisp' &&
+          cfg.authMode === 'web_login' &&
+          matched[0]?.username &&
+          (!matched[0].onuStatus || matched[0].onuStatus === 'unknown' || !matched[0].onuPower)
+        ) {
+          const infoProfile = await fetchClientInfoPage(
+            [matched[0].username],
+            matched[0].username
+          );
+          if (infoProfile) {
+            matched[0] = {
+              ...matched[0],
+              ...(infoProfile.onlineStatus && (!matched[0].onlineStatus || matched[0].onlineStatus === 'unknown')
+                ? { onlineStatus: infoProfile.onlineStatus }
+                : {}),
+              ...(infoProfile.onuStatus ? { onuStatus: infoProfile.onuStatus } : {}),
+              ...(infoProfile.onuPower ? { onuPower: infoProfile.onuPower } : {}),
+              ...(infoProfile.oltName ? { oltName: infoProfile.oltName } : {}),
+              ...(infoProfile.onuMac ? { onuMac: infoProfile.onuMac } : {}),
+              ...(infoProfile.ponPort ? { ponPort: infoProfile.ponPort } : {}),
+              ...(infoProfile.onuDistance ? { onuDistance: infoProfile.onuDistance } : {}),
+              ...(infoProfile.onuUpdatedAt ? { onuUpdatedAt: infoProfile.onuUpdatedAt } : {}),
+              ...(infoProfile.uptime && !matched[0].uptime ? { uptime: infoProfile.uptime } : {}),
+              ...(infoProfile.lastLogout && !matched[0].lastLogout
+                ? { lastLogout: infoProfile.lastLogout }
+                : {}),
+              ...(infoProfile.ipAddress && !matched[0].ipAddress
+                ? { ipAddress: infoProfile.ipAddress }
+                : {}),
+              ...(infoProfile.activeMac ? { activeMac: infoProfile.activeMac } : {}),
+              ...(infoProfile.routerVendor ? { routerVendor: infoProfile.routerVendor } : {}),
+              ...(infoProfile.nasServer ? { nasServer: infoProfile.nasServer } : {}),
+              ...(infoProfile.dataUsed ? { dataUsed: infoProfile.dataUsed } : {}),
+            };
+          }
+        }
         return { matches: matched, verifiedPath: cand.label };
       }
     }

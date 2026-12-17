@@ -2091,9 +2091,11 @@ async function bootstrap(): Promise<void> {
   app.post('/api/smartisp/lookup', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const query = String(req.body?.query || '').trim();
+      const allowLive = Boolean(req.body?.allowLiveRefresh);
       const result = await getTenantManager(req).lookupSmartIspCustomer(
         query,
-        Boolean(req.body?.allowLiveRefresh)
+        allowLive,
+        allowLive
       );
       res.json(result);
     } catch (err) {
@@ -2318,7 +2320,10 @@ async function bootstrap(): Promise<void> {
   app.post('/api/mikrotik/check', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const query = String(req.body?.query || req.body?.username || '').trim();
-      const result = await getTenantManager(req).checkCustomerLineStatus(query);
+      const result = await getTenantManager(req).checkCustomerLineStatus(
+        query,
+        true
+      );
       res.json(result);
     } catch (err) {
       res.status(400).json({

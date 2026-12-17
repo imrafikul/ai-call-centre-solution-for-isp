@@ -104,9 +104,18 @@ export interface SmartIspCustomerRecord {
   onlineStatus?: 'online' | 'offline' | 'unknown';
   onuStatus?: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
   onuPower?: string;
+  oltName?: string;
+  onuMac?: string;
+  ponPort?: string;
+  onuDistance?: string;
+  onuUpdatedAt?: string;
   uptime?: string;
   lastLogout?: string;
   ipAddress?: string;
+  activeMac?: string;
+  routerVendor?: string;
+  nasServer?: string;
+  dataUsed?: string;
   zone?: string;
   syncedAt: string;
 }
@@ -655,6 +664,10 @@ export interface ActiveCallState {
   matchedCustomerOnlineStatus?: 'online' | 'offline' | 'unknown';
   matchedCustomerOnuStatus?: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
   matchedCustomerOnuPower?: string;
+  matchedCustomerPonPort?: string;
+  matchedCustomerOnuDistance?: string;
+  matchedCustomerOltName?: string;
+  matchedCustomerOnuMac?: string;
   codec: 'PCMU' | 'PCMA' | 'PCM16';
   startedAt: string;
   status: 'ringing' | 'active' | 'transferring' | 'bridged' | 'ended';
@@ -867,6 +880,11 @@ export interface InboundCallerProfile {
   onlineStatus?: 'online' | 'offline' | 'unknown';
   onuStatus?: 'online' | 'offline' | 'los' | 'power_off' | 'unknown';
   onuPower?: string;
+  oltName?: string;
+  onuMac?: string;
+  ponPort?: string;
+  onuDistance?: string;
+  onuUpdatedAt?: string;
   uptime?: string;
   lastLogout?: string;
   ipAddress?: string;
