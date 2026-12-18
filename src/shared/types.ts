@@ -649,6 +649,7 @@ export type CallOutcomeTag =
   | 'new_lead'
   | 'complaint'
   | 'resolved'
+  | 'left_review'
   | 'other';
 
 export type CallSentiment = 'positive' | 'neutral' | 'angry';
@@ -795,7 +796,8 @@ export type CampaignMode =
   | 'billing_reminder'
   | 'package_upgrade'
   | 'winback'
-  | 'feedback_survey';
+  | 'feedback_survey'
+  | 'left_exit_review';
 
 export interface CampaignContact {
   id: string;
@@ -804,14 +806,21 @@ export interface CampaignContact {
   phoneNumber: string;
   expiredDate: string;
   remainingDays?: number | null;
-  source?: 'smartisp' | 'manual' | 'sheet';
+  source?: 'smartisp' | 'manual' | 'sheet' | 'billing_left' | 'paste';
   billAmount?: string;
+  zone?: string;
   notes?: string;
   status: CampaignContactStatus;
   attempts: number;
   lastResult?: string;
   outcomeTag?: CallOutcomeTag;
   promiseDate?: string;
+  leftReason?: string;
+  reviewScore?: number;
+  reviewFeedback?: string;
+  reconnectInterest?: 'yes' | 'maybe' | 'no';
+  telegramReviewSent?: boolean;
+  telegramReviewError?: string;
   nextRetryAt?: string | null;
   lastCalledAt?: string;
   durationSec?: number;

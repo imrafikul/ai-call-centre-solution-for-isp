@@ -5,6 +5,7 @@ export interface ParsedSdp {
   payloadType: number;
   ptime: number;
   telephoneEventPt: number | null;
+  mediaDirection?: 'sendrecv' | 'sendonly' | 'recvonly' | 'inactive';
 }
 
 export function parseSdp(sdpBody: string): ParsedSdp | null {
@@ -18,6 +19,7 @@ export function parseSdp(sdpBody: string): ParsedSdp | null {
   let mediaPort = 0;
   let formats: number[] = [];
   let ptime = 20;
+  let mediaDirection: ParsedSdp['mediaDirection'];
   const rtpmap = new Map<number, string>();
 
   let inAudioSection = false;
@@ -58,11 +60,20 @@ export function parseSdp(sdpBody: string): ParsedSdp | null {
       if (Number.isFinite(parsedPtime) && parsedPtime > 0) {
         ptime = parsedPtime;
       }
+    } else if (
+      lower === 'a=sendonly' ||
+      lower === 'a=inactive' ||
+      lower === 'a=recvonly' ||
+      lower === 'a=sendrecv'
+    ) {
+      if (inAudioSection || !mediaDirection) {
+        mediaDirection = lower.slice(2) as ParsedSdp['mediaDirection'];
+      }
     }
   }
 
   const remoteIp = mediaIp || sessionIp;
-  if (!remoteIp || !mediaPort) {
+  if (!remoteIp || (mediaPort === 0 && mediaDirection !== 'inactive')) {
     return null;
   }
 
@@ -107,6 +118,7 @@ export function parseSdp(sdpBody: string): ParsedSdp | null {
     payloadType,
     ptime,
     telephoneEventPt,
+    ...(mediaDirection ? { mediaDirection } : {}),
   };
 }
 

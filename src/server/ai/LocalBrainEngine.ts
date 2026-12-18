@@ -60,6 +60,10 @@ export interface LocalBrainReplyPlan {
     promiseDate?: string;
     callbackDelayMinutes?: number;
     doNotCall?: boolean;
+    leftReason?: string;
+    reviewScore?: number;
+    reviewFeedback?: string;
+    reconnectInterest?: 'yes' | 'maybe' | 'no';
   };
   detectedCustomerName?: string;
   detectedAddress?: string;
@@ -594,10 +598,114 @@ function formatCustomerStatusReply(
   );
 }
 
+function detectLeftExitReviewOutcome(
+  text: string,
+  outboundContext: OutboundCallContext
+): LocalBrainReplyPlan['outboundOutcome'] | undefined {
+  const clean = normalizeBengaliUnicode(String(text || '').trim());
+  const normDigits = convertBanglaDigitsToEnglish(clean);
+  const norm = normalizeForMatch(clean);
+  if (!norm && !normDigits) return undefined;
+
+  if (
+    /call korben na|don'?t call|stop calling|do not call|dnd|বিরক্ত করবেন না|আর কল দিবেন না|কল দেবেন না/i.test(
+      norm
+    )
+  ) {
+    return {
+      outcome: 'dnd',
+      note: `Left customer opted out of calls: "${clean.slice(0, 120)}"`,
+      doNotCall: true,
+      leftReason: 'Opted out (DND)',
+      reconnectInterest: 'no',
+    };
+  }
+
+  if (
+    /pore call|call later|busy|ekhon na|এখন ব্যস্ত|পরে কল|পরে ফোন|1 ঘণ্টা|2 ঘণ্টা|hour/i.test(
+      norm
+    )
+  ) {
+    return {
+      outcome: 'callback_requested',
+      note: `Left customer asked for callback later: "${clean.slice(0, 120)}"`,
+      callbackDelayMinutes: 60,
+    };
+  }
+
+  const reasons: string[] = [];
+  if (/slow|speed|buffering|ping|lag|স্পিড|ধীর|স্লো|চলে না|বাফার/i.test(norm)) {
+    reasons.push('Slow speed / performance');
+  }
+  if (/disconnect|drop|red light|los|cut|off|বারবার|বন্ধ|লাল বাতি|কেটে|লাইন থাকে না/i.test(norm)) {
+    reasons.push('Frequent disconnect / LOS');
+  }
+  if (/price|cost|bill|dam|beshi|টাকা|দাম|বিল বেশি|খরচ/i.test(norm)) {
+    reasons.push('High bill / pricing');
+  }
+  if (/shift|move|basha|relocat|গ্রাম|বাসা পরিবর্তন|ছেড়ে|চলে গেছি|থাকি না/i.test(norm)) {
+    reasons.push('Relocated / shifted house');
+  }
+  if (/support|service|phone dhore na|solve|সাপোর্ট|কথা শোনেনা|ঠিক করে না|রেসপন্স/i.test(norm)) {
+    reasons.push('Support response delay');
+  }
+  if (/other isp|onno net|change|নতুন লাইন|অন্য কোম্পান|অন্য আইএসপি/i.test(norm)) {
+    reasons.push('Switched to another ISP');
+  }
+
+  let reviewScore: number | undefined;
+  const ratingMatch =
+    normDigits.match(/\b([1-5])\s*(?:\/\s*5|out of 5|star|stars|স্টার|পয়েন্ট|নাম্বার)?\b/i) ||
+    normDigits.match(/(?:rating|score|রেটিং|দিবো|দিলাম|দিচ্ছি)\s*[:=-]?\s*([1-5])/i);
+  if (ratingMatch) {
+    reviewScore = Number(ratingMatch[1]);
+  } else if (/এক\b|ek\b/i.test(norm)) {
+    reviewScore = 1;
+  } else if (/দুই\b|dui\b/i.test(norm)) {
+    reviewScore = 2;
+  } else if (/তিন\b|tin\b/i.test(norm)) {
+    reviewScore = 3;
+  } else if (/চার\b|char\b/i.test(norm)) {
+    reviewScore = 4;
+  } else if (/পাঁচ\b|pach\b|ভালো|bhalo|good|excellent/i.test(norm)) {
+    reviewScore = reasons.length > 0 ? 4 : 5;
+  } else if (/খুব খারাপ|baje|worst|terrible/i.test(norm)) {
+    reviewScore = 1;
+  }
+
+  let reconnectInterest: 'yes' | 'maybe' | 'no' | undefined;
+  if (/\b(yes|ha|ji|হ্যাঁ|জি|নিব|নিবো|লাগবে|আসবো|reconnect|ফিরে)\b/i.test(norm) && !/না|no|lagbe na|nibo na/i.test(norm)) {
+    reconnectInterest = 'yes';
+  } else if (/maybe|dekhi|chinta|ভাববো|দেখি|হয়তো|কম হলে|ঠিক হলে/i.test(norm)) {
+    reconnectInterest = 'maybe';
+  } else if (/\b(no|na|lagbe na|nibo na|দরকার নাই|না|নিবো না)\b/i.test(norm)) {
+    reconnectInterest = 'no';
+  }
+
+  const leftReason =
+    reasons.length > 0
+      ? reasons.join(', ')
+      : clean.length >= 4
+        ? clean.slice(0, 90)
+        : `Left review response (${outboundContext.username})`;
+
+  return {
+    outcome: 'left_review',
+    note: `Exit review from ${outboundContext.name}: ${leftReason}${reviewScore ? ` (${reviewScore}/5)` : ''}`,
+    leftReason,
+    reviewScore,
+    reviewFeedback: clean.slice(0, 260),
+    reconnectInterest,
+  };
+}
+
 function detectOutboundOutcomeFromText(
   text: string,
   outboundContext: OutboundCallContext
 ): LocalBrainReplyPlan['outboundOutcome'] | undefined {
+  if (outboundContext.campaignMode === 'left_exit_review') {
+    return detectLeftExitReviewOutcome(text, outboundContext);
+  }
   const norm = normalizeForMatch(text);
   if (!norm) return undefined;
 
@@ -685,6 +793,14 @@ export function buildLocalGreetingText(
     );
   }
 
+  if (outboundContext?.campaignMode === 'left_exit_review') {
+    return localizeText(
+      config,
+      `আসসালামু আলাইকুম ${outboundContext.name}, ${biz} থেকে বলছি। আমাদের ইন্টারনেট সেবা ব্যবহার করার জন্য ধন্যবাদ। দয়া করে বলবেন কি কারণে সংযোগটি বন্ধ করেছেন এবং আমাদের সার্ভিস ১ থেকে ৫ এর মধ্যে কত রেটিং দেবেন? কীপ্যাডে ১ থেকে ৫ চাপতে পারেন অথবা মুখে বলতে পারেন।`,
+      `Hello ${outboundContext.name}, calling from ${biz}. Thank you for using our internet service previously. Could you kindly share why you discontinued the connection and rate our service from 1 to 5? You can speak or press 1 to 5.`
+    );
+  }
+
   if (outboundContext) {
     const dueStr = outboundContext.billAmount
       ? ` বকেয়া বিল ${outboundContext.billAmount}`
@@ -766,17 +882,27 @@ export function generateLocalBrainReply(params: {
                   `Sure, we will call you back later. Thank you.`,
                   cleanText
                 )
-              : localizeText(
-                  config,
-                  `ধন্যবাদ! অনুগ্রহ করে বিকাশ বা নগদে রেফারেন্সে আপনার ইউজারনেম ${outboundContext.username} দিয়ে পেমেন্ট করবেন। ভালো থাকবেন।`,
-                  `Thank you! Please pay using your username ${outboundContext.username} as reference. Have a great day.`,
-                  cleanText
-                );
+              : detectedOutcome.outcome === 'left_review'
+                ? localizeText(
+                    config,
+                    `আপনার মূল্যবান মতামত ও রিভিউয়ের জন্য অসংখ্য ধন্যবাদ। আমরা আমাদের টিমকে জানিয়েছি এবং ভবিষ্যতে আরও ভালো সেবা দিতে চেষ্টা করবো। ভালো থাকবেন।`,
+                    `Thank you very much for sharing your honest feedback and review! Our team has noted it so we can serve you better in the future. Have a wonderful day.`,
+                    cleanText
+                  )
+                : localizeText(
+                    config,
+                    `ধন্যবাদ! অনুগ্রহ করে বিকাশ বা নগদে রেফারেন্সে আপনার ইউজারনেম ${outboundContext.username} দিয়ে পেমেন্ট করবেন। ভালো থাকবেন।`,
+                    `Thank you! Please pay using your username ${outboundContext.username} as reference. Have a great day.`,
+                    cleanText
+                  );
       return {
         replyText,
         matchSource: 'outbound_outcome',
         createTicket: false,
-        ticketCategory: 'billing_followup',
+        ticketCategory:
+          detectedOutcome.outcome === 'left_review'
+            ? 'left_exit_review'
+            : 'billing_followup',
         ticketSeverity: 'low',
         ticketSummary: detectedOutcome.note,
         outboundOutcome: detectedOutcome,

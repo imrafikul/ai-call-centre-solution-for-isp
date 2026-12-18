@@ -16,9 +16,12 @@ import {
   RotateCcw,
   Save,
   Search,
+  Send,
   Square,
+  Star,
   Trash2,
   Upload,
+  UserMinus,
   X,
 } from 'lucide-react';
 import type {
@@ -86,6 +89,12 @@ const CAMPAIGN_MODE_OPTIONS: Array<{
     label: 'Service Feedback Survey',
     defaultTemplate:
       'Ask the customer briefly how their internet speed and support experience has been this month and note any issue for our team.',
+  },
+  {
+    id: 'left_exit_review',
+    label: 'Left Customer Exit Review & Telegram',
+    defaultTemplate:
+      'Politely ask the former customer why they discontinued our internet service, request an honest 1-to-5 review/feedback and reconnect interest, then log the outcome (automatically sent to Telegram).',
   },
 ];
 
@@ -178,6 +187,11 @@ export function OutboundCampaignView({
   >('all');
 
   const [callingNowId, setCallingNowId] = useState<string | null>(null);
+  const [showLeftPastePanel, setShowLeftPastePanel] = useState(false);
+  const [leftPasteText, setLeftPasteText] = useState('');
+  const [loadingLeftCustomers, setLoadingLeftCustomers] = useState(false);
+  const [sendingReviewId, setSendingReviewId] = useState<string | null>(null);
+  const [sendingAllReviews, setSendingAllReviews] = useState(false);
   const [showCallbackForm, setShowCallbackForm] = useState(false);
   const [cbName, setCbName] = useState('');
   const [cbPhone, setCbPhone] = useState('');
@@ -549,6 +563,124 @@ export function OutboundCampaignView({
       );
     } finally {
       setSchedulingCallback(false);
+    }
+  };
+
+  const handleLoadLeftFromBilling = async () => {
+    setLoadingLeftCustomers(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const res = await authFetch('/api/campaign/import-left-customers', {
+        method: 'POST',
+        body: JSON.stringify({
+          source: 'billing',
+          replaceExisting,
+          switchToReviewMode: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed loading left customers from Billing.');
+      }
+      onCampaignUpdated(data.campaign as CampaignState);
+      setNoticeMsg(
+        `Loaded ${data.importedCount} left customer(s) from ISP Billing in Exit Review & Telegram mode${data.dndSkipped > 0 ? ` (${data.dndSkipped} DND skipped)` : ''}.`
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Failed loading left customers from Billing.'
+      );
+    } finally {
+      setLoadingLeftCustomers(false);
+    }
+  };
+
+  const handleLoadLeftFromPaste = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!leftPasteText.trim()) return;
+    setLoadingLeftCustomers(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const res = await authFetch('/api/campaign/import-left-customers', {
+        method: 'POST',
+        body: JSON.stringify({
+          source: 'paste',
+          rawList: leftPasteText,
+          replaceExisting,
+          switchToReviewMode: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed loading pasted left customer list.');
+      }
+      onCampaignUpdated(data.campaign as CampaignState);
+      setNoticeMsg(
+        `Loaded ${data.importedCount} left customer(s) for Exit Review calls + Telegram alerts${data.skippedRows > 0 ? ` (${data.skippedRows} invalid lines skipped)` : ''}.`
+      );
+      setLeftPasteText('');
+      setShowLeftPastePanel(false);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Failed loading pasted left customer list.'
+      );
+    } finally {
+      setLoadingLeftCustomers(false);
+    }
+  };
+
+  const handleSendContactReviewTelegram = async (contactId: string) => {
+    setSendingReviewId(contactId);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const res = await authFetch(
+        `/api/campaign/contact/${encodeURIComponent(contactId)}/send-telegram-review`,
+        { method: 'POST' }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed sending review to Telegram.');
+      }
+      setNoticeMsg('Left customer review sent to Telegram.');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Failed sending review to Telegram.'
+      );
+    } finally {
+      setSendingReviewId(null);
+    }
+  };
+
+  const handleSendAllReviewsTelegram = async () => {
+    setSendingAllReviews(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const res = await authFetch('/api/campaign/send-reviews-telegram', {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed sending reviews to Telegram.');
+      }
+      setNoticeMsg(
+        data.totalEligible === 0
+          ? 'All captured exit reviews have already been sent to Telegram.'
+          : `Sent ${data.sentCount} review(s) to Telegram${data.failedCount > 0 ? ` (${data.failedCount} failed)` : ''}.`
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Failed sending reviews to Telegram.'
+      );
+    } finally {
+      setSendingAllReviews(false);
     }
   };
 
@@ -932,6 +1064,80 @@ export function OutboundCampaignView({
                 Share sheet as &ldquo;Anyone with the link can view&rdquo; to pull live customer rows directly.
               </p>
             </form>
+
+            {/* Left Customer Exit Review + Telegram Loader */}
+            <div className="border-t border-slate-100 pt-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-indigo-950 inline-flex items-center gap-1.5">
+                    <UserMinus className="h-3.5 w-3.5 text-indigo-600" />
+                    Left Customer Exit Review &amp; Telegram
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Load left customers so AI calls each one, asks why they left + 1–5 review, and sends the feedback directly to Telegram.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={loadingLeftCustomers || campaign.status === 'running'}
+                    onClick={() => void handleLoadLeftFromBilling()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    {loadingLeftCustomers ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <UserMinus className="h-3.5 w-3.5" />
+                    )}
+                    Load Left from Billing
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loadingLeftCustomers || campaign.status === 'running'}
+                    onClick={() => setShowLeftPastePanel((v) => !v)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {showLeftPastePanel ? 'Hide Paste Box' : 'Paste Left List'}
+                  </button>
+                </div>
+              </div>
+
+              {showLeftPastePanel && (
+                <form
+                  onSubmit={handleLoadLeftFromPaste}
+                  className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-3 space-y-2.5"
+                >
+                  <label className="block text-[11px] font-medium text-slate-700">
+                    Paste Left Customers (one per line: <span className="font-mono">Name, Phone, Username, Zone</span> or just Phone numbers)
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={leftPasteText}
+                    onChange={(e) => setLeftPasteText(e.target.value)}
+                    placeholder={`Rahim Uddin, 01711000001, rahim102, Mirpur\nKarim Hasan, 01811000002, karim_net, Badda\n01911000003`}
+                    className="w-full rounded-md border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500">
+                      Automatically switches campaign to Exit Review mode &amp; posts reviews to Telegram.
+                    </span>
+                    <button
+                      type="submit"
+                      disabled={loadingLeftCustomers || !leftPasteText.trim()}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-indigo-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      {loadingLeftCustomers ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5" />
+                      )}
+                      Load Left List
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
           </div>
 
           <form
@@ -1593,6 +1799,29 @@ export function OutboundCampaignView({
           </div>
 
           <div className="flex items-center gap-2">
+            {campaign.contacts.some(
+              (c) =>
+                !c.telegramReviewSent &&
+                (c.outcomeTag === 'left_review' ||
+                  Boolean(c.reviewFeedback) ||
+                  Boolean(c.leftReason) ||
+                  (c.status === 'completed' &&
+                    campaign.campaignMode === 'left_exit_review'))
+            ) && (
+              <button
+                type="button"
+                disabled={sendingAllReviews}
+                onClick={() => void handleSendAllReviewsTelegram()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                {sendingAllReviews ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" />
+                )}
+                Send Reviews to Telegram
+              </button>
+            )}
             {attentionCount > 0 && campaign.status !== 'running' && (
               <button
                 type="button"
@@ -1690,6 +1919,22 @@ export function OutboundCampaignView({
                         {contact.outcomeTag && (
                           <OutcomeTagLabel tag={contact.outcomeTag} />
                         )}
+                        {typeof contact.reviewScore === 'number' && (
+                          <span className="inline-flex items-center gap-0.5 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-800">
+                            <Star className="h-2.5 w-2.5 fill-amber-500 text-amber-500" />
+                            {contact.reviewScore}/5
+                          </span>
+                        )}
+                        {contact.reconnectInterest && (
+                          <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
+                            Reconnect: {contact.reconnectInterest}
+                          </span>
+                        )}
+                        {contact.telegramReviewSent && (
+                          <span className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                            TG Sent
+                          </span>
+                        )}
                         {contact.promiseDate && (
                           <span className="font-mono text-[11px] text-emerald-700">
                             Pay: {contact.promiseDate}
@@ -1701,8 +1946,14 @@ export function OutboundCampaignView({
                           </span>
                         )}
                       </div>
+                      {contact.leftReason && (
+                        <div className="text-[11px] font-medium text-indigo-800 max-w-xs truncate">
+                          Reason: {contact.leftReason}
+                        </div>
+                      )}
                       <div className="max-w-xs truncate">
-                        {contact.lastResult ||
+                        {contact.reviewFeedback ||
+                          contact.lastResult ||
                           (contact.attempts > 0
                             ? `${contact.attempts} attempt(s)`
                             : 'Waiting in queue')}
@@ -1788,6 +2039,32 @@ export function OutboundCampaignView({
                           <Mic className="h-3 w-3" />
                           Mic Preview
                         </button>
+                        {(contact.outcomeTag === 'left_review' ||
+                          Boolean(contact.reviewFeedback) ||
+                          Boolean(contact.leftReason) ||
+                          (contact.status === 'completed' &&
+                            campaign.campaignMode === 'left_exit_review')) && (
+                          <button
+                            type="button"
+                            disabled={sendingReviewId === contact.id}
+                            onClick={() =>
+                              void handleSendContactReviewTelegram(contact.id)
+                            }
+                            title={
+                              contact.telegramReviewSent
+                                ? 'Re-send customer exit review to Telegram'
+                                : 'Send customer exit review to Telegram'
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                          >
+                            {sendingReviewId === contact.id ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Send className="h-3 w-3" />
+                            )}
+                            {contact.telegramReviewSent ? 'Resend TG' : 'Send TG'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={
@@ -1825,6 +2102,7 @@ function OutcomeTagLabel({ tag }: { tag: CallOutcomeTag }) {
     new_lead: { text: 'New Lead', cls: 'text-emerald-800 bg-emerald-50 border-emerald-200' },
     complaint: { text: 'Complaint', cls: 'text-red-700 bg-red-50 border-red-200' },
     resolved: { text: 'Resolved', cls: 'text-slate-700 bg-slate-100 border-slate-200' },
+    left_review: { text: 'Exit Review', cls: 'text-indigo-700 bg-indigo-50 border-indigo-200' },
     other: { text: 'Note', cls: 'text-slate-600 bg-slate-100 border-slate-200' },
   };
   const cfg = styles[tag];

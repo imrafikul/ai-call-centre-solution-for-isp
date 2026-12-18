@@ -401,3 +401,66 @@ export async function sendTelegramTicketReopenedAlert(params: {
   await sendTelegramMessage(params.botToken, params.chatId, lines.join('\n'), replyMarkup);
 }
 
+export async function sendTelegramLeftCustomerReview(params: {
+  botToken: string;
+  chatId: string;
+  businessName?: string;
+  customerName: string;
+  username?: string;
+  phoneNumber: string;
+  zone?: string;
+  expiredDate?: string;
+  leftReason?: string;
+  reviewScore?: number;
+  reconnectInterest?: 'yes' | 'maybe' | 'no';
+  feedbackSummary: string;
+  outcomeTag?: string;
+  durationSec?: number;
+}): Promise<void> {
+  const titlePrefix = params.businessName?.trim()
+    ? `${escapeHtml(params.businessName.trim())} — `
+    : '';
+  const stars =
+    typeof params.reviewScore === 'number' && params.reviewScore >= 1 && params.reviewScore <= 5
+      ? `${'★'.repeat(Math.round(params.reviewScore))}${'☆'.repeat(5 - Math.round(params.reviewScore))} (${params.reviewScore}/5)`
+      : null;
+  const interestLabel =
+    params.reconnectInterest === 'yes'
+      ? 'Yes (Interested in reconnecting)'
+      : params.reconnectInterest === 'maybe'
+        ? 'Maybe / Needs offer'
+        : params.reconnectInterest === 'no'
+          ? 'No (Not interested now)'
+          : null;
+
+  const lines = [
+    `<b>${titlePrefix}Left Customer Exit Review</b>`,
+    '',
+    `<b>Customer:</b> ${escapeHtml(params.customerName || params.phoneNumber)}`,
+    `<b>Phone:</b> <code>${escapeHtml(params.phoneNumber)}</code>`,
+    ...(params.username && params.username !== '-'
+      ? [`<b>Username:</b> <code>${escapeHtml(params.username)}</code>`]
+      : []),
+    ...(params.zone ? [`<b>Area / Zone:</b> ${escapeHtml(params.zone)}`] : []),
+    ...(params.expiredDate && params.expiredDate !== 'N/A'
+      ? [`<b>Left / Expired:</b> ${escapeHtml(params.expiredDate)}`]
+      : []),
+    ...(params.leftReason
+      ? [`<b>Reason for Leaving:</b> ${escapeHtml(params.leftReason)}`]
+      : []),
+    ...(stars ? [`<b>Service Rating:</b> ${escapeHtml(stars)}`] : []),
+    ...(interestLabel ? [`<b>Reconnect Interest:</b> ${escapeHtml(interestLabel)}`] : []),
+    ...(params.outcomeTag ? [`<b>Outcome:</b> ${escapeHtml(params.outcomeTag)}`] : []),
+    ...(typeof params.durationSec === 'number' && params.durationSec > 0
+      ? [`<b>Call Duration:</b> ${params.durationSec}s`]
+      : []),
+    '',
+    `<b>Customer Review &amp; Feedback:</b>`,
+    escapeHtml(params.feedbackSummary || 'Customer spoke on exit survey call.'),
+    '',
+    `<b>Time:</b> ${escapeHtml(formatBstDateTime(new Date(), true))} BST`,
+  ];
+
+  await sendTelegramMessage(params.botToken, params.chatId, lines.join('\n'));
+}
+

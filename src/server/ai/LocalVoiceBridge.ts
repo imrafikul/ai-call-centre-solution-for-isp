@@ -251,21 +251,32 @@ export class LocalVoiceBridge {
     this.callbacks.onLog('info', `Direct Server DTMF received: ${digit}`);
 
     if (this.activeOutboundContext) {
-      if (digit === '1') {
-        await this.handleUserText('I will pay today');
-        return;
-      }
-      if (digit === '2') {
-        await this.handleUserText('Already paid');
-        return;
-      }
-      if (digit === '3') {
-        await this.handleUserText('Need technical support / talk to agent');
-        return;
-      }
-      if (digit === '9') {
-        await this.handleUserText('Do not call me again');
-        return;
+      if (this.activeOutboundContext.campaignMode === 'left_exit_review') {
+        if (['1', '2', '3', '4', '5'].includes(digit)) {
+          await this.handleUserText(`Rating ${digit}/5 via keypad`);
+          return;
+        }
+        if (digit === '9') {
+          await this.handleUserText('Do not call me again');
+          return;
+        }
+      } else {
+        if (digit === '1') {
+          await this.handleUserText('I will pay today');
+          return;
+        }
+        if (digit === '2') {
+          await this.handleUserText('Already paid');
+          return;
+        }
+        if (digit === '3') {
+          await this.handleUserText('Need technical support / talk to agent');
+          return;
+        }
+        if (digit === '9') {
+          await this.handleUserText('Do not call me again');
+          return;
+        }
       }
     }
 

@@ -64,6 +64,7 @@ export interface SipClientCallbacks {
   ) => Promise<IncomingCallHandlerResult>;
   onCallAck: (callId: string, ackSdp?: ParsedSdp) => void;
   onCallReInvite?: (callId: string, reInviteSdp: ParsedSdp) => void;
+  onCallHoldChange?: (callId: string, onHold: boolean) => void;
   onCallEnded: (callId: string, reason: string) => void;
   onTransferResult: (callId: string, success: boolean, detail: string) => void;
   onLog: (
@@ -208,7 +209,20 @@ export class SipClient {
   }
 
   hasDialog(callId: string): boolean {
-    return this.dialogs.has(callId) || this.pendingIncomingInvites.has(callId);
+    const matched = this.findDialogKey(callId);
+    return Boolean(matched) || this.pendingIncomingInvites.has(callId);
+  }
+
+  private findDialogKey(callId: string): string | null {
+    if (!callId) return null;
+    if (this.dialogs.has(callId)) return callId;
+    const norm = callId.trim().toLowerCase();
+    for (const key of this.dialogs.keys()) {
+      if (key.trim().toLowerCase() === norm) {
+        return key;
+      }
+    }
+    return null;
   }
 
   hasActiveCalls(): boolean {
@@ -374,9 +388,13 @@ export class SipClient {
 
       this.sendRegister();
 
-      // Lightweight RFC 5626 CRLF NAT pinhole heartbeat every 15s so CGNAT/firewalls never close inbound SIP path
+      // Lightweight RFC 5626 CRLF NAT pinhole heartbeat every 7s during active calls (14s idle) so CGNAT/firewalls never drop inbound BYE
+      let crlfIdleToggle = false;
       this.natCrlfTimer = setInterval(() => {
         if (!this.running) return;
+        const activeCall = this.hasActiveCalls();
+        crlfIdleToggle = !crlfIdleToggle;
+        if (!activeCall && crlfIdleToggle) return;
         if (this.config.sipTransport === 'UDP' && this.udpSocket && this.udpSocketHealthy) {
           this.sendRaw('\r\n\r\n', this.config.sipDomain, this.config.sipPort);
         } else if (
@@ -387,7 +405,7 @@ export class SipClient {
         ) {
           this.sendRaw('\r\n\r\n', this.config.sipDomain, this.config.sipPort);
         }
-      }, 15_000);
+      }, 7_000);
 
       // Respect configured keepAliveIntervalSec (15s..45s) instead of flooding PBX every 10-18s
       const keepAliveMs =
@@ -1993,17 +2011,26 @@ export class SipClient {
       const cseqHeader = getHeader(msg, 'cseq') || '1 INVITE';
       const contactHeader = getHeader(msg, 'contact') || '';
 
-      const existingDialog = this.dialogs.get(callId);
+      const dialogKey = this.findDialogKey(callId);
+      const existingDialog = dialogKey ? this.dialogs.get(dialogKey) : undefined;
       if (existingDialog) {
         if (existingDialog.last200OkRaw && existingDialog.lastInviteCSeq === cseqHeader) {
           // Retransmitted initial INVITE or re-INVITE — re-send cached 200 OK
           this.sendRaw(existingDialog.last200OkRaw, remoteIp, remotePort);
           return;
         }
-        // In-dialog re-INVITE (works for both inbound & outbound calls — Session-Timers / media refresh)
+        // In-dialog re-INVITE (works for both inbound & outbound calls — Session-Timers / Hold / media refresh)
         const reInviteSdp = msg.body.trim() ? parseSdp(msg.body) : null;
-        if (reInviteSdp && reInviteSdp.remotePort > 0 && reInviteSdp.remoteIp !== '0.0.0.0') {
-          this.callbacks.onCallReInvite?.(callId, reInviteSdp);
+        if (reInviteSdp) {
+          const isHeld =
+            reInviteSdp.remoteIp === '0.0.0.0' ||
+            reInviteSdp.remotePort === 0 ||
+            reInviteSdp.mediaDirection === 'sendonly' ||
+            reInviteSdp.mediaDirection === 'inactive';
+          this.callbacks.onCallHoldChange?.(existingDialog.callId, isHeld);
+          if (reInviteSdp.remotePort > 0 && reInviteSdp.remoteIp !== '0.0.0.0') {
+            this.callbacks.onCallReInvite?.(existingDialog.callId, reInviteSdp);
+          }
         }
         if (contactHeader) {
           existingDialog.remoteTargetUri = extractSipUri(contactHeader, existingDialog.remoteTargetUri);
@@ -2322,6 +2349,7 @@ export class SipClient {
     }
 
     if (method === 'BYE') {
+      const dialogKey = this.findDialogKey(callId) || callId;
       this.sendRaw(
         buildResponseWithToTag(
           viaHeaders,
@@ -2336,8 +2364,25 @@ export class SipClient {
         remoteIp,
         remotePort
       );
+      this.dialogs.delete(dialogKey);
       this.dialogs.delete(callId);
-      this.callbacks.onCallEnded(callId, 'Caller hung up (BYE)');
+      const pendingOb = this.outboundCalls.get(dialogKey) || this.outboundCalls.get(callId);
+      if (pendingOb && !pendingOb.settled) {
+        if (pendingOb.ringTimeoutTimer) clearTimeout(pendingOb.ringTimeoutTimer);
+        pendingOb.settled = true;
+        this.outboundCalls.delete(pendingOb.callId);
+        pendingOb.resolve({
+          ok: false,
+          status: 'no_answer',
+          reason: 'Remote party hung up (BYE)',
+        });
+      }
+      this.callbacks.onLog(
+        'SIP',
+        'info',
+        `Received BYE from ${remoteIp}:${remotePort} for call ${dialogKey} — disconnecting immediately`
+      );
+      this.callbacks.onCallEnded(dialogKey, 'Caller hung up (BYE)');
       this.maybeRunDeferredRestart();
       return;
     }
@@ -2401,8 +2446,14 @@ export class SipClient {
         if (msg.body.trim()) {
           const updateSdp = parseSdp(msg.body);
           if (updateSdp) {
+            const isHeld =
+              updateSdp.remoteIp === '0.0.0.0' ||
+              updateSdp.remotePort === 0 ||
+              updateSdp.mediaDirection === 'sendonly' ||
+              updateSdp.mediaDirection === 'inactive';
+            this.callbacks.onCallHoldChange?.(dialog?.callId || callId, isHeld);
             if (updateSdp.remotePort > 0 && updateSdp.remoteIp !== '0.0.0.0') {
-              this.callbacks.onCallReInvite?.(callId, updateSdp);
+              this.callbacks.onCallReInvite?.(dialog?.callId || callId, updateSdp);
             }
             responseBody = buildSdpAnswer({
               advertisedIp: this.getSdpAdvertisedIp(),

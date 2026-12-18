@@ -139,19 +139,19 @@ const notifyTeamTelegramDeclaration: FunctionDeclaration = {
 const recordBillingOutcomeDeclaration: FunctionDeclaration = {
   name: 'record_billing_outcome',
   description:
-    'Records the customer response during an outbound campaign or follow-up call (e.g. will_pay, already_paid, dnd/do not call, callback_requested with delay, billing_dispute, wrong_number, resolved, or new_lead).',
+    'Records the customer response during an outbound campaign, follow-up, or left-customer exit review call (e.g. will_pay, already_paid, dnd/do not call, callback_requested with delay, billing_dispute, wrong_number, resolved, left_review, or new_lead).',
   parameters: {
     type: Type.OBJECT,
     properties: {
       outcome: {
         type: Type.STRING,
         description:
-          'Outcome code: will_pay, already_paid, dnd, callback_requested, billing_dispute, wrong_number, new_lead, resolved, or other.',
+          'Outcome code: will_pay, already_paid, dnd, callback_requested, billing_dispute, wrong_number, new_lead, resolved, left_review, or other.',
       },
       note: {
         type: Type.STRING,
         description:
-          'Short summary of what the customer said (e.g. "Promised to pay via bKash tonight").',
+          'Short summary of what the customer said (e.g. "Left due to frequent drops; rated 3/5; maybe reconnect").',
       },
       promiseDate: {
         type: Type.STRING,
@@ -167,6 +167,26 @@ const recordBillingOutcomeDeclaration: FunctionDeclaration = {
         type: Type.BOOLEAN,
         description:
           'Set true if the customer explicitly asked not to be called again (DND / opt-out).',
+      },
+      leftReason: {
+        type: Type.STRING,
+        description:
+          'For left_exit_review calls: concise reason why the customer stopped using the internet service (e.g. Slow speed, Frequent disconnects, High price, Relocated, Switched ISP, Poor support).',
+      },
+      reviewScore: {
+        type: Type.NUMBER,
+        description:
+          'For left_exit_review calls: customer rating from 1 to 5 (integer 1-5) if given or clearly implied.',
+      },
+      reviewFeedback: {
+        type: Type.STRING,
+        description:
+          'For left_exit_review calls: customer honest feedback/suggestions for improvement.',
+      },
+      reconnectInterest: {
+        type: Type.STRING,
+        description:
+          'For left_exit_review calls: whether they would consider reconnecting with an offer: yes, maybe, or no.',
       },
     },
     required: ['outcome', 'note'],
@@ -323,6 +343,10 @@ export interface BillingOutcomeDetails {
   promiseDate?: string;
   callbackDelayMinutes?: number;
   doNotCall?: boolean;
+  leftReason?: string;
+  reviewScore?: number;
+  reviewFeedback?: string;
+  reconnectInterest?: 'yes' | 'maybe' | 'no';
 }
 
 export interface GeminiLiveBridgeCallbacks {
@@ -659,6 +683,11 @@ export class GeminiLiveBridge {
               this.config.languageMode === 'en'
                 ? `This is a polite resolution follow-up call to ${outboundContext.name} regarding their recent support issue (${outboundContext.followUpContext || 'internet service'}). In 1-2 short sentences, greet them and ask if their internet connection is working smoothly now.`
                 : `This is a polite resolution follow-up call to ${outboundContext.name} regarding their recent support issue (${outboundContext.followUpContext || 'internet service'}). In 1-2 short, natural Bengali (বাংলা) sentences, greet them warmly and ask if their internet connection is working smoothly now.`;
+          } else if (outboundContext?.campaignMode === 'left_exit_review') {
+            greetingHint =
+              this.config.languageMode === 'en'
+                ? `This is a polite Left Customer Exit Review call to former subscriber ${outboundContext.name} (username: ${outboundContext.username}${outboundContext.zone ? `, area: ${outboundContext.zone}` : ''}). In 1-2 warm, respectful English sentences, greet them, politely ask why they discontinued the internet service, and ask for a quick 1-to-5 rating/review so we can improve.`
+                : `This is a polite Left Customer Exit Review call to former subscriber ${outboundContext.name} (username: "${outboundContext.username}"${outboundContext.zone ? `, area: ${outboundContext.zone}` : ''}). In 1-2 warm, respectful Bengali (বাংলা) sentences, greet them ("আসসালামু আলাইকুম ${outboundContext.name}, আমাদের ইন্টারনেট সেবা ব্যবহার করার জন্য ধন্যবাদ।"), politely ask why they stopped using the connection and request a quick 1-5 rating/review so we can improve.`;
           } else if (outboundContext) {
             const modeDesc =
               outboundContext.campaignMode === 'package_upgrade'
@@ -1060,11 +1089,18 @@ export class GeminiLiveBridge {
             promiseDate?: string;
             callbackDelayMinutes?: number;
             doNotCall?: boolean;
+            leftReason?: string;
+            reviewScore?: number;
+            reviewFeedback?: string;
+            reconnectInterest?: string;
           };
           const doNotCall = Boolean(args.doNotCall);
           const outcome = doNotCall
             ? 'dnd'
-            : (args.outcome && String(args.outcome).trim()) || 'other';
+            : (args.outcome && String(args.outcome).trim()) ||
+              (this.activeOutboundContext?.campaignMode === 'left_exit_review'
+                ? 'left_review'
+                : 'other');
           const note =
             (args.note && String(args.note).trim()) ||
             'Customer responded to outbound call.';
@@ -1078,10 +1114,31 @@ export class GeminiLiveBridge {
             args.callbackDelayMinutes > 0
               ? Math.min(24 * 60, Math.round(args.callbackDelayMinutes))
               : undefined;
+          const leftReason =
+            typeof args.leftReason === 'string' && args.leftReason.trim()
+              ? args.leftReason.trim().slice(0, 140)
+              : undefined;
+          const reviewScore =
+            typeof args.reviewScore === 'number' &&
+            Number.isFinite(args.reviewScore)
+              ? Math.min(5, Math.max(1, Math.round(args.reviewScore)))
+              : undefined;
+          const reviewFeedback =
+            typeof args.reviewFeedback === 'string' && args.reviewFeedback.trim()
+              ? args.reviewFeedback.trim().slice(0, 320)
+              : undefined;
+          const rawInterest =
+            typeof args.reconnectInterest === 'string'
+              ? args.reconnectInterest.trim().toLowerCase()
+              : '';
+          const reconnectInterest: 'yes' | 'maybe' | 'no' | undefined =
+            rawInterest === 'yes' || rawInterest === 'maybe' || rawInterest === 'no'
+              ? rawInterest
+              : undefined;
 
           this.callbacks.onLog(
             'info',
-            `Outbound outcome [${outcome}]: ${note}${promiseDate ? ` (Promise: ${promiseDate})` : ''}${callbackDelayMinutes ? ` (Callback in ${callbackDelayMinutes}m)` : ''}`
+            `Outbound outcome [${outcome}]: ${note}${promiseDate ? ` (Promise: ${promiseDate})` : ''}${callbackDelayMinutes ? ` (Callback in ${callbackDelayMinutes}m)` : ''}${leftReason ? ` (Reason: ${leftReason})` : ''}${reviewScore ? ` (${reviewScore}/5)` : ''}`
           );
           this.callbacks.onBillingOutcomeRecorded?.({
             outcome,
@@ -1089,6 +1146,10 @@ export class GeminiLiveBridge {
             promiseDate,
             callbackDelayMinutes,
             doNotCall,
+            leftReason,
+            reviewScore,
+            reviewFeedback,
+            reconnectInterest,
           });
 
           // Automatically wrap up and end outbound billing reminder calls right after the short goodbye
@@ -1810,7 +1871,9 @@ function buildTelephonySystemPrompt(
       `- Script: ${outboundContext.reminderTemplate}`,
       outboundContext.manualTopic
         ? '- Rules: Speak naturally about the call purpose above. If you capture a payment promise, callback request, or resolution, you may log it via "record_billing_outcome".'
-        : '- Rules: Keep the ENTIRE call crisp and under 1 minute (target 20-45s). Capture outcome via "record_billing_outcome" right away: set outcome="already_paid" if they already paid, doNotCall=true & outcome="dnd" if they ask not to be called again, outcome="callback_requested" + callbackDelayMinutes if they ask to call back later (e.g. "2 ghonta por" -> 120), or outcome="will_pay" + promiseDate if they promise to pay. Right after calling the tool, say ONE short polite goodbye sentence and stop talking.'
+        : outboundContext.campaignMode === 'left_exit_review'
+          ? '- Rules (LEFT CUSTOMER EXIT REVIEW): Keep it warm, humble, and concise (under 60s). 1) Politely ask why they stopped using our internet service (speed, disconnects, price, moved area, another ISP, support). 2) Ask for a quick 1-to-5 rating / honest review and whether they would consider reconnecting if we offer free setup or a special discount. 3) As soon as they share their reason/feedback, IMMEDIATELY call "record_billing_outcome" with outcome="left_review", leftReason, reviewScore (1-5 if mentioned), reviewFeedback, reconnectInterest ("yes"|"maybe"|"no"), and note (our server will automatically send this review to Telegram). If they want no more calls, set doNotCall=true & outcome="dnd". Right after calling the tool, say ONE sincere thank-you & goodbye sentence.'
+          : '- Rules: Keep the ENTIRE call crisp and under 1 minute (target 20-45s). Capture outcome via "record_billing_outcome" right away: set outcome="already_paid" if they already paid, doNotCall=true & outcome="dnd" if they ask not to be called again, outcome="callback_requested" + callbackDelayMinutes if they ask to call back later (e.g. "2 ghonta por" -> 120), or outcome="will_pay" + promiseDate if they promise to pay. Right after calling the tool, say ONE short polite goodbye sentence and stop talking.'
     );
   }
 

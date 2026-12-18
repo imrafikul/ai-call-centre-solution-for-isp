@@ -98,6 +98,15 @@ export function normalizeOutcomeTag(raw?: string): CallOutcomeTag {
   if (v.includes('complaint') || v.includes('outage') || v.includes('technical')) {
     return 'complaint';
   }
+  if (
+    v === 'left_review' ||
+    v === 'exit_review' ||
+    v === 'exit_survey' ||
+    v === 'review' ||
+    v === 'feedback'
+  ) {
+    return 'left_review';
+  }
   if (v === 'resolved') return 'resolved';
   return 'other';
 }
@@ -240,6 +249,11 @@ export function exportCampaignContactsToCsv(
     'Status',
     'Outcome Tag',
     'Promise Date',
+    'Left Reason',
+    'Review Score',
+    'Reconnect Interest',
+    'Review Feedback',
+    'Telegram Sent',
     'Attempts',
     'Duration (sec)',
     'Next Retry At',
@@ -257,6 +271,11 @@ export function exportCampaignContactsToCsv(
       c.status,
       c.outcomeTag || '',
       c.promiseDate || '',
+      c.leftReason || '',
+      typeof c.reviewScore === 'number' ? `${c.reviewScore}/5` : '',
+      c.reconnectInterest || '',
+      c.reviewFeedback || '',
+      c.telegramReviewSent ? 'Yes' : '',
       c.attempts,
       c.durationSec ?? '',
       c.nextRetryAt || '',

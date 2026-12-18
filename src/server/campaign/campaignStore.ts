@@ -17,6 +17,8 @@ export const CAMPAIGN_MODE_TEMPLATES: Record<CampaignMode, string> = {
     'Warmly greet the previous customer in Bengali (or English), let them know we miss having them on our network, mention we have a special reconnection discount with free line checkup, ask if they want to reconnect, and finish politely within 1 minute.',
   feedback_survey:
     'Politely greet the customer in Bengali (or English), ask in 1 short sentence if their internet speed and connection quality have been good lately, thank them for their feedback (log a complaint if they report any issue), and say a brief goodbye within 1 minute.',
+  left_exit_review:
+    'Warmly greet the former customer in Bengali (or English if they speak English), introduce yourself from our ISP team, politely ask why they left/discontinued our internet service, ask for an honest 1 to 5 rating/review of our speed & support, and ask if they would consider reconnecting with a special return offer. Capture leftReason, reviewScore, reviewFeedback, and reconnectInterest via record_billing_outcome, then say a brief thank-you goodbye within 1 minute.',
 };
 
 export const DEFAULT_REMINDER_TEMPLATE = CAMPAIGN_MODE_TEMPLATES.billing_reminder;
@@ -26,6 +28,7 @@ const VALID_MODES = new Set<CampaignMode>([
   'package_upgrade',
   'winback',
   'feedback_survey',
+  'left_exit_review',
 ]);
 
 export function sanitizeCampaignMode(

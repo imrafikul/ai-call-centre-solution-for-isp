@@ -21,6 +21,7 @@ export interface RtpSessionOptions {
   onAudio8k?: (pcm8k: Int16Array) => void;
   onDtmfDigit?: (digit: string) => void;
   onSymmetricNatLatched?: (newEndpoint: string) => void;
+  onDisconnectToneDetected?: (reason: string) => void;
   onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
 }
 
@@ -39,6 +40,7 @@ export class RtpSession {
   private onAudio8k?: (pcm8k: Int16Array) => void;
   private readonly onDtmfDigit?: (digit: string) => void;
   private readonly onSymmetricNatLatched?: (newEndpoint: string) => void;
+  private readonly onDisconnectToneDetected?: (reason: string) => void;
   private readonly onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
 
   private readonly ssrc = crypto.randomBytes(4).readUInt32BE(0);
@@ -58,10 +60,20 @@ export class RtpSession {
   private readonly options: RtpSessionOptions;
   private rxPackets = 0;
   private txPackets = 0;
+  private startedAtMs = Date.now();
+  private lastRxPacketAt = 0;
+  private remoteOnHold = false;
   private lastSendErrorLogMs = 0;
   private pinholeTimers: NodeJS.Timeout[] = [];
   private lastDtmfTimestamp = -1;
   private lastDtmfEmittedAt = 0;
+
+  // PSTN / GSM carrier busy / disconnect tone detector (400/425/480 Hz)
+  private disconnectToneFired = false;
+  private tonePhase: 'idle' | 'on' | 'off' = 'idle';
+  private toneOnFrames = 0;
+  private toneOffFrames = 0;
+  private toneCycleCount = 0;
 
   constructor(options: RtpSessionOptions) {
     this.options = options;
@@ -74,6 +86,7 @@ export class RtpSession {
     this.onAudio8k = options.onAudio8k;
     this.onDtmfDigit = options.onDtmfDigit;
     this.onSymmetricNatLatched = options.onSymmetricNatLatched;
+    this.onDisconnectToneDetected = options.onDisconnectToneDetected;
     this.onLog = options.onLog;
 
     this.socket = dgram.createSocket('udp4');
@@ -172,6 +185,30 @@ export class RtpSession {
       'info',
       `RTP remote media configured -> ${this.remoteIp}:${this.remotePort} (${this.codec} PT=${this.payloadType})`
     );
+  }
+
+  setRemoteOnHold(onHold: boolean): void {
+    this.remoteOnHold = onHold;
+    if (!onHold) {
+      this.lastRxPacketAt = Date.now();
+    }
+  }
+
+  getRtpMediaStats(): {
+    rxPackets: number;
+    txPackets: number;
+    msSinceLastRx: number | null;
+    remoteOnHold: boolean;
+    startedAtMs: number;
+  } {
+    return {
+      rxPackets: this.rxPackets,
+      txPackets: this.txPackets,
+      msSinceLastRx:
+        this.lastRxPacketAt > 0 ? Math.max(0, Date.now() - this.lastRxPacketAt) : null,
+      remoteOnHold: this.remoteOnHold,
+      startedAtMs: this.startedAtMs,
+    };
   }
 
   getQueuedDurationMs(): number {
@@ -339,8 +376,10 @@ export class RtpSession {
       pt === 8 ? 'PCMA' : pt === 0 ? 'PCMU' : this.codec;
 
     this.rxPackets++;
+    this.lastRxPacketAt = Date.now();
     const payload = packet.subarray(offset, end);
     const pcm8k = decodeG711ToPcm16(payload, activeCodec);
+    this.inspectDisconnectTone(pcm8k);
     if (this.onAudio8k) {
       this.onAudio8k(pcm8k);
     }
@@ -350,15 +389,115 @@ export class RtpSession {
     this.onAudio16k(pcm16k, rmsEnergy);
   }
 
+  /**
+   * Detects PSTN / GSM gateway disconnect & busy reorder tones (400 / 425 / 480 Hz)
+   * when the remote carrier plays "tu-tu-tu" instead of immediately forwarding SIP BYE.
+   */
+  private inspectDisconnectTone(pcm8k: Int16Array): void {
+    if (
+      this.disconnectToneFired ||
+      !this.onDisconnectToneDetected ||
+      this.remoteOnHold ||
+      pcm8k.length < 80
+    ) {
+      return;
+    }
+
+    const n = pcm8k.length;
+    let totalEnergy = 0;
+    for (let i = 0; i < n; i++) {
+      const s = pcm8k[i];
+      totalEnergy += s * s;
+    }
+    const rms = Math.sqrt(totalEnergy / n);
+    const meanPowerSum = totalEnergy;
+
+    if (rms < 280) {
+      // Silence frame (potential OFF gap in cadence)
+      if (this.tonePhase === 'on') {
+        if (this.toneOnFrames >= 7 && this.toneOnFrames <= 42) {
+          this.tonePhase = 'off';
+          this.toneOffFrames = 1;
+        } else {
+          this.tonePhase = 'idle';
+          this.toneOnFrames = 0;
+          this.toneOffFrames = 0;
+          this.toneCycleCount = 0;
+        }
+      } else if (this.tonePhase === 'off') {
+        this.toneOffFrames++;
+        if (this.toneOffFrames > 45) {
+          this.tonePhase = 'idle';
+          this.toneCycleCount = 0;
+        }
+      }
+      return;
+    }
+
+    // Normalized Goertzel power ratio in narrow PSTN busy-tone bands (400 / 425 / 480 Hz)
+    const e400 = goertzelPower(pcm8k, 400, 8000);
+    const e425 = goertzelPower(pcm8k, 425, 8000);
+    const e480 = goertzelPower(pcm8k, 480, 8000);
+    const peakTonePower = Math.max(e400, e425, e480);
+    // Out-of-band check (speech has rich harmonics above 750Hz)
+    const eSpeechHigh =
+      goertzelPower(pcm8k, 850, 8000) +
+      goertzelPower(pcm8k, 1300, 8000) +
+      goertzelPower(pcm8k, 2100, 8000);
+
+    const dominance = (peakTonePower * 2) / (n * meanPowerSum + 1);
+    const isPureBusyTone = dominance >= 0.58 && peakTonePower > eSpeechHigh * 4.5;
+
+    if (isPureBusyTone) {
+      if (this.tonePhase === 'off') {
+        if (this.toneOffFrames >= 6 && this.toneOffFrames <= 42) {
+          this.toneCycleCount++;
+          if (this.toneCycleCount >= 4) {
+            this.disconnectToneFired = true;
+            this.onDisconnectToneDetected(
+              'Carrier busy/disconnect tone detected (customer hung up)'
+            );
+            return;
+          }
+        } else {
+          this.toneCycleCount = 0;
+        }
+        this.tonePhase = 'on';
+        this.toneOnFrames = 1;
+      } else {
+        this.tonePhase = 'on';
+        this.toneOnFrames++;
+        // Continuous steady disconnect tone for >= 2.6 seconds (130 frames * 20ms)
+        if (this.toneOnFrames >= 130) {
+          this.disconnectToneFired = true;
+          this.onDisconnectToneDetected(
+            'Continuous carrier disconnect tone detected (customer hung up)'
+          );
+        }
+      }
+    } else {
+      // Broadband speech or noise — reset cadence detector
+      this.tonePhase = 'idle';
+      this.toneOnFrames = 0;
+      this.toneOffFrames = 0;
+      this.toneCycleCount = 0;
+    }
+  }
+
   private tickOutboundFrame(): void {
     if (this.closed) return;
 
     if (this.outboundQueuedBytes < FRAME_BYTES_8K) {
       this.inTalkspurt = false;
-      // Send 1 quiet G.711 silence frame every 200ms (10 ticks * 20ms) when idle
-      // so NAT pinholes stay open and PBX jitter buffers/rtptimeout stay locked.
+      const inboundMediaLost =
+        !this.remoteOnHold &&
+        this.rxPackets >= 15 &&
+        this.lastRxPacketAt > 0 &&
+        Date.now() - this.lastRxPacketAt > 2500;
+      // Send 1 quiet G.711 silence frame every 200ms while inbound RTP is alive
+      // so NAT pinholes stay open, but stop once remote RTP disappears so PBX rtptimeout isn't stalled.
       this.idleTickCount++;
-      if (this.idleTickCount >= 10 && this.remoteIp && this.remotePort) {
+      if (!inboundMediaLost && this.idleTickCount >= 10 && this.remoteIp && this.remotePort) {
         this.idleTickCount = 0;
         const silenceByte = this.codec === 'PCMU' ? 0xff : 0xd5;
         this.sendRtpPacket(Buffer.alloc(FRAME_BYTES_8K, silenceByte));
@@ -507,4 +646,18 @@ export class RtpSession {
       }
     });
   }
+}
+
+function goertzelPower(samples: Int16Array, targetHz: number, sampleRate: number): number {
+  const n = samples.length;
+  const omega = (2 * Math.PI * targetHz) / sampleRate;
+  const coeff = 2 * Math.cos(omega);
+  let sPrev = 0;
+  let sPrev2 = 0;
+  for (let i = 0; i < n; i++) {
+    const s = samples[i] + coeff * sPrev - sPrev2;
+    sPrev2 = sPrev;
+    sPrev = s;
+  }
+  return sPrev2 * sPrev2 + sPrev * sPrev - coeff * sPrev * sPrev2;
 }

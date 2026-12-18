@@ -1763,6 +1763,68 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  app.post('/api/campaign/import-left-customers', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const source = req.body?.source === 'paste' ? 'paste' : 'billing';
+      const rawList =
+        typeof req.body?.rawList === 'string' ? req.body.rawList : undefined;
+      const replaceExisting = req.body?.replaceExisting !== false;
+      const switchToReviewMode = req.body?.switchToReviewMode !== false;
+      const autoStart = Boolean(req.body?.autoStart);
+      const result = await getTenantManager(req).importLeftCustomersToCampaign({
+        source,
+        rawList,
+        replaceExisting,
+        switchToReviewMode,
+        autoStart,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed loading left customers into campaign.',
+      });
+    }
+  });
+
+  app.post('/api/campaign/contact/:id/send-telegram-review', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const result = await getTenantManager(req).sendContactReviewToTelegram(id);
+      if (!result.sent) {
+        res.status(400).json({
+          error: result.error || 'Failed sending review to Telegram.',
+          contact: result.contact,
+        });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed sending contact review to Telegram.',
+      });
+    }
+  });
+
+  app.post('/api/campaign/send-reviews-telegram', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await getTenantManager(req).sendAllCompletedReviewsToTelegram();
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed sending reviews to Telegram.',
+      });
+    }
+  });
+
   app.get('/api/campaign/export', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
       const csv = getTenantManager(req).exportCampaignCsv();

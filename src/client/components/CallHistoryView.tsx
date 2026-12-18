@@ -23,6 +23,7 @@ const OUTCOME_LABELS: Record<string, string> = {
   new_lead: 'Sales Lead',
   complaint: 'Complaint',
   resolved: 'Resolved',
+  left_review: 'Exit Review',
   other: 'Completed',
 };
 

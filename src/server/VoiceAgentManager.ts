@@ -222,6 +222,7 @@ import type { ServerUserAccountState } from './auth/authStore.ts';
 import {
   sendTelegramComplaintAlert,
   sendTelegramDailySummary,
+  sendTelegramLeftCustomerReview,
   sendTelegramPaymentAlert,
   sendTelegramPopOutageAlert,
   sendTelegramTestAlert,
@@ -313,6 +314,11 @@ export class VoiceAgentManager {
   private activeOutboundCallbackDelayMin: number | null = null;
   private activeOutboundDndRequested = false;
   private activeOutboundVoicemailCut = false;
+  private activeOutboundLeftReason: string | null = null;
+  private activeOutboundReviewScore: number | null = null;
+  private activeOutboundReviewFeedback: string | null = null;
+  private activeOutboundReconnectInterest: 'yes' | 'maybe' | 'no' | null = null;
+  private activeOutboundReviewTelegramSent = false;
   private activeCallDirection: 'inbound' | 'outbound' = 'inbound';
   private outboundWrapUpTimer: NodeJS.Timeout | null = null;
   private outboundMaxDurationTimer: NodeJS.Timeout | null = null;
@@ -505,6 +511,16 @@ export class VoiceAgentManager {
             'SIP',
             'info',
             `Session refresh (re-INVITE/UPDATE) updated RTP endpoint -> ${this.activeCall.remoteRtpEndpoint}`
+          );
+        }
+      },
+      onCallHoldChange: (callId, onHold) => {
+        if (this.activeCall?.callId === callId && this.rtpSession) {
+          this.rtpSession.setRemoteOnHold(onHold);
+          this.log(
+            'SIP',
+            'info',
+            `Call ${callId} ${onHold ? 'placed on SIP Hold' : 'resumed from SIP Hold'}`
           );
         }
       },
@@ -8204,6 +8220,390 @@ export class VoiceAgentManager {
     return exportCampaignContactsToCsv(this.campaign.contacts);
   }
 
+  async importLeftCustomersToCampaign(params: {
+    source: 'billing' | 'paste';
+    rawList?: string;
+    replaceExisting?: boolean;
+    switchToReviewMode?: boolean;
+    autoStart?: boolean;
+  }): Promise<{
+    campaign: CampaignState;
+    importedCount: number;
+    skippedRows: number;
+    dndSkipped: number;
+  }> {
+    if (this.campaign.status === 'running') {
+      throw new Error(
+        'Pause or stop the active calling campaign before loading left customers.'
+      );
+    }
+
+    const candidates: Array<{
+      name: string;
+      username: string;
+      phoneNumber: string;
+      expiredDate: string;
+      billAmount?: string;
+      zone?: string;
+      leftReason?: string;
+      source: 'billing_left' | 'paste';
+    }> = [];
+    let skippedRows = 0;
+
+    if (params.source === 'billing') {
+      const subscribers = this.billingEngine.listSubscribers();
+      const leftSubscribers = subscribers.filter((s) => s.status === 'left');
+      const smartLeftFallback =
+        leftSubscribers.length === 0
+          ? this.smartIspCustomers.filter((c) => c.status === 'disabled')
+          : [];
+
+      for (const sub of leftSubscribers) {
+        const phone = normalizePhoneNumber(sub.phoneNumber || '');
+        if (!phone) {
+          skippedRows++;
+          continue;
+        }
+        candidates.push({
+          name: (sub.name || sub.username || phone).trim().slice(0, 120),
+          username: (sub.username || '-').trim().slice(0, 80),
+          phoneNumber: phone,
+          expiredDate: (sub.expiryDate || 'Left').trim().slice(0, 60),
+          billAmount: sub.monthlyFee ? `${sub.monthlyFee} BDT` : undefined,
+          zone: sub.zone?.trim() || undefined,
+          leftReason: sub.notes?.trim() || undefined,
+          source: 'billing_left',
+        });
+      }
+
+      for (const cust of smartLeftFallback) {
+        const phone = normalizePhoneNumber(cust.phoneNumber || '');
+        if (!phone) {
+          skippedRows++;
+          continue;
+        }
+        candidates.push({
+          name: (cust.name || cust.username || phone).trim().slice(0, 120),
+          username: (cust.username || '-').trim().slice(0, 80),
+          phoneNumber: phone,
+          expiredDate: (cust.expiredDate || 'Left').trim().slice(0, 60),
+          billAmount: cust.dueAmount || cust.billAmount || cust.packageName,
+          zone: cust.zone?.trim() || undefined,
+          source: 'billing_left',
+        });
+      }
+
+      if (candidates.length === 0 && skippedRows === 0) {
+        throw new Error(
+          'No customers with status "Left" found in ISP Billing subscribers yet.'
+        );
+      }
+    } else {
+      const lines = String(params.rawList || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      if (lines.length === 0) {
+        throw new Error('Paste at least one left customer line (name, phone, or username).');
+      }
+
+      const seenPhones = new Set<string>();
+      for (const rawLine of lines.slice(0, 5000)) {
+        // Skip obvious header row
+        if (
+          candidates.length === 0 &&
+          /^(?:name|customer)\s*[,|\t;]/i.test(rawLine) &&
+          /phone|mobile/i.test(rawLine)
+        ) {
+          continue;
+        }
+        const parts = rawLine.includes('\t')
+          ? rawLine.split('\t').map((p) => p.trim())
+          : rawLine.includes('|')
+            ? rawLine.split('|').map((p) => p.trim())
+            : rawLine.includes(';')
+              ? rawLine.split(';').map((p) => p.trim())
+              : rawLine.split(',').map((p) => p.trim());
+
+        let foundPhone = '';
+        let phonePartIdx = -1;
+        for (let i = 0; i < parts.length; i++) {
+          const parsed = normalizePhoneNumber(parts[i] || '');
+          if (parsed) {
+            foundPhone = parsed;
+            phonePartIdx = i;
+            break;
+          }
+        }
+
+        if (!foundPhone) {
+          // Try extracting mobile number anywhere in free-form line
+          const inlineMatch = rawLine.match(/(?:\+?88)?0?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}/);
+          if (inlineMatch) {
+            foundPhone = normalizePhoneNumber(inlineMatch[0]) || '';
+          }
+        }
+
+        if (!foundPhone) {
+          skippedRows++;
+          continue;
+        }
+        const phoneKey = normalizePhoneKey(foundPhone);
+        if (seenPhones.has(phoneKey)) continue;
+        seenPhones.add(phoneKey);
+
+        const nonPhoneParts = parts.filter((_, idx) => idx !== phonePartIdx && _.length > 0);
+        const name = nonPhoneParts[0]?.slice(0, 120) || foundPhone;
+        const username = nonPhoneParts[1]?.slice(0, 80) || '-';
+        const zoneOrNote = nonPhoneParts[2]?.slice(0, 120);
+
+        candidates.push({
+          name,
+          username,
+          phoneNumber: foundPhone,
+          expiredDate: 'Left Customer',
+          zone: zoneOrNote,
+          source: 'paste',
+        });
+      }
+
+      if (candidates.length === 0) {
+        throw new Error(
+          'Could not find any valid Bangladeshi mobile numbers (01XXXXXXXXX) in the pasted list.'
+        );
+      }
+    }
+
+    let dndSkipped = 0;
+    const builtContacts: CampaignContact[] = candidates.map((c) => {
+      const inDnd = isPhoneInDndList(c.phoneNumber, this.config.dndNumbers);
+      if (inDnd) dndSkipped++;
+      return {
+        id: crypto.randomBytes(5).toString('hex'),
+        name: c.name,
+        username: c.username,
+        phoneNumber: c.phoneNumber,
+        expiredDate: c.expiredDate,
+        ...(c.billAmount ? { billAmount: c.billAmount } : {}),
+        ...(c.zone ? { zone: c.zone } : {}),
+        ...(c.leftReason ? { leftReason: c.leftReason } : {}),
+        source: c.source,
+        status: inDnd ? ('skipped' as const) : ('pending' as const),
+        ...(inDnd ? { outcomeTag: 'dnd' as const, lastResult: 'Auto-skipped (DND Blacklist)' } : {}),
+        attempts: 0,
+      };
+    });
+
+    const replaceExisting = params.replaceExisting !== false;
+    const existingKeys = new Set(
+      (replaceExisting ? [] : this.campaign.contacts).map((c) =>
+        normalizePhoneKey(c.phoneNumber)
+      )
+    );
+    const dedupedNew = builtContacts.filter(
+      (c) => !existingKeys.has(normalizePhoneKey(c.phoneNumber))
+    );
+    const nextContacts = replaceExisting
+      ? builtContacts
+      : [...this.campaign.contacts, ...dedupedNew].slice(0, 5000);
+
+    const switchToReview = params.switchToReviewMode !== false;
+    const nextMode: CampaignMode = switchToReview
+      ? 'left_exit_review'
+      : this.campaign.campaignMode;
+    const nextTemplate =
+      switchToReview && this.campaign.campaignMode !== 'left_exit_review'
+        ? CAMPAIGN_MODE_TEMPLATES.left_exit_review
+        : this.campaign.reminderTemplate;
+
+    this.campaign = saveCampaign(this.tenantUid, {
+      ...this.campaign,
+      status: 'idle',
+      holdReason: null,
+      campaignMode: nextMode,
+      reminderTemplate: nextTemplate,
+      uploadedSheetName:
+        params.source === 'billing'
+          ? 'ISP Billing — Left Customers'
+          : 'Pasted Left Customer List',
+      uploadedAt: new Date().toISOString(),
+      currentContactId: null,
+      contacts: nextContacts,
+    });
+    this.broadcastCampaignUpdate();
+    this.log(
+      'SYSTEM',
+      'info',
+      `Loaded ${dedupedNew.length} left customer(s) (${params.source}) for Exit Review & Telegram reporting${dndSkipped > 0 ? ` (${dndSkipped} DND skipped)` : ''}`
+    );
+
+    if (params.autoStart && nextContacts.some((c) => c.status === 'pending')) {
+      this.startCampaign();
+    }
+
+    return {
+      campaign: this.campaign,
+      importedCount: dedupedNew.length,
+      skippedRows,
+      dndSkipped,
+    };
+  }
+
+  async sendContactReviewToTelegram(
+    contactId: string,
+    durationSecOverride?: number
+  ): Promise<{ sent: boolean; error?: string; contact: CampaignContact }> {
+    const contact = this.campaign.contacts.find((c) => c.id === contactId);
+    if (!contact) {
+      throw new Error('Campaign contact not found.');
+    }
+
+    const zoneRule = contact.zone
+      ? this.resolveZoneRoute(contact.zone, contact.zone)
+      : undefined;
+    const targetChatId =
+      zoneRule?.telegramChatId?.trim() || this.config.telegramChatId?.trim() || '';
+
+    if (
+      !this.config.telegramEnabled ||
+      !this.config.telegramBotToken?.trim() ||
+      !targetChatId
+    ) {
+      const msg =
+        'Telegram Bot Token / Chat ID not configured or Telegram alerts disabled.';
+      this.updateContactRecord(contact.id, {
+        telegramReviewSent: false,
+        telegramReviewError: msg,
+      });
+      return {
+        sent: false,
+        error: msg,
+        contact:
+          this.campaign.contacts.find((c) => c.id === contact.id) || contact,
+      };
+    }
+
+    const feedbackSummary =
+      contact.reviewFeedback ||
+      contact.lastResult ||
+      (contact.leftReason
+        ? `Customer left reason: ${contact.leftReason}`
+        : 'Left customer completed exit review call.');
+
+    try {
+      await sendTelegramLeftCustomerReview({
+        botToken: this.config.telegramBotToken.trim(),
+        chatId: targetChatId,
+        businessName: this.config.trainerProfile?.businessName,
+        customerName: contact.name,
+        username: contact.username,
+        phoneNumber: contact.phoneNumber,
+        zone: contact.zone,
+        expiredDate: contact.expiredDate,
+        leftReason: contact.leftReason,
+        reviewScore: contact.reviewScore,
+        reconnectInterest: contact.reconnectInterest,
+        feedbackSummary,
+        outcomeTag: contact.outcomeTag,
+        durationSec: durationSecOverride ?? contact.durationSec,
+      });
+      this.updateContactRecord(contact.id, {
+        telegramReviewSent: true,
+        telegramReviewError: undefined,
+      });
+      this.log(
+        'SYSTEM',
+        'info',
+        `Sent Left Customer Exit Review to Telegram for ${contact.name} (${contact.phoneNumber})`
+      );
+      return {
+        sent: true,
+        contact:
+          this.campaign.contacts.find((c) => c.id === contact.id) || contact,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.updateContactRecord(contact.id, {
+        telegramReviewSent: false,
+        telegramReviewError: msg,
+      });
+      this.log(
+        'SYSTEM',
+        'error',
+        `Failed sending Left Customer review to Telegram for ${contact.phoneNumber}: ${msg}`
+      );
+      return {
+        sent: false,
+        error: msg,
+        contact:
+          this.campaign.contacts.find((c) => c.id === contact.id) || contact,
+      };
+    }
+  }
+
+  async sendAllCompletedReviewsToTelegram(): Promise<{
+    sentCount: number;
+    failedCount: number;
+    totalEligible: number;
+  }> {
+    const eligible = this.campaign.contacts.filter(
+      (c) =>
+        !c.telegramReviewSent &&
+        (c.outcomeTag === 'left_review' ||
+          Boolean(c.reviewFeedback) ||
+          Boolean(c.leftReason) ||
+          (c.status === 'completed' && this.campaign.campaignMode === 'left_exit_review'))
+    );
+    let sentCount = 0;
+    let failedCount = 0;
+    for (const contact of eligible) {
+      const res = await this.sendContactReviewToTelegram(contact.id);
+      if (res.sent) sentCount++;
+      else failedCount++;
+    }
+    return {
+      sentCount,
+      failedCount,
+      totalEligible: eligible.length,
+    };
+  }
+
+  private maybeSendFallbackLeftReviewTelegram(
+    contactId: string,
+    durationSec: number
+  ): void {
+    if (
+      this.campaign.campaignMode !== 'left_exit_review' ||
+      this.activeOutboundReviewTelegramSent ||
+      this.activeOutboundVoicemailCut ||
+      this.activeOutboundDndRequested
+    ) {
+      return;
+    }
+
+    const callerLines = this.transcript
+      .filter((t) => t.speaker === 'caller' && t.text.trim())
+      .map((t) => t.text.trim());
+    if (callerLines.length === 0) return;
+
+    const contact = this.campaign.contacts.find((c) => c.id === contactId);
+    if (!contact || contact.telegramReviewSent) return;
+
+    const transcriptSummary = callerLines.join(' | ').slice(0, 320);
+    const hasCustomOutcome =
+      contact.outcomeTag &&
+      contact.outcomeTag !== 'other' &&
+      contact.outcomeTag !== 'voicemail_cut';
+
+    this.updateContactRecord(contact.id, {
+      ...(hasCustomOutcome ? {} : { outcomeTag: 'left_review' as const }),
+      ...(contact.reviewFeedback ? {} : { reviewFeedback: transcriptSummary }),
+      ...(contact.leftReason ? {} : { leftReason: transcriptSummary.slice(0, 120) }),
+    });
+    this.activeOutboundReviewTelegramSent = true;
+    void this.sendContactReviewToTelegram(contact.id, durationSec).catch(() => {});
+  }
+
   addManualCampaignContact(input: {
     name: string;
     username: string;
@@ -9153,6 +9553,17 @@ export class VoiceAgentManager {
           this.broadcastCallUpdate();
         }
       },
+      onDisconnectToneDetected: (reason) => {
+        if (
+          this.activeCall?.callId === callId &&
+          this.activeCall.status !== 'transferring' &&
+          this.activeCall.status !== 'bridged'
+        ) {
+          this.log('RTP', 'info', `${reason} — hanging up immediately`);
+          this.sipClient.hangupCall(callId);
+          this.endCurrentCall('completed', reason);
+        }
+      },
       onLog: (level, message) => this.log('RTP', level, message),
     });
 
@@ -9313,12 +9724,14 @@ export class VoiceAgentManager {
       ? {
           campaignId: this.campaign.id,
           contactId: contact.id,
+          campaignMode: this.campaign.campaignMode,
           name: contact.name,
           username: contact.username,
           phoneNumber: contact.phoneNumber,
           expiredDate: contact.expiredDate,
           remainingDays: contact.remainingDays ?? null,
           billAmount: contact.billAmount,
+          zone: contact.zone,
           reminderTemplate: this.campaign.reminderTemplate,
         }
       : undefined;
@@ -9332,6 +9745,16 @@ export class VoiceAgentManager {
     this.activeCallComplaints = [];
     this.activeOutboundContactId = contact ? contact.id : null;
     this.activeOutboundOutcome = null;
+    this.activeOutboundOutcomeTag = null;
+    this.activeOutboundPromiseDate = null;
+    this.activeOutboundCallbackDelayMin = null;
+    this.activeOutboundDndRequested = false;
+    this.activeOutboundVoicemailCut = false;
+    this.activeOutboundLeftReason = null;
+    this.activeOutboundReviewScore = null;
+    this.activeOutboundReviewFeedback = null;
+    this.activeOutboundReconnectInterest = null;
+    this.activeOutboundReviewTelegramSent = false;
     this.resetCallAudioGatingState();
     this.callRecorder = new CallAudioRecorder(
       this.tenantUid,
@@ -9874,12 +10297,22 @@ export class VoiceAgentManager {
       onBillingOutcomeRecorded: (details: BillingOutcomeDetails) => {
         if (!this.activeCall || this.activeCall.callId !== callId) return;
         const tag = normalizeOutcomeTag(details.doNotCall ? 'dnd' : details.outcome);
-        const formatted = `${tag}: ${details.note}${details.promiseDate ? ` (Promise: ${details.promiseDate})` : ''}`;
+        const formatted = `${tag}: ${details.note}${details.promiseDate ? ` (Promise: ${details.promiseDate})` : ''}${details.leftReason ? ` (Reason: ${details.leftReason})` : ''}${details.reviewScore ? ` (${details.reviewScore}/5)` : ''}`;
         this.activeOutboundOutcome = formatted;
         this.activeOutboundOutcomeTag = tag;
         this.activeOutboundPromiseDate = details.promiseDate || null;
         this.activeOutboundCallbackDelayMin = details.callbackDelayMinutes || null;
         this.activeOutboundDndRequested = Boolean(details.doNotCall || tag === 'dnd');
+        if (details.leftReason) this.activeOutboundLeftReason = details.leftReason;
+        if (typeof details.reviewScore === 'number') {
+          this.activeOutboundReviewScore = details.reviewScore;
+        }
+        if (details.reviewFeedback) {
+          this.activeOutboundReviewFeedback = details.reviewFeedback;
+        }
+        if (details.reconnectInterest) {
+          this.activeOutboundReconnectInterest = details.reconnectInterest;
+        }
 
         this.appendTranscript('system', `Outbound outcome [${tag}]: ${details.note}`);
         if (this.activeOutboundContactId) {
@@ -9897,8 +10330,48 @@ export class VoiceAgentManager {
             this.updateContactRecord(contact.id, {
               outcomeTag: tag,
               ...(details.promiseDate ? { promiseDate: details.promiseDate } : {}),
+              ...(details.leftReason ? { leftReason: details.leftReason } : {}),
+              ...(typeof details.reviewScore === 'number'
+                ? { reviewScore: details.reviewScore }
+                : {}),
+              ...(details.reviewFeedback || details.note
+                ? { reviewFeedback: details.reviewFeedback || details.note }
+                : {}),
+              ...(details.reconnectInterest
+                ? { reconnectInterest: details.reconnectInterest }
+                : {}),
               lastResult: formatted,
             });
+
+            const shouldSendReviewTelegram =
+              !this.activeOutboundDndRequested &&
+              (this.campaign.campaignMode === 'left_exit_review' ||
+                tag === 'left_review' ||
+                Boolean(details.leftReason) ||
+                typeof details.reviewScore === 'number' ||
+                Boolean(details.reviewFeedback));
+            if (shouldSendReviewTelegram) {
+              this.activeOutboundReviewTelegramSent = true;
+              const liveDurationSec = Math.max(
+                1,
+                Math.round(
+                  (Date.now() - new Date(this.activeCall.startedAt).getTime()) /
+                    1000
+                )
+              );
+              void this.sendContactReviewToTelegram(contact.id, liveDurationSec)
+                .then((res) => {
+                  if (this.activeCall?.callId === callId) {
+                    this.appendTranscript(
+                      'system',
+                      res.sent
+                        ? `Left Customer exit review sent to Telegram (${contact.name})`
+                        : `Left Customer Telegram review not sent: ${res.error || 'disabled'}`
+                    );
+                  }
+                })
+                .catch(() => {});
+            }
           }
         }
       },
@@ -10468,6 +10941,17 @@ export class VoiceAgentManager {
           this.broadcastCallUpdate();
         }
       },
+      onDisconnectToneDetected: (reason) => {
+        if (
+          this.activeCall?.callId === callId &&
+          this.activeCall.status !== 'transferring' &&
+          this.activeCall.status !== 'bridged'
+        ) {
+          this.log('RTP', 'info', `${reason} — hanging up immediately`);
+          this.sipClient.hangupCall(callId);
+          this.endCurrentCall('completed', reason);
+        }
+      },
       onLog: (level, message) => this.log('RTP', level, message),
     });
 
@@ -10578,6 +11062,7 @@ export class VoiceAgentManager {
         expiredDate: contact.expiredDate,
         remainingDays: contact.remainingDays ?? null,
         billAmount: contact.billAmount,
+        zone: contact.zone,
         reminderTemplate: opts?.manualTopic
           ? opts.manualTopic
           : opts?.isFollowUp
@@ -10669,9 +11154,26 @@ export class VoiceAgentManager {
         } else {
           this.updateContactRecord(contact.id, {
             status: 'completed',
-            outcomeTag: this.activeOutboundOutcomeTag || 'other',
+            outcomeTag:
+              this.activeOutboundOutcomeTag ||
+              (this.campaign.campaignMode === 'left_exit_review' &&
+              this.transcript.some((t) => t.speaker === 'caller')
+                ? 'left_review'
+                : 'other'),
             ...(this.activeOutboundPromiseDate
               ? { promiseDate: this.activeOutboundPromiseDate }
+              : {}),
+            ...(this.activeOutboundLeftReason
+              ? { leftReason: this.activeOutboundLeftReason }
+              : {}),
+            ...(this.activeOutboundReviewScore !== null
+              ? { reviewScore: this.activeOutboundReviewScore }
+              : {}),
+            ...(this.activeOutboundReviewFeedback
+              ? { reviewFeedback: this.activeOutboundReviewFeedback }
+              : {}),
+            ...(this.activeOutboundReconnectInterest
+              ? { reconnectInterest: this.activeOutboundReconnectInterest }
               : {}),
             nextRetryAt: null,
             durationSec: callResult.durationSec,
@@ -10680,6 +11182,10 @@ export class VoiceAgentManager {
               ? { lastCallId: callResult.recordingId, hasRecording: true }
               : {}),
           });
+          this.maybeSendFallbackLeftReviewTelegram(
+            contact.id,
+            callResult.durationSec
+          );
         }
       }
     } catch (err) {
@@ -10704,6 +11210,11 @@ export class VoiceAgentManager {
       this.activeOutboundCallbackDelayMin = null;
       this.activeOutboundDndRequested = false;
       this.activeOutboundVoicemailCut = false;
+      this.activeOutboundLeftReason = null;
+      this.activeOutboundReviewScore = null;
+      this.activeOutboundReviewFeedback = null;
+      this.activeOutboundReconnectInterest = null;
+      this.activeOutboundReviewTelegramSent = false;
     }
   }
 
@@ -10876,6 +11387,23 @@ export class VoiceAgentManager {
           hasRecording: Boolean(finalizedRecording?.saved),
         });
       }
+    }
+
+    if (
+      finished.mode === 'browser-test' &&
+      this.activeOutboundContactId &&
+      this.campaign.campaignMode === 'left_exit_review'
+    ) {
+      const previewContactId = this.activeOutboundContactId;
+      this.maybeSendFallbackLeftReviewTelegram(previewContactId, durationSec);
+      this.activeOutboundContactId = null;
+      this.activeOutboundOutcome = null;
+      this.activeOutboundOutcomeTag = null;
+      this.activeOutboundLeftReason = null;
+      this.activeOutboundReviewScore = null;
+      this.activeOutboundReviewFeedback = null;
+      this.activeOutboundReconnectInterest = null;
+      this.activeOutboundReviewTelegramSent = false;
     }
 
     if (
@@ -11097,20 +11625,17 @@ export class VoiceAgentManager {
     isOutbound: boolean
   ): void {
     this.clearSilenceWatchdog();
-    if (
-      mode !== 'sip' ||
-      this.config.tokenSaverEnabled === false ||
-      !this.config.silenceHangupSec ||
-      this.config.silenceHangupSec <= 0
-    ) {
+    if (mode !== 'sip') {
       return;
     }
 
-    const baseSec = this.config.silenceHangupSec;
-    const limitSec = isOutbound
-      ? Math.min(baseSec, 25)
-      : Math.max(baseSec, 45);
+    const silenceCheckEnabled =
+      this.config.tokenSaverEnabled !== false &&
+      Boolean(this.config.silenceHangupSec && this.config.silenceHangupSec > 0);
+    const baseSec = Math.max(8, Number(this.config.silenceHangupSec || 25));
+    const limitSec = isOutbound ? Math.min(baseSec, 22) : baseSec;
     const limitMs = limitSec * 1000;
+    const rtpLossHangupMs = 3500; // 3.5s of zero inbound RTP packets after media started -> remote hung up
 
     this.silenceWatchdogTimer = setInterval(() => {
       if (
@@ -11123,6 +11648,32 @@ export class VoiceAgentManager {
         this.clearSilenceWatchdog();
         return;
       }
+
+      // 1. Instant Remote RTP Media-Loss Disconnect (catches NAT-dropped/delayed SIP BYE immediately)
+      if (this.rtpSession) {
+        const stats = this.rtpSession.getRtpMediaStats();
+        if (
+          !stats.remoteOnHold &&
+          stats.rxPackets >= 15 &&
+          stats.msSinceLastRx !== null &&
+          stats.msSinceLastRx >= rtpLossHangupMs
+        ) {
+          this.clearSilenceWatchdog();
+          this.log(
+            'RTP',
+            'info',
+            `Inbound RTP stream stopped for ${(stats.msSinceLastRx / 1000).toFixed(1)}s (rx=${stats.rxPackets}) — caller hung up, disconnecting immediately`
+          );
+          this.sipClient.hangupCall(callId);
+          this.endCurrentCall(
+            'completed',
+            'Caller hung up (inbound RTP media stream stopped)'
+          );
+          return;
+        }
+      }
+
+      if (!silenceCheckEnabled) return;
 
       if (
         this.activeCall.aiSpeaking ||
@@ -11149,7 +11700,7 @@ export class VoiceAgentManager {
           `Auto-ended after ${limitSec}s of dead-line silence (Token Saver)`
         );
       }
-    }, 2000);
+    }, 500);
   }
 
   private clearOutboundBillingTimers(): void {

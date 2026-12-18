@@ -21,6 +21,7 @@ import {
   Layers,
   Loader2,
   MessageSquare,
+  PhoneCall,
   Play,
   Plus,
   Power,
@@ -1035,6 +1036,38 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
       setError(err instanceof Error ? err.message : 'Failed loading RouterOS logs.');
     } finally {
       setMkLogsLoading(false);
+    }
+  };
+
+  const handleQueueLeftExitReviewCalls = async () => {
+    setBusyAction('left_exit_review');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authFetch('/api/campaign/import-left-customers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'billing',
+          replaceExisting: true,
+          switchToReviewMode: true,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(body.error || 'Failed loading left customers into Outbound Campaign.');
+      }
+      setNotice(
+        `Queued ${body.importedCount} Left subscriber(s) in Outbound Campaign (Exit Review + Telegram mode). Open Outbound Campaign tab to start calling.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed loading left customers for exit review.'
+      );
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -2444,6 +2477,20 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
                     </>
                   )}
                 </>
+              )}
+              {!isReseller && (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleQueueLeftExitReviewCalls()}
+                  title="Send all Left subscribers to Outbound Exit Review AI calls & Telegram review reporting"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-50 cursor-pointer"
+                >
+                  <PhoneCall className="h-3.5 w-3.5" />
+                  {busyAction === 'left_exit_review'
+                    ? 'Loading Left...'
+                    : 'Exit Review Call (Left)'}
+                </button>
               )}
               <button
                 type="button"
