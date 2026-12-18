@@ -623,13 +623,13 @@ export function sanitizeCoverageAreas(
 
 export function getDefaultOutageDetectorConfig(): OutageDetectorConfig {
   return {
-    enabled: true,
+    enabled: false,
     minOfflineCount: 4,
     minOfflinePercent: 45,
     cooldownMinutes: 30,
-    autoEnableOutageNotice: true,
+    autoEnableOutageNotice: false,
     autoBroadcastWhatsApp: false,
-    proactiveLowSignalEnabled: true,
+    proactiveLowSignalEnabled: false,
     lowSignalThresholdDbm: -27,
     autoMessageLowSignal: false,
   };
@@ -675,7 +675,7 @@ export function sanitizeOutageDetectorConfig(
     proactiveLowSignalEnabled:
       typeof input.proactiveLowSignalEnabled === 'boolean'
         ? input.proactiveLowSignalEnabled
-        : fallback.proactiveLowSignalEnabled ?? true,
+        : fallback.proactiveLowSignalEnabled ?? false,
     lowSignalThresholdDbm,
     autoMessageLowSignal:
       typeof input.autoMessageLowSignal === 'boolean'
@@ -949,7 +949,34 @@ export function loadConfig(uid: string): AgentConfig {
       ivrMenu: sanitizeIvrMenuConfig(parsed.ivrMenu, defaults.ivrMenu),
     };
 
-    if (needsSecretPersist) {
+    // Disable legacy auto-outage notices and clear auto-generated POP outage banner
+    let autoOutageCleared = false;
+    if (
+      loaded.outageNotice?.enabled &&
+      /মেইন ফাইবার লাইন বা POP-এ সাময়িক সমস্যা/i.test(
+        loaded.outageNotice.message || ''
+      )
+    ) {
+      loaded.outageNotice = getDefaultOutageNotice();
+      autoOutageCleared = true;
+    }
+    if (
+      loaded.outageDetector.enabled ||
+      loaded.outageDetector.autoEnableOutageNotice ||
+      loaded.outageDetector.autoBroadcastWhatsApp
+    ) {
+      loaded.outageDetector = {
+        ...loaded.outageDetector,
+        enabled: false,
+        autoEnableOutageNotice: false,
+        autoBroadcastWhatsApp: false,
+        proactiveLowSignalEnabled: false,
+        autoMessageLowSignal: false,
+      };
+      autoOutageCleared = true;
+    }
+
+    if (needsSecretPersist || autoOutageCleared) {
       try {
         fs.writeFileSync(configPath, JSON.stringify(loaded, null, 2), {
           mode: 0o600,

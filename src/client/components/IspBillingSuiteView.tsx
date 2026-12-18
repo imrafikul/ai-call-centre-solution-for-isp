@@ -43,6 +43,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  BillingHandoverRecord,
   BillingInvoice,
   BillingLedgerEntry,
   BillingOverviewStats,
@@ -53,12 +54,14 @@ import type {
   BillingSubscriberStatus,
   CollectorPortalLinkItem,
   CustomerMessageChannel,
+  ExitReviewAnalyticsPayload,
   MikrotikLogEntry,
   MikrotikPppProfileSummary,
   MikrotikPppSecretSummary,
   MikrotikRouterHealth,
   MikrotikSimpleQueueSummary,
   MikrotikTrafficSample,
+  NetWatchTargetStatus,
   PaymentGatewayCheckoutSession,
   PaymentGatewayProvider,
   PublicMikrotikRouterProfile,
@@ -277,6 +280,19 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
     notes: '',
   });
 
+  // Collector Cash Handover, POP/OLT NetWatch & Retention/Exit Review Analytics
+  const [handovers, setHandovers] = useState<BillingHandoverRecord[]>([]);
+  const [handoverForm, setHandoverForm] = useState({
+    collectorName: '',
+    zone: 'All Zones',
+    collectedAmount: '',
+    commissionPercent: '0',
+    collectedDate: getTodayBst(),
+    notes: '',
+  });
+  const [netwatchTargets, setNetwatchTargets] = useState<NetWatchTargetStatus[]>([]);
+  const [retentionData, setRetentionData] = useState<ExitReviewAnalyticsPayload | null>(null);
+
   const [sendBillNotifications, setSendBillNotifications] = useState(true);
 
   // Bulk CSV Importer & Multi-Select Subscriber Bulk Actions
@@ -327,6 +343,9 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
         gwSessRes,
         routersRes,
         collectorRes,
+        netwatchRes,
+        retentionRes,
+        handoverRes,
       ] = await Promise.all([
         authFetch('/api/billing/overview'),
         authFetch('/api/billing/subscribers'),
@@ -338,6 +357,9 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
         !isReseller ? authFetch('/api/payment-gateway/sessions') : Promise.resolve(null),
         authFetch('/api/mikrotik/routers'),
         !isReseller ? authFetch('/api/billing/collector-links') : Promise.resolve(null),
+        authFetch('/api/network/netwatch'),
+        authFetch('/api/analytics/retention'),
+        !isReseller ? authFetch('/api/billing/handovers') : Promise.resolve(null),
       ]);
 
       if (ovRes.ok) {
@@ -399,6 +421,18 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
       if (collectorRes && collectorRes.ok) {
         const cd = await collectorRes.json();
         setCollectorLinks(cd.links || []);
+      }
+      if (netwatchRes.ok) {
+        const nd = await netwatchRes.json();
+        setNetwatchTargets(nd.targets || []);
+      }
+      if (retentionRes.ok) {
+        const retData = (await retentionRes.json()) as ExitReviewAnalyticsPayload;
+        setRetentionData(retData);
+      }
+      if (handoverRes && handoverRes.ok) {
+        const hd = await handoverRes.json();
+        setHandovers(hd.handovers || []);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed loading ISP billing data.');
@@ -1874,6 +1908,130 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
     }
   };
 
+  const handleSubmitHandover = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const collectedAmount = Number(handoverForm.collectedAmount);
+    if (!Number.isFinite(collectedAmount) || collectedAmount <= 0) {
+      setError('Please enter a valid collected amount.');
+      return;
+    }
+    setBusyAction('submit_handover');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authFetch('/api/billing/handovers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          collectorName: handoverForm.collectorName.trim() || undefined,
+          zone: handoverForm.zone.trim() || 'All Zones',
+          collectedAmount,
+          commissionPercent: Number(handoverForm.commissionPercent) || 0,
+          collectedDate: handoverForm.collectedDate,
+          notes: handoverForm.notes.trim() || undefined,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || 'Failed submitting cash handover.');
+      setHandovers(body.handovers || []);
+      setHandoverForm({
+        collectorName: '',
+        zone: 'All Zones',
+        collectedAmount: '',
+        commissionPercent: '0',
+        collectedDate: getTodayBst(),
+        notes: '',
+      });
+      setNotice('Collector cash handover submitted for admin verification.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed submitting cash handover.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleVerifyHandover = async (id: string) => {
+    setBusyAction(`verify_handover_${id}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authFetch(`/api/billing/handovers/${encodeURIComponent(id)}/verify`, {
+        method: 'POST',
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || 'Failed verifying handover.');
+      setHandovers(body.handovers || []);
+      if (Array.isArray(body.entries)) {
+        setLedger(body.entries);
+      }
+      setNotice('Handover verified and posted to Accounts Ledger.');
+      await loadAllBillingData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed verifying handover.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCheckNetwatchNow = async () => {
+    setBusyAction('check_netwatch');
+    setError(null);
+    try {
+      const res = await authFetch('/api/network/netwatch/check', { method: 'POST' });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || 'NetWatch probe failed.');
+      setNetwatchTargets(body.targets || []);
+      setNotice(`Probed ${Array.isArray(body.targets) ? body.targets.length : 0} POP/OLT endpoint(s).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'NetWatch probe failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSendRetentionWhatsapp = async (target: {
+    key: string;
+    name: string;
+    username: string;
+    phoneNumber: string;
+    mode: 'retention' | 'winback';
+  }) => {
+    if (!target.phoneNumber.trim()) {
+      setError('Subscriber phone number is missing.');
+      return;
+    }
+    setBusyAction(`wa_ret_${target.key}`);
+    setError(null);
+    setNotice(null);
+    const biz = settings?.companyName || 'Our ISP';
+    const text =
+      target.mode === 'winback'
+        ? `Assalamu Alaikum ${target.name} (${target.username}), ${biz} theke bolchi. Apnar purono fiber line ti abar chalu korte chaile amader special win-back offer paben (free reconnection support). Chalu korte chaile reply korun.`
+        : `Assalamu Alaikum ${target.name} (${target.username}), ${biz} support desk theke bolchi. Apnar internet connection ba router/fiber quality niye kono somossa thakle ekhoni janaben — amader technician team priority bhabe check kore dibe.`;
+    try {
+      const res = await authFetch('/api/messages/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channel: 'whatsapp',
+          phoneNumber: target.phoneNumber,
+          customerName: target.name,
+          username: target.username,
+          text,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || 'Failed sending WhatsApp message.');
+      setNotice(
+        `${target.mode === 'winback' ? 'Win-back' : 'Retention'} WhatsApp message sent to ${target.name}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed sending WhatsApp message.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex items-center justify-center py-20 text-sm text-slate-500 gap-2">
@@ -2183,7 +2341,22 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
                   className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
                 >
                   <FileSpreadsheet className="h-3.5 w-3.5" />
-                  Export BTRC / Subscriber Excel (.xlsx)
+                  Export Subscribers Excel (.xlsx)
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void handleDownloadProtectedFile(
+                      `/api/billing/btrc-report.xlsx?month=${encodeURIComponent(getCurrentMonthBst())}`,
+                      `btrc-compliance-report-${getCurrentMonthBst()}.xlsx`
+                    )
+                  }
+                  className="inline-flex items-center justify-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer disabled:opacity-50"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  Download BTRC Monthly Compliance (.xlsx)
                 </button>
               </div>
             </div>
@@ -2290,6 +2463,24 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
                         })
                       }
                       placeholder="Blank = Disable PPPoE secret"
+                      className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-medium text-slate-600">
+                      Referral Bonus (BDT Credit)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      value={settings.referralBonusAmount ?? 100}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          referralBonusAmount: Math.max(0, Number(e.target.value) || 0),
+                        })
+                      }
+                      placeholder="100"
                       className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
                     />
                   </label>
@@ -2519,6 +2710,19 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
               <button
                 type="button"
                 onClick={() =>
+                  void handleDownloadProtectedFile(
+                    `/api/billing/btrc-report.xlsx?month=${encodeURIComponent(getCurrentMonthBst())}`,
+                    `btrc-compliance-report-${getCurrentMonthBst()}.xlsx`
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                BTRC Report
+              </button>
+              <button
+                type="button"
+                onClick={() =>
                   setEditingSub({
                     connectionType: 'pppoe',
                     billingCycle: settings?.defaultBillingCycle || 'monthly_fixed',
@@ -2723,6 +2927,21 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
                         {sub.onuSerial && (
                           <div className="text-[10px] text-slate-400 font-mono">
                             ONU: {sub.onuSerial}
+                          </div>
+                        )}
+                        {(sub.routerBrand || sub.referredByUsername) && (
+                          <div className="flex flex-wrap items-center gap-1 mt-0.5">
+                            {sub.routerBrand && (
+                              <span className="inline-flex rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
+                                {sub.routerBrand}
+                              </span>
+                            )}
+                            {sub.referredByUsername && (
+                              <span className="inline-flex rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 border border-emerald-200">
+                                Ref: {sub.referredByUsername}
+                                {sub.referralBonusAwarded ? ' ✓' : ''}
+                              </span>
+                            )}
                           </div>
                         )}
                       </td>
@@ -4281,6 +4500,176 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
               </tbody>
             </table>
           </div>
+
+          {/* Field Collector Cash Handover & Commission Verification */}
+          <div className="lg:col-span-3 rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Collector Cash Handover &amp; Commission Verification
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Staff submit field cash collections; Admin verifies to post net cash income &amp; commission expense to the ledger.
+                </p>
+              </div>
+              <span className="text-xs font-medium text-amber-700">
+                Pending verification: {handovers.filter((h) => h.status === 'pending').length}
+              </span>
+            </div>
+
+            <form
+              onSubmit={handleSubmitHandover}
+              className="grid grid-cols-1 sm:grid-cols-6 gap-2.5 items-end text-xs rounded-lg border border-slate-200 bg-slate-50/70 p-3"
+            >
+              <label className="space-y-1">
+                <span className="font-medium text-slate-600">Collector Name</span>
+                <input
+                  type="text"
+                  value={handoverForm.collectorName}
+                  onChange={(e) =>
+                    setHandoverForm({ ...handoverForm, collectorName: e.target.value })
+                  }
+                  placeholder="e.g. Rahim"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-medium text-slate-600">Zone</span>
+                <input
+                  type="text"
+                  value={handoverForm.zone}
+                  onChange={(e) =>
+                    setHandoverForm({ ...handoverForm, zone: e.target.value })
+                  }
+                  placeholder="All Zones"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-medium text-slate-600">Collected Cash (BDT) *</span>
+                <input
+                  type="number"
+                  required
+                  min={1}
+                  value={handoverForm.collectedAmount}
+                  onChange={(e) =>
+                    setHandoverForm({ ...handoverForm, collectedAmount: e.target.value })
+                  }
+                  placeholder="5000"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-medium text-slate-600">Commission (%)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  step="0.5"
+                  value={handoverForm.commissionPercent}
+                  onChange={(e) =>
+                    setHandoverForm({ ...handoverForm, commissionPercent: e.target.value })
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="font-medium text-slate-600">Date &amp; Note</span>
+                <input
+                  type="date"
+                  value={handoverForm.collectedDate}
+                  onChange={(e) =>
+                    setHandoverForm({ ...handoverForm, collectedDate: e.target.value })
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={busyAction === 'submit_handover'}
+                className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                {busyAction === 'submit_handover' ? 'Submitting...' : 'Submit Handover'}
+              </button>
+            </form>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th className="px-3 py-2">Date</th>
+                    <th className="px-3 py-2">Collector / Zone</th>
+                    <th className="px-3 py-2 text-right">Collected</th>
+                    <th className="px-3 py-2 text-right">Commission</th>
+                    <th className="px-3 py-2 text-right">Net Handover</th>
+                    <th className="px-3 py-2">Status</th>
+                    <th className="px-3 py-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {handovers.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-3 py-6 text-center text-slate-400">
+                        No collector cash handovers submitted yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    handovers.map((h) => (
+                      <tr key={h.id} className="hover:bg-slate-50/70">
+                        <td className="px-3 py-2 font-mono text-[11px] text-slate-600">
+                          {h.collectedDate}
+                        </td>
+                        <td className="px-3 py-2">
+                          <div className="font-medium text-slate-900">{h.collectorName}</div>
+                          <div className="text-[11px] text-slate-400">
+                            {h.zone} · by {h.submittedBy}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800">
+                          {formatBdt(h.collectedAmount)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600">
+                          {formatBdt(h.commissionAmount)} ({h.commissionPercent}%)
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono font-semibold tabular-nums text-emerald-700">
+                          {formatBdt(h.netHandoverAmount)}
+                        </td>
+                        <td className="px-3 py-2">
+                          <span
+                            className={`inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                              h.status === 'verified'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border border-amber-200'
+                            }`}
+                          >
+                            {h.status}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          {h.status === 'pending' ? (
+                            <button
+                              type="button"
+                              disabled={busyAction !== null}
+                              onClick={() => void handleVerifyHandover(h.id)}
+                              className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 cursor-pointer disabled:opacity-50"
+                            >
+                              {busyAction === `verify_handover_${h.id}`
+                                ? 'Posting...'
+                                : 'Verify & Post Ledger'}
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">
+                              {h.verifiedBy ? `Verified (${h.verifiedBy})` : 'Posted'}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       )}
 
@@ -4548,6 +4937,275 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
               </tbody>
             </table>
           </div>
+
+          {/* POP Router & OLT Live NetWatch Monitor */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Server className="h-4 w-4 text-sky-700" />
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    POP Router &amp; OLT Live NetWatch Monitor
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Checks MikroTik &amp; OLT reachability every 2 minutes and sends Telegram outage alerts without enabling customer outage mode.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={busyAction === 'check_netwatch'}
+                onClick={() => void handleCheckNetwatchNow()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-800 hover:bg-sky-100 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${busyAction === 'check_netwatch' ? 'animate-spin' : ''}`}
+                />
+                {busyAction === 'check_netwatch' ? 'Probing...' : 'Probe POP/OLT Now'}
+              </button>
+            </div>
+            {netwatchTargets.length === 0 ? (
+              <div className="rounded-lg border border-slate-100 bg-slate-50 p-4 text-center text-xs text-slate-400">
+                No POP Router or OLT endpoints configured for NetWatch monitoring yet.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {netwatchTargets.map((t) => (
+                  <div
+                    key={t.id}
+                    className={`rounded-lg border p-3 text-xs space-y-1 ${
+                      t.status === 'online'
+                        ? 'border-emerald-200 bg-emerald-50/40'
+                        : t.status === 'offline'
+                          ? 'border-rose-200 bg-rose-50/50'
+                          : 'border-slate-200 bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900 truncate">
+                        {t.name}
+                      </span>
+                      <span
+                        className={`inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                          t.status === 'online'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : t.status === 'offline'
+                              ? 'bg-rose-100 text-rose-800'
+                              : 'bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {t.status}
+                        {t.latencyMs !== undefined && t.status === 'online'
+                          ? ` · ${t.latencyMs}ms`
+                          : ''}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-600">
+                      {t.host}:{t.port} · {t.kind.toUpperCase()} · {t.zone}
+                    </div>
+                    {t.lastError && t.status === 'offline' && (
+                      <div className="text-[11px] text-rose-600 truncate">
+                        {t.lastError}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* AI Churn Risk & Exit Review Win-Back Radar */}
+          {retentionData && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="h-4 w-4 text-rose-600" />
+                    <h3 className="text-xs font-semibold text-slate-900">
+                      AI Churn Risk Radar ({retentionData.churnRisks.length})
+                    </h3>
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    High &amp; Medium risk active users
+                  </span>
+                </div>
+                <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+                  {retentionData.churnRisks.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-400">
+                      No high/medium churn risk subscribers detected right now.
+                    </div>
+                  ) : (
+                    retentionData.churnRisks.slice(0, 25).map((item) => (
+                      <div
+                        key={item.subscriberId}
+                        className="p-3.5 flex items-start justify-between gap-3 hover:bg-slate-50/70 text-xs"
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-slate-900 truncate">
+                              {item.name}
+                            </span>
+                            <span
+                              className={`inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                                item.riskLevel === 'high'
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {item.riskScore}% {item.riskLevel}
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500">
+                            {item.username} · {item.zone} · {item.packageName}
+                            {item.dueAmount > 0 ? ` · Due ${formatBdt(item.dueAmount)}` : ''}
+                          </div>
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {item.reasons.map((r, idx) => (
+                              <span
+                                key={idx}
+                                className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-700"
+                              >
+                                {r}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busyAction !== null}
+                            onClick={() =>
+                              void handleSendRetentionWhatsapp({
+                                key: item.subscriberId,
+                                name: item.name,
+                                username: item.username,
+                                phoneNumber: item.phoneNumber,
+                                mode: 'retention',
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer disabled:opacity-50"
+                          >
+                            <MessageSquare className="h-3 w-3" />
+                            Check-in
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col">
+                <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <PhoneCall className="h-4 w-4 text-sky-700" />
+                    <h3 className="text-xs font-semibold text-slate-900">
+                      Exit Review Summary &amp; Win-Back Desk
+                    </h3>
+                  </div>
+                  <div className="text-[11px] text-slate-600 font-medium">
+                    Avg Rating:{' '}
+                    {retentionData.avgReviewScore !== null
+                      ? `${retentionData.avgReviewScore}/5`
+                      : 'N/A'}{' '}
+                    · {retentionData.reconnectInterestedCount} Reconnect Leads
+                  </div>
+                </div>
+
+                {retentionData.reasonBreakdown.length > 0 && (
+                  <div className="p-4 border-b border-slate-100 space-y-2 bg-slate-50/50">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      Top Leave Reasons ({retentionData.totalLeftReviewed} reviewed)
+                    </div>
+                    <div className="space-y-1.5">
+                      {retentionData.reasonBreakdown.slice(0, 5).map((b) => (
+                        <div key={b.reason} className="space-y-0.5 text-[11px]">
+                          <div className="flex justify-between text-slate-700">
+                            <span className="capitalize">{b.reason.replace(/_/g, ' ')}</span>
+                            <span className="font-mono">
+                              {b.count} ({b.percent}%)
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                            <div
+                              className="h-full bg-sky-600 rounded-full"
+                              style={{ width: `${Math.max(4, b.percent)}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
+                  {retentionData.winbackCandidates.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-400">
+                      No exit-reviewed win-back candidates yet. Run Left Customer calls in Outbound Campaigns to gather feedback.
+                    </div>
+                  ) : (
+                    retentionData.winbackCandidates.map((c) => (
+                      <div
+                        key={c.id}
+                        className="p-3.5 flex items-start justify-between gap-3 text-xs hover:bg-slate-50/70"
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-slate-900 truncate">
+                              {c.name}
+                            </span>
+                            {c.reconnectInterest && (
+                              <span
+                                className={`inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                                  c.reconnectInterest === 'yes'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-amber-100 text-amber-800'
+                                }`}
+                              >
+                                Reconnect: {c.reconnectInterest}
+                              </span>
+                            )}
+                            {c.reviewScore ? (
+                              <span className="text-[11px] font-mono text-slate-600">
+                                ★ {c.reviewScore}/5
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500">
+                            {c.username || c.phoneNumber}
+                            {c.zone ? ` · ${c.zone}` : ''}
+                            {c.leftReason ? ` · ${c.leftReason}` : ''}
+                          </div>
+                          {c.reviewFeedback && (
+                            <div className="text-[11px] text-slate-600 italic truncate">
+                              &ldquo;{c.reviewFeedback}&rdquo;
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() =>
+                            void handleSendRetentionWhatsapp({
+                              key: c.id,
+                              name: c.name,
+                              username: c.username,
+                              phoneNumber: c.phoneNumber,
+                              mode: 'winback',
+                            })
+                          }
+                          className="shrink-0 inline-flex items-center gap-1 rounded bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-sky-700 cursor-pointer disabled:opacity-50"
+                        >
+                          <Send className="h-3 w-3" />
+                          Win-Back WA
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -4811,6 +5469,33 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
                   className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5"
                 />
               </label>
+              <label className="space-y-1">
+                <span className="font-medium text-slate-600">
+                  Referred By (PPPoE Username)
+                </span>
+                <input
+                  type="text"
+                  value={editingSub.referredByUsername || ''}
+                  onChange={(e) =>
+                    setEditingSub({
+                      ...editingSub,
+                      referredByUsername: e.target.value,
+                    })
+                  }
+                  placeholder="Optional referrer username"
+                  className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
+                />
+              </label>
+              {editingSub.routerBrand && (
+                <div className="space-y-1">
+                  <span className="font-medium text-slate-600 block">
+                    Detected Router Brand
+                  </span>
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800">
+                    {editingSub.routerBrand}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700 pt-1">
@@ -6549,6 +7234,44 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
                   </form>
                 )}
 
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-semibold text-slate-800">Live NetWatch:</span>
+                    {netwatchTargets.length === 0 ? (
+                      <span className="text-slate-400">No POP/OLT endpoints probed yet</span>
+                    ) : (
+                      netwatchTargets.map((t) => (
+                        <span
+                          key={t.id}
+                          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ${
+                            t.status === 'online'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : t.status === 'offline'
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {t.name}: {t.status.toUpperCase()}
+                          {t.latencyMs !== undefined && t.status === 'online'
+                            ? ` (${t.latencyMs}ms)`
+                            : ''}
+                        </span>
+                      ))
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyAction === 'check_netwatch'}
+                    onClick={() => void handleCheckNetwatchNow()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-50 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${busyAction === 'check_netwatch' ? 'animate-spin' : ''}`}
+                    />
+                    Check Now
+                  </button>
+                </div>
+
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {mkRouters.length === 0 ? (
                     <div className="col-span-full rounded-xl border border-slate-200 p-8 text-center text-xs text-slate-400">
@@ -6795,6 +7518,7 @@ export const IspBillingSuiteView: React.FC<IspBillingSuiteViewProps> = ({
                     {diagResult.pppoeCallerId && (
                       <div className="font-mono text-[11px] text-slate-500">
                         MAC: {diagResult.pppoeCallerId}
+                        {diagResult.routerBrand ? ` (${diagResult.routerBrand})` : ''}
                       </div>
                     )}
                   </div>

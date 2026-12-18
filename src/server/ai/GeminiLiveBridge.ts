@@ -1678,6 +1678,7 @@ function buildTelephonySystemPrompt(
     if (callerProfile.oltName) lineStatusParts.push(`OLT: ${callerProfile.oltName}`);
     if (callerProfile.onuDistance) lineStatusParts.push(`Distance: ${callerProfile.onuDistance}`);
     if (callerProfile.onuMac) lineStatusParts.push(`ONU MAC: ${callerProfile.onuMac}`);
+    if (callerProfile.routerBrand) lineStatusParts.push(`Router/ONU Brand: ${callerProfile.routerBrand}`);
     if (callerProfile.onuUpdatedAt) lineStatusParts.push(`ONU Updated: ${callerProfile.onuUpdatedAt}`);
     if (callerProfile.uptime) lineStatusParts.push(`Uptime: ${callerProfile.uptime}`);
     if (callerProfile.lastLogout) lineStatusParts.push(`Last Logout: ${callerProfile.lastLogout}`);

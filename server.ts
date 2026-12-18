@@ -1428,6 +1428,56 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  app.post('/api/quick-setup', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await getTenantManager(req).applyQuickSetup(req.body ?? {});
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed saving quick setup.',
+      });
+    }
+  });
+
+  app.get('/api/network/netwatch', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const targets = getTenantManager(req).getNetwatchStatuses();
+      res.json({ targets });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error ? err.message : 'Failed loading NetWatch status.',
+      });
+    }
+  });
+
+  app.post('/api/network/netwatch/check', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const targets = await getTenantManager(req).runNetwatchCheck(true);
+      res.json({ targets });
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error ? err.message : 'Failed probing POP/OLT NetWatch targets.',
+      });
+    }
+  });
+
+  app.get('/api/analytics/retention', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const data = getTenantManager(req).getRetentionAndExitAnalytics(
+        getResellerZoneFilter(req)
+      );
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error ? err.message : 'Failed loading retention analytics.',
+      });
+    }
+  });
+
   app.post('/api/sip/register', requireAuth, requireOwnerOrAdmin, async (req: AuthenticatedRequest, res) => {
     const mgr = getTenantManager(req);
     await mgr.registerSip();
@@ -3876,6 +3926,107 @@ async function bootstrap(): Promise<void> {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed updating reseller settings.',
+      });
+    }
+  });
+
+  app.get('/api/billing/btrc-report.xlsx', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const month =
+        typeof req.query?.month === 'string' ? req.query.month : undefined;
+      const buf = await engine.exportBtrcComplianceWorkbook(
+        month,
+        getResellerZoneFilter(req)
+      );
+      const dateStr = month || new Date().toISOString().slice(0, 7);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="btrc-compliance-report-${dateStr}.xlsx"`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(buf);
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error ? err.message : 'Failed exporting BTRC compliance report.',
+      });
+    }
+  });
+
+  app.get('/api/billing/handovers', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      let handovers = engine.listHandovers();
+      const resellerZone = getResellerZoneFilter(req);
+      if (resellerZone) {
+        const z = resellerZone.trim().toLowerCase();
+        handovers = handovers.filter((h) => (h.zone || '').toLowerCase().includes(z));
+      }
+      res.json({ handovers });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed loading collector handovers.',
+      });
+    }
+  });
+
+  app.post('/api/billing/handovers', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const resellerZone = getResellerZoneFilter(req);
+      const record = engine.submitHandover({
+        collectorName: String(
+          req.body?.collectorName ||
+            req.authUser?.displayName ||
+            req.authUser?.username ||
+            ''
+        ),
+        zone: resellerZone || String(req.body?.zone || 'All Zones'),
+        collectedAmount:
+          req.body?.collectedAmount !== undefined
+            ? Number(req.body.collectedAmount)
+            : undefined,
+        commissionPercent:
+          req.body?.commissionPercent !== undefined
+            ? Number(req.body.commissionPercent)
+            : 0,
+        collectedDate:
+          typeof req.body?.collectedDate === 'string'
+            ? req.body.collectedDate
+            : undefined,
+        notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+        submittedBy:
+          req.authUser?.displayName || req.authUser?.username || 'Staff',
+      });
+      res.json({ record, handovers: engine.listHandovers() });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed submitting cash handover.',
+      });
+    }
+  });
+
+  app.post('/api/billing/handovers/:id/verify', requireAuth, requireOwnerOrAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const engine = getTenantManager(req).getBillingEngine();
+      const id = String(req.params.id || '').trim();
+      const record = engine.verifyHandover(
+        id,
+        req.authUser?.displayName || req.authUser?.username || 'Admin'
+      );
+      res.json({
+        record,
+        handovers: engine.listHandovers(),
+        entries: engine.listLedger(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed verifying collector handover.',
       });
     }
   });

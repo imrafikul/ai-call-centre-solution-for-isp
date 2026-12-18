@@ -1756,6 +1756,63 @@ export function OutboundCampaignView({
         );
       })()}
 
+      {/* Left Customer Exit Review Analytics Strip */}
+      {(() => {
+        const reviewed = campaign.contacts.filter(
+          (c) =>
+            c.leftReason ||
+            c.reviewScore !== undefined ||
+            c.reconnectInterest ||
+            c.outcomeTag === 'left_review'
+        );
+        if (reviewed.length === 0) return null;
+        const scores = reviewed
+          .map((c) => c.reviewScore)
+          .filter((s): s is number => typeof s === 'number' && s >= 1 && s <= 5);
+        const avgScore =
+          scores.length > 0
+            ? (scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(1)
+            : null;
+        const interestedCount = reviewed.filter(
+          (c) => c.reconnectInterest === 'yes' || c.reconnectInterest === 'maybe'
+        ).length;
+        const buckets = new Map<string, number>();
+        for (const c of reviewed) {
+          const reason = (c.leftReason || 'Other').trim() || 'Other';
+          buckets.set(reason, (buckets.get(reason) || 0) + 1);
+        }
+        const topReasons = Array.from(buckets.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 5);
+
+        return (
+          <section className="rounded-xl border border-indigo-200 bg-indigo-50/40 px-5 py-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="font-semibold text-indigo-950">
+                Left Customer Exit Review Summary ({reviewed.length} reviewed)
+              </div>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-indigo-900">
+                {avgScore && <span>Avg Rating: {avgScore}/5</span>}
+                <span>Reconnect Interest: {interestedCount}</span>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {topReasons.map(([reason, count]) => (
+                <div
+                  key={reason}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-2.5 py-1 text-[11px] text-slate-700"
+                >
+                  <span className="font-medium text-slate-900">{reason}</span>
+                  <span className="font-mono font-semibold text-indigo-700">
+                    {count} ({Math.round((count / reviewed.length) * 100)}%)
+                  </span>
+                </div>
+              ))}
+            </div>
+          </section>
+        );
+      })()}
+
       {/* Contact Queue Table */}
       <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">

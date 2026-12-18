@@ -52,10 +52,10 @@ export function clearCustomerMessagesFile(uid: string): CustomerMessageLog[] {
 
 export function getDefaultMessagingConfig(): MessagingConfig {
   return {
-    whatsappAutoAfterCall: false,
+    whatsappAutoAfterCall: true,
     smsAutoAfterCall: false,
-    whatsappAiBotEnabled: false,
-    reminderFunnelEnabled: false,
+    whatsappAiBotEnabled: true,
+    reminderFunnelEnabled: true,
     reminderWaDaysBefore: 3,
     reminderSmsDaysBefore: 1,
     whatsappWebhookUrl: '',

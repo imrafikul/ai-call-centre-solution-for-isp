@@ -3,6 +3,7 @@ import ExcelJS from 'exceljs';
 import type {
   BillingConnectionType,
   BillingCycleMode,
+  BillingHandoverRecord,
   BillingInvoice,
   BillingLedgerEntry,
   BillingOverviewStats,
@@ -29,6 +30,7 @@ import {
   generateNextInvoiceNo,
   getBstDateIso,
   getBstMonthKey,
+  loadBillingHandovers,
   loadBillingInvoices,
   loadBillingLedger,
   loadBillingPackages,
@@ -37,6 +39,7 @@ import {
   loadResellerTransactions,
   loadResellerWallets,
   mergeSubscribersWithSmartIsp,
+  saveBillingHandovers,
   saveBillingInvoices,
   saveBillingLedger,
   saveBillingPackages,
@@ -45,6 +48,7 @@ import {
   saveResellerTransactions,
   saveResellerWallets,
 } from './billingStore.ts';
+import { lookupMacVendor } from './macVendor.ts';
 import {
   changeMikrotikPppoeProfile,
   deleteMikrotikSecret,
@@ -82,6 +86,7 @@ export class IspBillingEngine {
   private ledger: BillingLedgerEntry[];
   private wallets: ResellerWalletConfig[];
   private resellerTxs: ResellerWalletTransaction[];
+  private handovers: BillingHandoverRecord[];
   private lastCycleCheckMs = 0;
   private lastAutoMonthGenerated = '';
 
@@ -95,6 +100,7 @@ export class IspBillingEngine {
     this.ledger = loadBillingLedger(tenantUid);
     this.wallets = loadResellerWallets(tenantUid);
     this.resellerTxs = loadResellerTransactions(tenantUid);
+    this.handovers = loadBillingHandovers(tenantUid);
   }
 
   private persistAndNotify(syncSmartIsp = true): void {
@@ -212,6 +218,14 @@ export class IspBillingEngine {
         : {}),
       ...(typeof patch.autoReconnectOnInvoicePay === 'boolean'
         ? { autoReconnectOnInvoicePay: patch.autoReconnectOnInvoicePay }
+        : {}),
+      ...(patch.referralBonusAmount !== undefined
+        ? {
+            referralBonusAmount: Math.min(
+              5000,
+              Math.max(0, Math.round(Number(patch.referralBonusAmount) || 0))
+            ),
+          }
         : {}),
       updatedAt: new Date().toISOString(),
     };
@@ -462,6 +476,11 @@ export class IspBillingEngine {
       popName: String(input.popName ?? existing?.popName ?? '').trim().slice(0, 80),
       ipAddress: String(input.ipAddress ?? existing?.ipAddress ?? '').trim().slice(0, 64),
       macAddress: String(input.macAddress ?? existing?.macAddress ?? '').trim().slice(0, 64),
+      routerBrand:
+        lookupMacVendor(String(input.macAddress ?? existing?.macAddress ?? '').trim()) ||
+        (typeof input.routerBrand === 'string' && input.routerBrand.trim()
+          ? input.routerBrand.trim().slice(0, 60)
+          : existing?.routerBrand),
       onuSerial: String(input.onuSerial ?? existing?.onuSerial ?? '').trim().slice(0, 64),
       oltPort: String(input.oltPort ?? existing?.oltPort ?? '').trim().slice(0, 64),
       billingCycle,
@@ -473,6 +492,40 @@ export class IspBillingEngine {
         0,
         Number(input.advanceBalance ?? existing?.advanceBalance ?? 0)
       ),
+      ...(() => {
+        const refHint = String(
+          input.referredByUsername ?? input.referredBySubscriberId ?? existing?.referredByUsername ?? ''
+        ).trim();
+        if (!refHint) {
+          return existing?.referredBySubscriberId
+            ? {
+                referredBySubscriberId: existing.referredBySubscriberId,
+                referredByUsername: existing.referredByUsername,
+                referralBonusAwarded: existing.referralBonusAwarded,
+                referralBonusAmount: existing.referralBonusAmount,
+              }
+            : {};
+        }
+        const refMatch =
+          this.findSubscriberByHint(refHint) ||
+          (existing?.referredBySubscriberId
+            ? this.getSubscriberById(existing.referredBySubscriberId)
+            : undefined);
+        if (refMatch && refMatch.id !== (existing?.id || '')) {
+          return {
+            referredBySubscriberId: refMatch.id,
+            referredByUsername: refMatch.username,
+            referralBonusAwarded: existing?.referralBonusAwarded ?? false,
+            ...(existing?.referralBonusAmount !== undefined
+              ? { referralBonusAmount: existing.referralBonusAmount }
+              : {}),
+          };
+        }
+        return {
+          referredByUsername: refHint.slice(0, 80),
+          referralBonusAwarded: existing?.referralBonusAwarded ?? false,
+        };
+      })(),
       assignedResellerUid:
         input.assignedResellerUid !== undefined
           ? input.assignedResellerUid
@@ -517,6 +570,10 @@ export class IspBillingEngine {
         subscriberId: record.id,
         recordedBy: actorName,
       });
+    }
+
+    if (record.status === 'active' && !record.referralBonusAwarded && record.referredByUsername) {
+      this.tryAwardReferralBonus(record.id);
     }
 
     let mikrotikMessage: string | undefined;
@@ -674,11 +731,15 @@ export class IspBillingEngine {
       const match = byName.get(sub.username.trim().toLowerCase());
       const nextOnline: 'online' | 'offline' = match ? 'online' : 'offline';
       const nextIp = match?.address || sub.ipAddress;
+      const nextMac = match?.callerId || sub.macAddress;
+      const nextVendor = lookupMacVendor(nextMac) || sub.routerBrand;
       const nextUptime = match?.uptime || undefined;
       if (
         sub.onlineStatus !== nextOnline ||
         sub.uptime !== nextUptime ||
-        (match?.address && sub.ipAddress !== match.address)
+        (match?.address && sub.ipAddress !== match.address) ||
+        (match?.callerId && sub.macAddress !== match.callerId) ||
+        (nextVendor && sub.routerBrand !== nextVendor)
       ) {
         changed = true;
       }
@@ -686,6 +747,8 @@ export class IspBillingEngine {
         ...sub,
         onlineStatus: nextOnline,
         ...(nextIp ? { ipAddress: nextIp } : {}),
+        ...(nextMac ? { macAddress: nextMac } : {}),
+        ...(nextVendor ? { routerBrand: nextVendor } : {}),
         uptime: nextUptime,
       };
     });
@@ -829,6 +892,7 @@ export class IspBillingEngine {
           const nextOnline: 'online' | 'offline' = active ? 'online' : 'offline';
           const nextIp = active?.address || sec.remoteAddress || prevSub.ipAddress || '';
           const nextMac = active?.callerId || sec.callerId || prevSub.macAddress || '';
+          const nextVendor = lookupMacVendor(nextMac) || prevSub.routerBrand;
           const isExpiredProfile =
             Boolean(this.settings.expiredMikrotikProfile) &&
             sec.profile.trim().toLowerCase() ===
@@ -847,6 +911,7 @@ export class IspBillingEngine {
             prevSub.uptime !== active?.uptime ||
             (nextIp && prevSub.ipAddress !== nextIp) ||
             (nextMac && prevSub.macAddress !== nextMac) ||
+            (nextVendor && prevSub.routerBrand !== nextVendor) ||
             (sec.password && prevSub.pppoePassword !== sec.password) ||
             (nextProfile && prevSub.mikrotikProfile !== nextProfile) ||
             prevSub.status !== nextStatus;
@@ -865,6 +930,7 @@ export class IspBillingEngine {
                 : {}),
               ipAddress: nextIp,
               macAddress: nextMac,
+              ...(nextVendor ? { routerBrand: nextVendor } : {}),
               status: nextStatus,
               onlineStatus: nextOnline,
               uptime: active?.uptime,
@@ -884,6 +950,7 @@ export class IspBillingEngine {
       const phoneMatch = (sec.comment || '').match(/(?:\+?88)?(01[3-9]\d{8})/);
       const phone = phoneMatch ? phoneMatch[1] : '01700000000';
 
+      const newMac = active?.callerId || sec.callerId || '';
       const sub: BillingSubscriber = {
         id: crypto.randomBytes(5).toString('hex'),
         customerCode: generateNextCustomerCode(currentList),
@@ -902,7 +969,8 @@ export class IspBillingEngine {
         phoneNumber: phone,
         zone: 'General',
         ipAddress: active?.address || sec.remoteAddress || '',
-        macAddress: active?.callerId || sec.callerId || '',
+        macAddress: newMac,
+        ...(lookupMacVendor(newMac) ? { routerBrand: lookupMacVendor(newMac)! } : {}),
         billingCycle: this.settings.defaultBillingCycle,
         billingDay: this.settings.defaultBillingDay,
         expiryDate: defaultExpiry,
@@ -2140,9 +2208,10 @@ export class IspBillingEngine {
       }
     }
 
+    this.tryAwardReferralBonus(updatedSub.id);
     this.persistAndNotify(true);
     return {
-      subscriber: updatedSub,
+      subscriber: this.getSubscriberById(updatedSub.id) || updatedSub,
       invoice,
       ...(mikrotikMessage ? { mikrotikMessage } : {}),
       ...(resellerTx ? { resellerTx } : {}),
@@ -2259,10 +2328,14 @@ export class IspBillingEngine {
       }
     }
 
+    if (updatedSub && newStatus === 'paid') {
+      this.tryAwardReferralBonus(updatedSub.id);
+    }
+
     this.persistAndNotify(true);
     return {
       invoice: updatedInv,
-      ...(updatedSub ? { subscriber: updatedSub } : {}),
+      ...(updatedSub ? { subscriber: this.getSubscriberById(updatedSub.id) || updatedSub } : {}),
       ...(mikrotikMessage ? { mikrotikMessage } : {}),
     };
   }
@@ -2588,6 +2661,302 @@ export class IspBillingEngine {
       sheet.addRow(inv);
     }
     sheet.getRow(1).font = { bold: true };
+    const buf = await wb.xlsx.writeBuffer();
+    return Buffer.from(buf);
+  }
+
+  // ==========================================
+  // Customer Referral Bonus Auto-Credit
+  // ==========================================
+  private tryAwardReferralBonus(subscriberId: string): void {
+    const bonusAmt = Math.max(
+      0,
+      Math.round(Number(this.settings.referralBonusAmount ?? 100))
+    );
+    if (bonusAmt <= 0) return;
+    const sub = this.subscribers.find((s) => s.id === subscriberId);
+    if (!sub || sub.referralBonusAwarded || (!sub.referredBySubscriberId && !sub.referredByUsername)) {
+      return;
+    }
+
+    const referrer =
+      (sub.referredBySubscriberId
+        ? this.subscribers.find((s) => s.id === sub.referredBySubscriberId)
+        : undefined) ||
+      (sub.referredByUsername
+        ? this.findSubscriberByHint(sub.referredByUsername)
+        : undefined);
+    if (!referrer || referrer.id === sub.id) return;
+
+    const nowIso = new Date().toISOString();
+    const nextSubs = this.subscribers.map((s) => {
+      if (s.id === referrer.id) {
+        const prevNote = s.notes ? `${s.notes} | ` : '';
+        return {
+          ...s,
+          advanceBalance: Math.round((s.advanceBalance || 0) + bonusAmt),
+          notes: `${prevNote}Referral +৳${bonusAmt} from ${sub.username}`.slice(0, 500),
+          updatedAt: nowIso,
+        };
+      }
+      if (s.id === sub.id) {
+        return {
+          ...s,
+          referredBySubscriberId: referrer.id,
+          referredByUsername: referrer.username,
+          referralBonusAwarded: true,
+          referralBonusAmount: bonusAmt,
+          updatedAt: nowIso,
+        };
+      }
+      return s;
+    });
+
+    this.subscribers = saveBillingSubscribers(this.tenantUid, nextSubs);
+    this.cb.log(
+      'info',
+      `Referral bonus ৳${bonusAmt} credited to ${referrer.username} for referring ${sub.username}.`
+    );
+  }
+
+  // ==========================================
+  // Field Collector Cash Handover & Commission Verification
+  // ==========================================
+  listHandovers(): BillingHandoverRecord[] {
+    return this.handovers;
+  }
+
+  submitHandover(input: {
+    collectorName: string;
+    zone?: string;
+    collectedAmount?: number;
+    commissionPercent?: number;
+    collectedDate?: string;
+    notes?: string;
+    submittedBy: string;
+  }): BillingHandoverRecord {
+    const collectorName = String(input.collectorName || '').trim().slice(0, 80);
+    if (!collectorName) {
+      throw new Error('Collector name is required.');
+    }
+    const collectedDate =
+      input.collectedDate && /^\d{4}-\d{2}-\d{2}$/.test(input.collectedDate)
+        ? input.collectedDate
+        : getBstDateIso();
+    const zone = String(input.zone || 'All Zones').trim().slice(0, 80) || 'All Zones';
+
+    let collectedAmount =
+      input.collectedAmount !== undefined && Number.isFinite(Number(input.collectedAmount))
+        ? Math.round(Number(input.collectedAmount))
+        : 0;
+    if (collectedAmount <= 0) {
+      collectedAmount = Math.round(
+        this.invoices
+          .filter(
+            (i) =>
+              i.paidAt &&
+              i.paidAt.slice(0, 10) === collectedDate &&
+              (i.paymentMethod || 'cash') === 'cash' &&
+              (i.collectorName || '').toLowerCase().includes(collectorName.toLowerCase())
+          )
+          .reduce((sum, i) => sum + (i.paidAmount || 0), 0)
+      );
+    }
+    if (collectedAmount <= 0) {
+      throw new Error('Collected cash amount must be greater than 0.');
+    }
+
+    const commissionPercent = Math.min(
+      50,
+      Math.max(0, Number(input.commissionPercent ?? 0))
+    );
+    const commissionAmount = Math.round((collectedAmount * commissionPercent) / 100);
+    const netHandoverAmount = Math.max(0, collectedAmount - commissionAmount);
+
+    const record: BillingHandoverRecord = {
+      id: crypto.randomBytes(5).toString('hex'),
+      collectorName,
+      zone,
+      collectedAmount,
+      commissionPercent,
+      commissionAmount,
+      netHandoverAmount,
+      collectedDate,
+      status: 'pending',
+      ...(input.notes?.trim() ? { notes: input.notes.trim().slice(0, 240) } : {}),
+      submittedBy: input.submittedBy || collectorName,
+      createdAt: new Date().toISOString(),
+    };
+
+    this.handovers = saveBillingHandovers(this.tenantUid, [record, ...this.handovers]);
+    this.cb.onChanged();
+    return record;
+  }
+
+  verifyHandover(id: string, verifiedBy: string): BillingHandoverRecord {
+    const target = this.handovers.find((h) => h.id === id);
+    if (!target) throw new Error('Handover record not found.');
+    if (target.status === 'verified') return target;
+
+    const nowIso = new Date().toISOString();
+    const verified: BillingHandoverRecord = {
+      ...target,
+      status: 'verified',
+      verifiedBy: verifiedBy || 'Admin',
+      verifiedAt: nowIso,
+    };
+
+    this.handovers = saveBillingHandovers(
+      this.tenantUid,
+      this.handovers.map((h) => (h.id === id ? verified : h))
+    );
+
+    if (verified.netHandoverAmount > 0) {
+      this.addLedgerEntry({
+        kind: 'income',
+        category: 'collector_handover',
+        title: `Collector Cash Handover - ${verified.collectorName} (${verified.zone})`,
+        amount: verified.netHandoverAmount,
+        method: 'cash',
+        date: verified.collectedDate,
+        referenceNo: `HO-${verified.id.slice(0, 6).toUpperCase()}`,
+        recordedBy: verifiedBy || 'Admin',
+        notes: `Gross ৳${verified.collectedAmount}, Commission ${verified.commissionPercent}% (৳${verified.commissionAmount})`,
+      });
+    }
+    if (verified.commissionAmount > 0) {
+      this.addLedgerEntry({
+        kind: 'expense',
+        category: 'salary',
+        title: `Collector Commission (${verified.commissionPercent}%) - ${verified.collectorName}`,
+        amount: verified.commissionAmount,
+        method: 'cash',
+        date: verified.collectedDate,
+        referenceNo: `HO-${verified.id.slice(0, 6).toUpperCase()}`,
+        recordedBy: verifiedBy || 'Admin',
+        notes: `Zone: ${verified.zone}`,
+      });
+    }
+
+    this.cb.onChanged();
+    return verified;
+  }
+
+  // ==========================================
+  // BTRC Monthly Compliance Excel Report
+  // ==========================================
+  async exportBtrcComplianceWorkbook(
+    monthKey?: string,
+    zoneFilter?: string
+  ): Promise<Buffer> {
+    const cleanMonth =
+      monthKey && /^\d{4}-\d{2}$/.test(monthKey) ? monthKey : getBstMonthKey();
+    const subs = this.getScopedSubscribers(zoneFilter);
+    const activeSubs = subs.filter((s) => s.status === 'active');
+    const invs = this.listInvoices({ month: cleanMonth, resellerZone: zoneFilter });
+
+    const wb = new ExcelJS.Workbook();
+    const summarySheet = wb.addWorksheet('BTRC Summary');
+    summarySheet.columns = [
+      { header: 'Metric / Compliance Field', key: 'metric', width: 38 },
+      { header: 'Value', key: 'value', width: 36 },
+    ];
+
+    const pkgCounts = new Map<string, { count: number; speed: string; fee: number }>();
+    const zoneCounts = new Map<string, number>();
+    let totalMonthlyBilling = 0;
+
+    for (const s of activeSubs) {
+      const pkgKey = s.packageName || 'Standard';
+      const pkgObj = this.packages.find(
+        (p) => p.id === s.packageId || p.name.toLowerCase() === pkgKey.toLowerCase()
+      );
+      const curr = pkgCounts.get(pkgKey) || {
+        count: 0,
+        speed: pkgObj?.speedMbps || pkgKey,
+        fee: Math.max(0, (s.monthlyFee || 0) - (s.discount || 0)),
+      };
+      curr.count++;
+      pkgCounts.set(pkgKey, curr);
+
+      const zKey = s.zone || 'General';
+      zoneCounts.set(zKey, (zoneCounts.get(zKey) || 0) + 1);
+      totalMonthlyBilling += Math.max(0, (s.monthlyFee || 0) - (s.discount || 0));
+    }
+
+    const totalCollectedMonth = invs.reduce((sum, inv) => sum + (inv.paidAmount || 0), 0);
+
+    summarySheet.addRows([
+      { metric: 'ISP / Licensee Name', value: this.settings.companyName },
+      { metric: 'Address', value: this.settings.companyAddress || 'Dhaka, Bangladesh' },
+      { metric: 'Contact Phone', value: this.settings.companyPhone || '-' },
+      { metric: 'Reporting Month', value: cleanMonth },
+      { metric: 'Total Active Subscribers', value: activeSubs.length },
+      { metric: 'Total Registered Subscribers', value: subs.length },
+      { metric: 'Suspended / Expired / Left', value: subs.length - activeSubs.length },
+      { metric: 'Active Monthly Recurring Value (BDT)', value: Math.round(totalMonthlyBilling) },
+      { metric: `Collected Revenue (${cleanMonth}) BDT`, value: Math.round(totalCollectedMonth) },
+      { metric: 'Generated At (BST)', value: getBstDateIso() },
+      { metric: '', value: '' },
+      { metric: '--- Package-Wise Active Breakdown ---', value: 'Subscribers / Speed' },
+    ]);
+
+    for (const [pkgName, info] of pkgCounts.entries()) {
+      summarySheet.addRow({
+        metric: `Package: ${pkgName}`,
+        value: `${info.count} users (${info.speed}, ৳${info.fee})`,
+      });
+    }
+
+    summarySheet.addRow({ metric: '', value: '' });
+    summarySheet.addRow({ metric: '--- Zone / Area Breakdown ---', value: 'Active Subscribers' });
+    for (const [zoneName, count] of zoneCounts.entries()) {
+      summarySheet.addRow({ metric: `Zone: ${zoneName}`, value: count });
+    }
+    summarySheet.getRow(1).font = { bold: true };
+
+    const detailSheet = wb.addWorksheet('Active Subscribers (BTRC)');
+    detailSheet.columns = [
+      { header: 'SL', key: 'sl', width: 8 },
+      { header: 'Customer ID', key: 'customerCode', width: 14 },
+      { header: 'Subscriber Name', key: 'name', width: 24 },
+      { header: 'PPPoE Username', key: 'username', width: 18 },
+      { header: 'NID Number', key: 'nid', width: 20 },
+      { header: 'Mobile Number', key: 'phoneNumber', width: 16 },
+      { header: 'Address', key: 'address', width: 28 },
+      { header: 'Zone / Area', key: 'zone', width: 16 },
+      { header: 'Connection Type', key: 'connectionType', width: 14 },
+      { header: 'Bandwidth / Package', key: 'packageName', width: 18 },
+      { header: 'Monthly Tariff (BDT)', key: 'monthlyFee', width: 18 },
+      { header: 'Static / Assigned IP', key: 'ipAddress', width: 16 },
+      { header: 'MAC Address', key: 'macAddress', width: 18 },
+      { header: 'Router / ONU Brand', key: 'routerBrand', width: 16 },
+      { header: 'Activation Date', key: 'createdAt', width: 14 },
+      { header: 'Status', key: 'status', width: 12 },
+    ];
+
+    activeSubs.forEach((s, idx) => {
+      detailSheet.addRow({
+        sl: idx + 1,
+        customerCode: s.customerCode,
+        name: s.name,
+        username: s.username,
+        nid: s.nid || '-',
+        phoneNumber: s.phoneNumber,
+        address: s.address || '-',
+        zone: s.zone || 'General',
+        connectionType: (s.connectionType || 'pppoe').toUpperCase(),
+        packageName: s.packageName,
+        monthlyFee: Math.max(0, (s.monthlyFee || 0) - (s.discount || 0)),
+        ipAddress: s.ipAddress || '-',
+        macAddress: s.macAddress || '-',
+        routerBrand: s.routerBrand || lookupMacVendor(s.macAddress) || '-',
+        createdAt: String(s.createdAt || '').slice(0, 10),
+        status: 'ACTIVE',
+      });
+    });
+    detailSheet.getRow(1).font = { bold: true };
+
     const buf = await wb.xlsx.writeBuffer();
     return Buffer.from(buf);
   }

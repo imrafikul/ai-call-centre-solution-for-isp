@@ -898,6 +898,7 @@ export interface InboundCallerProfile {
   lastLogout?: string;
   ipAddress?: string;
   zone?: string;
+  routerBrand?: string;
   lastResult?: string;
   source?: 'campaign' | 'smartisp';
 }
@@ -1105,6 +1106,7 @@ export interface BillingSubscriber {
   popName?: string;
   ipAddress?: string;
   macAddress?: string;
+  routerBrand?: string;
   onuSerial?: string;
   oltPort?: string;
   billingCycle: BillingCycleMode;
@@ -1113,6 +1115,10 @@ export interface BillingSubscriber {
   status: BillingSubscriberStatus;
   dueAmount: number;
   advanceBalance: number;
+  referredBySubscriberId?: string;
+  referredByUsername?: string;
+  referralBonusAwarded?: boolean;
+  referralBonusAmount?: number;
   assignedResellerUid?: string;
   assignedResellerName?: string;
   routerId?: string;
@@ -1213,6 +1219,7 @@ export interface BillingSettings {
   autoSuspendExpired: boolean;
   expiredMikrotikProfile: string;
   autoReconnectOnInvoicePay: boolean;
+  referralBonusAmount?: number;
   updatedAt: string;
 }
 
@@ -1356,6 +1363,7 @@ export interface SubscriberFiberDiagnosticResult {
   pppoeUptime?: string;
   pppoeIp?: string;
   pppoeCallerId?: string;
+  routerBrand?: string;
   pppoeProfile?: string;
   pppoeDisabled?: boolean;
   mikrotikError?: string;
@@ -1409,4 +1417,80 @@ export interface CollectorPortalData {
   recentCollections: BillingInvoice[];
   expiringSubscribers: BillingSubscriber[];
 }
+
+export interface BillingHandoverRecord {
+  id: string;
+  collectorName: string;
+  zone: string;
+  collectedAmount: number;
+  commissionPercent: number;
+  commissionAmount: number;
+  netHandoverAmount: number;
+  collectedDate: string;
+  status: 'pending' | 'verified';
+  notes?: string;
+  submittedBy: string;
+  verifiedBy?: string;
+  verifiedAt?: string;
+  createdAt: string;
+}
+
+export interface NetWatchTargetStatus {
+  id: string;
+  name: string;
+  zone: string;
+  host: string;
+  port: number;
+  kind: 'mikrotik' | 'olt';
+  status: 'online' | 'offline' | 'unknown';
+  latencyMs?: number;
+  lastCheckedAt: string;
+  lastTransitionAt?: string;
+  lastError?: string;
+}
+
+export interface ChurnRiskSubscriberItem {
+  subscriberId: string;
+  name: string;
+  username: string;
+  phoneNumber: string;
+  zone: string;
+  packageName: string;
+  monthlyFee: number;
+  dueAmount: number;
+  riskScore: number;
+  riskLevel: 'high' | 'medium';
+  reasons: string[];
+  ticketCount: number;
+  onuPower?: string;
+  onlineStatus?: 'online' | 'offline' | 'unknown';
+}
+
+export interface ExitReviewReasonBucket {
+  reason: string;
+  count: number;
+  percent: number;
+}
+
+export interface ExitReviewAnalyticsPayload {
+  churnRisks: ChurnRiskSubscriberItem[];
+  totalLeftReviewed: number;
+  avgReviewScore: number | null;
+  reconnectInterestedCount: number;
+  reasonBreakdown: ExitReviewReasonBucket[];
+  winbackCandidates: Array<{
+    id: string;
+    name: string;
+    username: string;
+    phoneNumber: string;
+    zone?: string;
+    leftReason?: string;
+    reviewScore?: number;
+    reconnectInterest?: 'yes' | 'maybe' | 'no';
+    reviewFeedback?: string;
+    lastCalledAt?: string;
+  }>;
+  generatedAt: string;
+}
+
 

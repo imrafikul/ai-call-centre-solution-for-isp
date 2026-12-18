@@ -31,6 +31,7 @@ export interface WhatsAppCustomerContext {
   uptime?: string;
   lastLogout?: string;
   ipAddress?: string;
+  routerBrand?: string;
   dueAmount?: string;
   expiredDate?: string;
   packageName?: string;
@@ -179,6 +180,7 @@ function buildBusinessContext(
         `- Live ONU Status: ${customerCtx.onuStatus}${customerCtx.onuPower ? ` (${customerCtx.onuPower})` : ''}`,
         ...(customerCtx.ponPort ? [`- OLT / PON: ${customerCtx.oltName ? `${customerCtx.oltName} · ` : ''}${customerCtx.ponPort}`] : customerCtx.oltName ? [`- OLT: ${customerCtx.oltName}`] : []),
         ...(customerCtx.onuMac ? [`- ONU MAC: ${customerCtx.onuMac}`] : []),
+        ...(customerCtx.routerBrand ? [`- Router/ONU Brand: ${customerCtx.routerBrand}`] : []),
         ...(customerCtx.onuDistance ? [`- ONU Distance: ${customerCtx.onuDistance}`] : []),
         ...(customerCtx.uptime ? [`- Session Uptime: ${customerCtx.uptime}`] : []),
       ].join('\n')

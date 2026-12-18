@@ -22,6 +22,7 @@ export interface LocalCustomerContext {
   uptime?: string;
   lastLogout?: string;
   ipAddress?: string;
+  routerBrand?: string;
   dueAmount?: string;
   expiredDate?: string;
   packageName?: string;
@@ -589,11 +590,14 @@ function formatCustomerStatusReply(
   const pkgNoteBn = customerContext.packageName
     ? ` প্যাকেজ: ${customerContext.packageName},`
     : '';
+  const brandNoteBn = customerContext.routerBrand
+    ? ` ডিভাইস: ${customerContext.routerBrand}।`
+    : '';
 
   return localizeText(
     config,
-    `${customerContext.customerName || customerContext.username} (ইউজারনেম: ${customerContext.username}):${pkgNoteBn} বিল অবস্থা ${customerContext.billingStatus || 'সচল'}, বকেয়া ${customerContext.dueAmount || '০ টাকা'}, মেয়াদ ${customerContext.expiredDate || 'তথ্য নেই'}। ${lineNoteBn}${payNoteBn}`,
-    `Account ${customerContext.username}: Status ${customerContext.billingStatus || '-'}, Due ${customerContext.dueAmount || '0 BDT'}, Expiry ${customerContext.expiredDate || '-'}. Line is ${customerContext.onlineStatus || 'unknown'} (ONU: ${customerContext.onuStatus || 'unknown'}).`,
+    `${customerContext.customerName || customerContext.username} (ইউজারনেম: ${customerContext.username}):${pkgNoteBn} বিল অবস্থা ${customerContext.billingStatus || 'সচল'}, বকেয়া ${customerContext.dueAmount || '০ টাকা'}, মেয়াদ ${customerContext.expiredDate || 'তথ্য নেই'}। ${lineNoteBn}${brandNoteBn}${payNoteBn}`,
+    `Account ${customerContext.username}: Status ${customerContext.billingStatus || '-'}, Due ${customerContext.dueAmount || '0 BDT'}, Expiry ${customerContext.expiredDate || '-'}. Line is ${customerContext.onlineStatus || 'unknown'} (ONU: ${customerContext.onuStatus || 'unknown'}${customerContext.routerBrand ? `, Device: ${customerContext.routerBrand}` : ''}).`,
     callerText
   );
 }

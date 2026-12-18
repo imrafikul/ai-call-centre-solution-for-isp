@@ -309,7 +309,7 @@ export function ConfigForm({
 
   // Auto POP / OLT Outage Detector & Proactive Low-Signal Care
   const [outageDetEnabled, setOutageDetEnabled] = useState(
-    config.outageDetector?.enabled !== false
+    Boolean(config.outageDetector?.enabled)
   );
   const [outageDetMinCount, setOutageDetMinCount] = useState(
     String(config.outageDetector?.minOfflineCount ?? 4)
@@ -327,7 +327,7 @@ export function ConfigForm({
     Boolean(config.outageDetector?.autoBroadcastWhatsApp)
   );
   const [proactiveLowSignalEnabled, setProactiveLowSignalEnabled] = useState(
-    config.outageDetector?.proactiveLowSignalEnabled !== false
+    Boolean(config.outageDetector?.proactiveLowSignalEnabled)
   );
   const [lowSignalThresholdDbm, setLowSignalThresholdDbm] = useState(
     String(config.outageDetector?.lowSignalThresholdDbm ?? -27)
@@ -475,7 +475,7 @@ export function ConfigForm({
     setOltRxCriticalDbm(String(config.olt?.rxCriticalDbm ?? -30));
     setTechOtpRequired(Boolean(config.techOtpRequired));
 
-    setOutageDetEnabled(config.outageDetector?.enabled !== false);
+    setOutageDetEnabled(Boolean(config.outageDetector?.enabled));
     setOutageDetMinCount(String(config.outageDetector?.minOfflineCount ?? 4));
     setOutageDetMinPct(String(config.outageDetector?.minOfflinePercent ?? 45));
     setOutageDetCooldownMin(
@@ -486,7 +486,7 @@ export function ConfigForm({
     );
     setOutageDetAutoWa(Boolean(config.outageDetector?.autoBroadcastWhatsApp));
     setProactiveLowSignalEnabled(
-      config.outageDetector?.proactiveLowSignalEnabled !== false
+      Boolean(config.outageDetector?.proactiveLowSignalEnabled)
     );
     setLowSignalThresholdDbm(
       String(config.outageDetector?.lowSignalThresholdDbm ?? -27)

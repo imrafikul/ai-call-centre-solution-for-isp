@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type {
+  BillingHandoverRecord,
   BillingInvoice,
   BillingLedgerEntry,
   BillingOverviewStats,
@@ -14,6 +15,7 @@ import type {
   SmartIspCustomerRecord,
 } from '../../shared/types.ts';
 import { getTenantDir } from '../config/store.ts';
+import { lookupMacVendor } from './macVendor.ts';
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
   const dir = path.dirname(filePath);
@@ -95,6 +97,7 @@ export function getDefaultBillingSettings(businessName = 'Fiber Internet ISP'): 
     autoSuspendExpired: false,
     expiredMikrotikProfile: '',
     autoReconnectOnInvoicePay: true,
+    referralBonusAmount: 100,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -267,6 +270,22 @@ export function saveResellerTransactions(
   return trimmed;
 }
 
+export function loadBillingHandovers(uid: string): BillingHandoverRecord[] {
+  return readJsonArray<BillingHandoverRecord>(
+    path.join(getTenantDir(uid), 'billing_handovers.json')
+  );
+}
+
+export function saveBillingHandovers(
+  uid: string,
+  handovers: BillingHandoverRecord[]
+): BillingHandoverRecord[] {
+  const filePath = path.join(getTenantDir(uid), 'billing_handovers.json');
+  const trimmed = handovers.slice(0, 5000);
+  writeJsonAtomic(filePath, trimmed);
+  return trimmed;
+}
+
 export function generateNextCustomerCode(existing: BillingSubscriber[]): string {
   let maxNum = 1000;
   for (const s of existing) {
@@ -327,6 +346,12 @@ export function convertSubscriberToSmartIsp(
     ...(prevMatch?.lastLogout ? { lastLogout: prevMatch.lastLogout } : {}),
     ...(sub.ipAddress || prevMatch?.ipAddress
       ? { ipAddress: sub.ipAddress || prevMatch?.ipAddress }
+      : {}),
+    ...(sub.routerBrand || lookupMacVendor(sub.macAddress) || prevMatch?.routerVendor
+      ? {
+          routerVendor:
+            sub.routerBrand || lookupMacVendor(sub.macAddress) || prevMatch?.routerVendor,
+        }
       : {}),
     zone: sub.zone || prevMatch?.zone || 'General',
     syncedAt: sub.updatedAt || new Date().toISOString(),

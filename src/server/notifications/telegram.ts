@@ -464,3 +464,42 @@ export async function sendTelegramLeftCustomerReview(params: {
   await sendTelegramMessage(params.botToken, params.chatId, lines.join('\n'));
 }
 
+export async function sendTelegramNetwatchAlert(params: {
+  botToken: string;
+  chatId: string;
+  businessName?: string;
+  targetName: string;
+  zone: string;
+  kind: 'mikrotik' | 'olt';
+  host: string;
+  port: number;
+  status: 'online' | 'offline';
+  latencyMs?: number;
+  error?: string;
+}): Promise<void> {
+  const titlePrefix = params.businessName?.trim()
+    ? `${escapeHtml(params.businessName.trim())} — `
+    : '';
+  const heading =
+    params.status === 'offline'
+      ? `${titlePrefix}POP / OLT Device OFFLINE Alert`
+      : `${titlePrefix}POP / OLT Device Back ONLINE`;
+  const kindLabel = params.kind === 'olt' ? 'OLT / Fiber Management' : 'MikroTik POP Router';
+
+  const lines = [
+    `<b>${heading}</b>`,
+    '',
+    `<b>Device:</b> ${escapeHtml(params.targetName)} (${kindLabel})`,
+    `<b>Zone:</b> ${escapeHtml(params.zone || 'General')}`,
+    `<b>Host:</b> <code>${escapeHtml(params.host)}:${params.port}</code>`,
+    `<b>Status:</b> ${params.status === 'offline' ? 'UNREACHABLE / DOWN' : `ONLINE (${params.latencyMs ?? '-'} ms)`}`,
+    ...(params.error && params.status === 'offline'
+      ? [`<b>Detail:</b> ${escapeHtml(params.error)}`]
+      : []),
+    `<b>Time:</b> ${escapeHtml(formatBstDateTime(new Date(), true))} BST`,
+  ];
+
+  await sendTelegramMessage(params.botToken, params.chatId, lines.join('\n'));
+}
+
+

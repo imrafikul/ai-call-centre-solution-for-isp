@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
 import type { WebSocket } from 'ws';
 import type {
@@ -16,12 +17,15 @@ import type {
   CampaignMode,
   CampaignSchedule,
   CampaignState,
+  ChurnRiskSubscriberItem,
   CollectorPortalData,
   CollectorPortalLinkItem,
   ComplaintRecord,
   CustomerMessageChannel,
   CustomerMessageLog,
   CustomerPortalSelfDiagnosticResult,
+  ExitReviewAnalyticsPayload,
+  ExitReviewReasonBucket,
   InboundCallerProfile,
   InboxChannel,
   InventoryItem,
@@ -34,6 +38,7 @@ import type {
   MikrotikRouterProfile,
   MikrotikSimpleQueueSummary,
   MikrotikTrafficSample,
+  NetWatchTargetStatus,
   OltConfig,
   OutageNoticeConfig,
   OutboundCallContext,
@@ -162,6 +167,7 @@ import {
   getBstDateIso,
   mergeSubscribersWithSmartIsp,
 } from './isp/billingStore.ts';
+import { lookupMacVendor } from './isp/macVendor.ts';
 import { generateHoldChimePcm8k } from './audio/localTts.ts';
 import {
   clearCustomerMessagesFile,
@@ -223,6 +229,7 @@ import {
   sendTelegramComplaintAlert,
   sendTelegramDailySummary,
   sendTelegramLeftCustomerReview,
+  sendTelegramNetwatchAlert,
   sendTelegramPaymentAlert,
   sendTelegramPopOutageAlert,
   sendTelegramTestAlert,
@@ -382,6 +389,9 @@ export class VoiceAgentManager {
   private lastReminderFunnelAttemptMs = 0;
   private lastMikrotikAutoImportMs = 0;
   private mikrotikAutoImportInFlight = false;
+  private netwatchStatuses = new Map<string, NetWatchTargetStatus>();
+  private lastNetwatchCheckMs = 0;
+  private netwatchCheckInFlight = false;
   private gatewaySessions: PaymentGatewayCheckoutSession[] = [];
   private billingEngine: IspBillingEngine;
 
@@ -1901,8 +1911,6 @@ export class VoiceAgentManager {
       if (markedAlreadyPaid > 0) detailParts.push(`${markedAlreadyPaid} auto-marked paid`);
       this.log('SYSTEM', 'info', detailParts.join(' · '));
 
-      void this.runPopOutageDetector(true).catch(() => {});
-
       return {
         summary,
         importedToCampaign,
@@ -2050,7 +2058,10 @@ export class VoiceAgentManager {
               lastLogout: c.lastLogout,
               ipAddress: c.ipAddress,
               activeMac: c.activeMac,
-              routerVendor: c.routerVendor,
+              routerVendor:
+                c.routerVendor ||
+                lookupMacVendor(c.activeMac || c.onuMac) ||
+                undefined,
               nasServer: c.nasServer,
               dataUsed: c.dataUsed,
               zone: c.zone,
@@ -2117,7 +2128,10 @@ export class VoiceAgentManager {
           lastLogout: c.lastLogout,
           ipAddress: c.ipAddress,
           activeMac: c.activeMac,
-          routerVendor: c.routerVendor,
+          routerVendor:
+            c.routerVendor ||
+            lookupMacVendor(c.activeMac || c.onuMac) ||
+            undefined,
           nasServer: c.nasServer,
           dataUsed: c.dataUsed,
           zone: c.zone,
@@ -2655,6 +2669,12 @@ export class VoiceAgentManager {
       ...(mkRes.uptime ? { pppoeUptime: mkRes.uptime } : {}),
       ...(mkRes.ipAddress ? { pppoeIp: mkRes.ipAddress } : {}),
       ...(mkRes.callerId ? { pppoeCallerId: mkRes.callerId } : {}),
+      ...(lookupMacVendor(mkRes.callerId || sub.macAddress) || sub.routerBrand
+        ? {
+            routerBrand:
+              lookupMacVendor(mkRes.callerId || sub.macAddress) || sub.routerBrand,
+          }
+        : {}),
       ...(mkRes.profile ? { pppoeProfile: mkRes.profile } : {}),
       ...(mkRes.secretDisabled !== undefined
         ? { pppoeDisabled: mkRes.secretDisabled }
@@ -3097,7 +3117,25 @@ export class VoiceAgentManager {
       ...(lastLogout ? { lastLogout } : {}),
       ...(ipAddress ? { ipAddress } : {}),
       ...(ispMatch?.activeMac ? { activeMac: ispMatch.activeMac } : {}),
-      ...(ispMatch?.routerVendor ? { routerVendor: ispMatch.routerVendor } : {}),
+      ...(ispMatch?.routerVendor ||
+      lookupMacVendor(
+        mkStatus?.callerId || ispMatch?.activeMac || ispMatch?.onuMac
+      )
+        ? {
+            routerVendor:
+              ispMatch?.routerVendor ||
+              lookupMacVendor(
+                mkStatus?.callerId || ispMatch?.activeMac || ispMatch?.onuMac
+              ) ||
+              undefined,
+            routerBrand:
+              ispMatch?.routerVendor ||
+              lookupMacVendor(
+                mkStatus?.callerId || ispMatch?.activeMac || ispMatch?.onuMac
+              ) ||
+              undefined,
+          }
+        : {}),
       ...(ispMatch?.nasServer ? { nasServer: ispMatch.nasServer } : {}),
       ...(ispMatch?.dataUsed ? { dataUsed: ispMatch.dataUsed } : {}),
       ...(ispMatch?.dueAmount || ispMatch?.billAmount
@@ -5124,7 +5162,7 @@ export class VoiceAgentManager {
     }>;
   }> {
     const cfg = this.config.outageDetector;
-    if (triggeredBySync && cfg?.enabled === false && cfg?.proactiveLowSignalEnabled === false) {
+    if (triggeredBySync) {
       return { scannedZones: 0, alertsTriggered: 0, proactiveCareCount: 0, alerts: [] };
     }
     const minCount = cfg?.minOfflineCount ?? 4;
@@ -9602,6 +9640,10 @@ export class VoiceAgentManager {
             lastLogout: panelMatch.lastLogout,
             ipAddress: panelMatch.ipAddress,
             zone: panelMatch.zone,
+            routerBrand:
+              panelMatch.routerVendor ||
+              lookupMacVendor(panelMatch.activeMac || panelMatch.onuMac) ||
+              undefined,
             source: 'smartisp' as const,
           }
         : lookupCustomerByPhone(invite.callerNumber, this.campaign.contacts);
@@ -10609,6 +10651,15 @@ export class VoiceAgentManager {
 
     // Standalone ISP Billing Cycle Scheduler (expiry check + auto invoice generation + grace suspension)
     void this.billingEngine.runCycleSchedulerTick().catch(() => {});
+
+    // Periodic POP Router & OLT Live NetWatch Monitor (every 2 minutes, Telegram alerts only, never outage notice)
+    if (
+      !this.netwatchCheckInFlight &&
+      Date.now() - this.lastNetwatchCheckMs >= 120_000
+    ) {
+      this.lastNetwatchCheckMs = Date.now();
+      void this.runNetwatchCheck(false).catch(() => {});
+    }
 
     // Scheduled MikroTik PPPoE Auto-Import & Router Edit Sync
     const mkCfg = this.config.mikrotik;
@@ -11815,6 +11866,496 @@ export class VoiceAgentManager {
       }
       this.endCurrentCall('completed', reason);
     }, drainDelayMs);
+  }
+
+  // ==========================================
+  // POP Router / OLT Live NetWatch Monitor
+  // ==========================================
+  private collectNetwatchTargets(): Array<{
+    id: string;
+    name: string;
+    zone: string;
+    host: string;
+    port: number;
+    kind: 'mikrotik' | 'olt';
+  }> {
+    const targets: Array<{
+      id: string;
+      name: string;
+      zone: string;
+      host: string;
+      port: number;
+      kind: 'mikrotik' | 'olt';
+    }> = [];
+
+    const parseHostPort = (rawUrlOrHost: string, defaultPort: number) => {
+      const clean = String(rawUrlOrHost || '').trim();
+      if (!clean) return null;
+      try {
+        const withProto = /^https?:\/\//i.test(clean) ? clean : `http://${clean}`;
+        const u = new URL(withProto);
+        if (!u.hostname) return null;
+        const port = u.port
+          ? Number(u.port)
+          : withProto.startsWith('https://')
+            ? 443
+            : defaultPort;
+        return { host: u.hostname, port: Number.isFinite(port) && port > 0 ? port : defaultPort };
+      } catch {
+        return null;
+      }
+    };
+
+    if (this.config.mikrotik?.enabled && this.config.mikrotik.host) {
+      const parsed = parseHostPort(this.config.mikrotik.host, 8728);
+      if (parsed) {
+        targets.push({
+          id: 'primary-mikrotik',
+          name: 'Primary MikroTik',
+          zone: 'Primary POP',
+          host: parsed.host,
+          port: parsed.port,
+          kind: 'mikrotik',
+        });
+      }
+    }
+
+    for (const r of this.config.mikrotikRouters || []) {
+      if (!r.enabled || !r.host) continue;
+      const parsed = parseHostPort(r.host, 8728);
+      if (!parsed) continue;
+      targets.push({
+        id: `mk-${r.id}`,
+        name: r.name || 'POP Router',
+        zone: r.zone || 'General',
+        host: parsed.host,
+        port: parsed.port,
+        kind: 'mikrotik',
+      });
+    }
+
+    if (this.config.olt?.enabled && this.config.olt.apiUrl) {
+      const parsed = parseHostPort(this.config.olt.apiUrl, 80);
+      if (parsed) {
+        targets.push({
+          id: 'primary-olt',
+          name: `OLT (${(this.config.olt.vendor || 'OLT').toUpperCase()})`,
+          zone: 'OLT Core',
+          host: parsed.host,
+          port: parsed.port,
+          kind: 'olt',
+        });
+      }
+    }
+
+    return targets;
+  }
+
+  private probeTcpEndpoint(
+    host: string,
+    port: number,
+    timeoutMs = 3500
+  ): Promise<{ ok: boolean; latencyMs?: number; error?: string }> {
+    return new Promise((resolve) => {
+      const started = Date.now();
+      let settled = false;
+      const finish = (res: { ok: boolean; latencyMs?: number; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      };
+
+      const socket = net.createConnection({ host, port });
+      socket.setTimeout(timeoutMs);
+
+      socket.once('connect', () => {
+        const latencyMs = Math.max(1, Date.now() - started);
+        socket.destroy();
+        finish({ ok: true, latencyMs });
+      });
+      socket.once('timeout', () => {
+        socket.destroy();
+        finish({ ok: false, error: `TCP timeout after ${timeoutMs}ms` });
+      });
+      socket.once('error', (err) => {
+        socket.destroy();
+        finish({ ok: false, error: err?.message || 'TCP connection error' });
+      });
+    });
+  }
+
+  getNetwatchStatuses(): NetWatchTargetStatus[] {
+    const targets = this.collectNetwatchTargets();
+    const activeIds = new Set(targets.map((t) => t.id));
+    for (const key of Array.from(this.netwatchStatuses.keys())) {
+      if (!activeIds.has(key)) this.netwatchStatuses.delete(key);
+    }
+    return targets.map((t) => {
+      const existing = this.netwatchStatuses.get(t.id);
+      if (existing) {
+        return { ...existing, name: t.name, zone: t.zone, host: t.host, port: t.port };
+      }
+      return {
+        id: t.id,
+        name: t.name,
+        zone: t.zone,
+        host: t.host,
+        port: t.port,
+        kind: t.kind,
+        status: 'unknown',
+        lastCheckedAt: '',
+      };
+    });
+  }
+
+  async runNetwatchCheck(force = false): Promise<NetWatchTargetStatus[]> {
+    const targets = this.collectNetwatchTargets();
+    if (targets.length === 0) return [];
+    if (this.netwatchCheckInFlight && !force) {
+      return this.getNetwatchStatuses();
+    }
+    this.netwatchCheckInFlight = true;
+    try {
+      const nowIso = new Date().toISOString();
+      const results = await Promise.all(
+        targets.map(async (t) => {
+          const prev = this.netwatchStatuses.get(t.id);
+          const probe = await this.probeTcpEndpoint(t.host, t.port, 3500);
+          const nextStatus: 'online' | 'offline' = probe.ok ? 'online' : 'offline';
+          const transitioned =
+            prev &&
+            prev.status !== 'unknown' &&
+            prev.status !== nextStatus;
+          const record: NetWatchTargetStatus = {
+            id: t.id,
+            name: t.name,
+            zone: t.zone,
+            host: t.host,
+            port: t.port,
+            kind: t.kind,
+            status: nextStatus,
+            ...(probe.latencyMs !== undefined ? { latencyMs: probe.latencyMs } : {}),
+            lastCheckedAt: nowIso,
+            lastTransitionAt: transitioned ? nowIso : prev?.lastTransitionAt,
+            ...(probe.error ? { lastError: probe.error } : {}),
+          };
+          this.netwatchStatuses.set(t.id, record);
+
+          if (transitioned) {
+            this.log(
+              'SYSTEM',
+              nextStatus === 'offline' ? 'warn' : 'info',
+              `[NetWatch] ${t.name} (${t.host}:${t.port}) transitioned ${prev.status} -> ${nextStatus}`
+            );
+            if (
+              this.config.telegramEnabled &&
+              this.config.telegramBotToken &&
+              this.config.telegramChatId
+            ) {
+              void sendTelegramNetwatchAlert({
+                botToken: this.config.telegramBotToken,
+                chatId: this.config.telegramChatId,
+                businessName: this.config.trainerProfile?.businessName,
+                targetName: t.name,
+                zone: t.zone,
+                kind: t.kind,
+                host: t.host,
+                port: t.port,
+                status: nextStatus,
+                latencyMs: probe.latencyMs,
+                error: probe.error,
+              }).catch(() => {});
+            }
+          }
+          return record;
+        })
+      );
+      return results;
+    } finally {
+      this.netwatchCheckInFlight = false;
+    }
+  }
+
+  // ==========================================
+  // AI Churn Risk & Exit Review Win-Back Analytics
+  // ==========================================
+  getRetentionAndExitAnalytics(zoneFilter?: string): ExitReviewAnalyticsPayload {
+    const subs = this.billingEngine
+      .listSubscribers({ resellerZone: zoneFilter })
+      .filter((s) => s.status !== 'left');
+
+    const panelByUser = new Map<string, SmartIspCustomerRecord>();
+    for (const c of this.smartIspCustomers) {
+      if (c.username) panelByUser.set(c.username.trim().toLowerCase(), c);
+    }
+
+    const thirtyDaysAgoMs = Date.now() - 30 * 24 * 3600 * 1000;
+    const recentTickets = this.tickets.filter(
+      (t) => Date.parse(t.createdAt) >= thirtyDaysAgoMs
+    );
+
+    const churnRisks: ChurnRiskSubscriberItem[] = [];
+    for (const sub of subs) {
+      let score = 0;
+      const reasons: string[] = [];
+      const userLower = sub.username.trim().toLowerCase();
+      const phoneKey = normalizePhoneKey(sub.phoneNumber);
+      const panel = panelByUser.get(userLower);
+
+      const ticketCount = recentTickets.filter((t) => {
+        const tPhone = normalizePhoneKey(t.phoneNumber || t.callerNumber);
+        const nameLower = (t.customerName || '').toLowerCase();
+        return (
+          (phoneKey.length >= 8 && tPhone === phoneKey) ||
+          (nameLower && nameLower.includes(sub.name.toLowerCase())) ||
+          t.summary.toLowerCase().includes(userLower)
+        );
+      }).length;
+
+      if (ticketCount >= 2) {
+        score += Math.min(50, ticketCount * 20);
+        reasons.push(`${ticketCount} support tickets in 30d`);
+      } else if (ticketCount === 1) {
+        score += 18;
+        reasons.push('1 recent complaint');
+      }
+
+      const rxDbm = parseOnuDbmValue(panel?.onuPower);
+      if (typeof rxDbm === 'number' && rxDbm <= -25) {
+        score += 30;
+        reasons.push(`Weak optical signal (${panel?.onuPower || rxDbm + ' dBm'})`);
+      } else if (panel?.onuStatus === 'los' || panel?.onuStatus === 'offline') {
+        score += 22;
+        reasons.push(`ONU ${panel.onuStatus.toUpperCase()}`);
+      }
+
+      if (sub.status === 'expired') {
+        score += 28;
+        reasons.push('Subscription expired');
+      } else if (sub.status === 'suspended') {
+        score += 25;
+        reasons.push('Suspended / Past due');
+      }
+      if ((sub.dueAmount || 0) > Math.max(0, sub.monthlyFee || 0)) {
+        score += 20;
+        reasons.push(`High due balance (৳${sub.dueAmount})`);
+      }
+
+      if (sub.onlineStatus === 'offline' || panel?.onlineStatus === 'offline') {
+        score += 15;
+        reasons.push('PPPoE currently offline');
+      }
+
+      if (score >= 25) {
+        churnRisks.push({
+          subscriberId: sub.id,
+          name: sub.name,
+          username: sub.username,
+          phoneNumber: sub.phoneNumber,
+          zone: sub.zone || 'General',
+          packageName: sub.packageName,
+          monthlyFee: sub.monthlyFee,
+          dueAmount: sub.dueAmount || 0,
+          riskScore: Math.min(100, score),
+          riskLevel: score >= 50 ? 'high' : 'medium',
+          reasons,
+          ticketCount,
+          ...(panel?.onuPower ? { onuPower: panel.onuPower } : {}),
+          onlineStatus: sub.onlineStatus || panel?.onlineStatus,
+        });
+      }
+    }
+
+    churnRisks.sort((a, b) => b.riskScore - a.riskScore);
+
+    const reviewedContacts = this.campaign.contacts.filter((c) => {
+      if (
+        zoneFilter &&
+        !(c.zone || '').toLowerCase().includes(zoneFilter.trim().toLowerCase())
+      ) {
+        return false;
+      }
+      return Boolean(
+        c.leftReason ||
+          c.reviewScore !== undefined ||
+          c.reconnectInterest ||
+          c.outcomeTag === 'left_review'
+      );
+    });
+
+    const reasonCounts = new Map<string, number>();
+    let scoreSum = 0;
+    let scoreCount = 0;
+    let reconnectInterestedCount = 0;
+
+    for (const c of reviewedContacts) {
+      const r = String(c.leftReason || 'Other / Feedback').trim() || 'Other / Feedback';
+      reasonCounts.set(r, (reasonCounts.get(r) || 0) + 1);
+      if (typeof c.reviewScore === 'number' && c.reviewScore >= 1 && c.reviewScore <= 5) {
+        scoreSum += c.reviewScore;
+        scoreCount++;
+      }
+      if (c.reconnectInterest === 'yes' || c.reconnectInterest === 'maybe') {
+        reconnectInterestedCount++;
+      }
+    }
+
+    const totalLeftReviewed = reviewedContacts.length;
+    const reasonBreakdown: ExitReviewReasonBucket[] = Array.from(reasonCounts.entries())
+      .map(([reason, count]) => ({
+        reason,
+        count,
+        percent: totalLeftReviewed > 0 ? Math.round((count / totalLeftReviewed) * 100) : 0,
+      }))
+      .sort((a, b) => b.count - a.count);
+
+    const winbackCandidates = reviewedContacts
+      .filter((c) => c.reconnectInterest === 'yes' || c.reconnectInterest === 'maybe')
+      .slice(0, 30)
+      .map((c) => ({
+        id: c.id,
+        name: c.name,
+        username: c.username,
+        phoneNumber: c.phoneNumber,
+        zone: c.zone,
+        leftReason: c.leftReason,
+        reviewScore: c.reviewScore,
+        reconnectInterest: c.reconnectInterest,
+        reviewFeedback: c.reviewFeedback,
+        lastCalledAt: c.lastCalledAt,
+      }));
+
+    return {
+      churnRisks: churnRisks.slice(0, 40),
+      totalLeftReviewed,
+      avgReviewScore:
+        scoreCount > 0 ? Math.round((scoreSum / scoreCount) * 10) / 10 : null,
+      reconnectInterestedCount,
+      reasonBreakdown,
+      winbackCandidates,
+      generatedAt: new Date().toISOString(),
+    };
+  }
+
+  // ==========================================
+  // Unified 3-Step Quick Setup (SIP + Billing Portal + Telegram)
+  // ==========================================
+  async applyQuickSetup(input: {
+    sip?: {
+      sipDomain?: string;
+      sipPort?: number;
+      sipUsername?: string;
+      sipAuthUser?: string;
+      sipPassword?: string;
+      sipTransport?: 'UDP' | 'TCP';
+      publicIp?: string;
+      transferExtension?: string;
+    };
+    smartIsp?: Partial<SmartIspConfig>;
+    telegram?: {
+      telegramEnabled?: boolean;
+      telegramBotToken?: string;
+      telegramChatId?: string;
+      dailySummaryTelegramEnabled?: boolean;
+    };
+  }): Promise<{
+    config: PublicAgentConfig;
+    smartIspSummary: SmartIspSyncSummary;
+  }> {
+    const sipIn = input.sip || {};
+    const tgIn = input.telegram || {};
+    const hasSipCreds = Boolean(
+      (sipIn.sipDomain ?? this.config.sipDomain)?.trim() &&
+        (sipIn.sipUsername ?? this.config.sipUsername)?.trim()
+    );
+    const hasPanelUrl = Boolean(
+      (input.smartIsp?.panelUrl ?? this.config.smartIsp.panelUrl)?.trim()
+    );
+
+    const nextSmartIsp = sanitizeSmartIspConfig(
+      {
+        ...(input.smartIsp || {}),
+        ...(hasPanelUrl ? { enabled: input.smartIsp?.enabled ?? true } : {}),
+        liveLookupOnCall: true,
+        autoRemindEnabled: true,
+        autoRemindAutoStart: true,
+      },
+      this.config.smartIsp
+    );
+
+    if (
+      this.config.smartIsp.panelUrl !== nextSmartIsp.panelUrl ||
+      this.config.smartIsp.username !== nextSmartIsp.username ||
+      this.config.smartIsp.password !== nextSmartIsp.password
+    ) {
+      clearSmartIspSession(this.tenantUid);
+    }
+
+    const updatedConfig = await this.updateConfig({
+      ...(sipIn.sipDomain !== undefined ? { sipDomain: sipIn.sipDomain } : {}),
+      ...(sipIn.sipPort !== undefined ? { sipPort: Number(sipIn.sipPort) || 5060 } : {}),
+      ...(sipIn.sipUsername !== undefined ? { sipUsername: sipIn.sipUsername } : {}),
+      ...(sipIn.sipAuthUser !== undefined ? { sipAuthUser: sipIn.sipAuthUser } : {}),
+      ...(sipIn.sipPassword && sipIn.sipPassword.trim()
+        ? { sipPassword: sipIn.sipPassword.trim() }
+        : {}),
+      ...(sipIn.sipTransport === 'UDP' || sipIn.sipTransport === 'TCP'
+        ? { sipTransport: sipIn.sipTransport }
+        : {}),
+      ...(sipIn.publicIp !== undefined ? { publicIp: sipIn.publicIp } : {}),
+      ...(sipIn.transferExtension !== undefined
+        ? { transferExtension: sipIn.transferExtension }
+        : {}),
+      autoRegister: hasSipCreds ? true : this.config.autoRegister,
+      receiveIncomingCalls: true,
+      autoCallbackEnabled: true,
+      tokenSaverEnabled: true,
+      voicemailAutoCut: true,
+      smartIsp: nextSmartIsp,
+      messaging: {
+        ...this.config.messaging,
+        whatsappAutoAfterCall: true,
+        whatsappAiBotEnabled: true,
+        reminderFunnelEnabled: true,
+      },
+      outageDetector: {
+        ...this.config.outageDetector,
+        enabled: false,
+        autoEnableOutageNotice: false,
+        autoBroadcastWhatsApp: false,
+      },
+      ...(tgIn.telegramEnabled !== undefined
+        ? { telegramEnabled: tgIn.telegramEnabled }
+        : tgIn.telegramBotToken?.trim() || tgIn.telegramChatId?.trim()
+          ? { telegramEnabled: true }
+          : {}),
+      ...(tgIn.telegramBotToken && tgIn.telegramBotToken.trim()
+        ? { telegramBotToken: tgIn.telegramBotToken.trim() }
+        : {}),
+      ...(tgIn.telegramChatId !== undefined
+        ? { telegramChatId: tgIn.telegramChatId.trim() }
+        : {}),
+      ...(tgIn.dailySummaryTelegramEnabled !== undefined
+        ? { dailySummaryTelegramEnabled: tgIn.dailySummaryTelegramEnabled }
+        : { dailySummaryTelegramEnabled: true }),
+    });
+
+    this.billingEngine.updateSettings({
+      autoGenerateMonthlyBills: true,
+      autoApplyAdvanceBalance: true,
+      autoSendInvoiceWhatsApp: true,
+      autoReconnectOnInvoicePay: true,
+    });
+
+    this.broadcast({
+      type: 'smartisp:update',
+      payload: this.getSmartIspSummary(),
+    });
+
+    return {
+      config: updatedConfig,
+      smartIspSummary: this.getSmartIspSummary(),
+    };
   }
 
   private markCallerSpeaking(): void {

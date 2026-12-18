@@ -18,6 +18,7 @@ import {
   PhoneIncoming,
   PhoneOff,
   PhoneOutgoing,
+  Plug,
   Radio,
   Receipt,
   RefreshCw,
@@ -87,6 +88,7 @@ import { PublicTechJobPage } from './client/components/PublicTechJobPage.tsx';
 import { PublicCollectorPortalPage } from './client/components/PublicCollectorPortalPage.tsx';
 import { ConfigAssistantChat } from './client/components/ConfigAssistantChat.tsx';
 import { IspBillingSuiteView } from './client/components/IspBillingSuiteView.tsx';
+import { QuickConnectModal } from './client/components/QuickConnectModal.tsx';
 
 type NavTab =
   | 'monitor'
@@ -197,6 +199,7 @@ export default function App() {
   const [paymentSmsInbox, setPaymentSmsInbox] = useState<PaymentSmsInboxRecord[]>([]);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [billingRefreshNonce, setBillingRefreshNonce] = useState(0);
+  const [quickConnectOpen, setQuickConnectOpen] = useState(false);
   const [dndNumbers, setDndNumbers] = useState<string[]>([]);
   const [smartIspSync, setSmartIspSync] = useState<SmartIspSyncSummary | null>(
     null
@@ -1410,6 +1413,45 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             {!isReseller && (
               <>
+                {(() => {
+                  const sipOk =
+                    sipState === 'registered' ||
+                    Boolean(config?.sipDomain && config?.sipUsername && config?.sipPasswordSet);
+                  const billingOk = Boolean(
+                    config?.smartIsp?.enabled && config?.smartIsp?.panelUrl
+                  );
+                  const tgOk = Boolean(
+                    config?.telegramEnabled &&
+                      config?.telegramBotTokenSet &&
+                      config?.telegramChatId
+                  );
+                  const connectedCount = [sipOk, billingOk, tgOk].filter(Boolean).length;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setQuickConnectOpen(true)}
+                      title="Quick Connect: SIP Server, Billing Portal & Telegram Bot (other automations stay auto-enabled)"
+                      className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        connectedCount === 3
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                          : 'border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+                      }`}
+                    >
+                      <Plug className="h-3.5 w-3.5" />
+                      <span>Quick Setup</span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                          connectedCount === 3
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-indigo-600 text-white'
+                        }`}
+                      >
+                        {connectedCount}/3
+                      </span>
+                    </button>
+                  );
+                })()}
+
                 <button
                   type="button"
                   onClick={handleToggleSip}
@@ -2511,6 +2553,21 @@ export default function App() {
         onClose={() => setProfileOpen(false)}
         onSaveProfile={handleSaveProfile}
       />
+
+      {!isReseller && (
+        <QuickConnectModal
+          open={quickConnectOpen}
+          config={config}
+          sipState={sipState}
+          authFetch={authFetch}
+          onClose={() => setQuickConnectOpen(false)}
+          onApplied={(updatedConfig, smartSummary) => {
+            setConfig(updatedConfig);
+            setReceiveIncomingCalls(updatedConfig.receiveIncomingCalls !== false);
+            if (smartSummary) setSmartIspSync(smartSummary);
+          }}
+        />
+      )}
 
       {!isReseller && (
         <ConfigAssistantChat
